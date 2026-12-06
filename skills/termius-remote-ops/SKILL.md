@@ -1,0 +1,333 @@
+---
+name: termius-remote-ops
+description: "在 Termius 会话里操作远程主机：连服务器、跑命令、查日志、部署、传文件。Use when the task involves SSH to a remote host, checking remote logs, deploying to or running diagnostics on Linux servers, or inspecting saved hosts."
+---
+
+# 用 Termius 会话操作远程主机
+
+用户有 84 台已保存的主机（PROD 生产/测试环境为主）。所有远程操作都走 `mcp__termius__*`，
+在用户眼前那个真实的 Termius 终端里进行，而不是终端里一条看不见的 ssh 管道。
+
+## 适用环境
+
+这份技能同时供 **DeepSeek Harness（DSH）** 和 **Claude Code** 使用。正文只在三处依赖环境，
+都已就地注明对应关系：
+
+| | DSH | Claude Code |
+| --- | --- | --- |
+| 文件读写 | `ops_*` / `write` / `edit` | `Read` / `Write` / `Edit` / `Grep` / `Glob` |
+| shell 工具 | `bash` / `pwsh` | `Bash` |
+| tab 前缀 | `dsh-` | `cc-` |
+
+其余内容完全一致，不要按自己所在的环境去改别的部分。
+
+## 前置检查（每次会话首次调用前做一次）
+
+Termius 必须以 CDP 参数运行，否则所有 `mcp__termius__*` 工具都会连不上：
+
+```
+netstat -ano | grep 9222          # 有监听就正常
+```
+
+没监听时按顺序查：
+
+1. Termius 根本没开 → 让用户双击桌面图标（三个快捷方式都已带参数）
+2. Termius 开着但没带参数 → 需要**完全退出** Termius 再重开。在已运行的实例上再双击只唤醒旧进程，参数不生效
+3. 端口被别的程序占了 → `curl -s http://127.0.0.1:9222/json/version` 看返回的是不是 Termius
+
+## 工具速查
+
+| 要做的事 | 怎么调 |
+| --- | --- |
+| 找主机 | `list_hosts`，可传 `query` 按标签/地址/分组过滤 |
+| 一台/多台跑一条命令 | `run_on_host`（**首选**，自己连、自己跑、自己释放） |
+| 多行脚本 | `run_script`，脚本原文直接传，不要折成一行、不要 base64；本机 PowerShell tab 上要写明解释器（`interpreter="powershell"` 或脚本自带 `#!`） |
+| 接管已开的 tab | `claim_terminal` → `run_command` → `release_terminal` |
+| 看 tab 现状 | `list_terminal_sessions`、`read_terminal` |
+| 传文件 | `put_file`（写入）、`get_file`（取回），走 Termius 自己的 SFTP 通道：终端零输出、无 256KB 上限、密码主机也能用 |
+| 关闭自己开的 tab | `close_tab(session)` 关一个；`close_all()` 一次关掉本会话全部；用户手开/别的 agent 开的 tab 会拒绝 |
+| 跑完就关 | `run_on_host(..., close_after=true)` 只关这次**新开**的 tab；复用 tab 不关 |
+| 自己开本地 tab | `open_local_tab()`：默认**复用本会话空闲的** Local Terminal；忙/脏时等一小会再新开，绝不打断；`new_tab=true` 强制新开。自动命名 `<客户端前缀>-<session_tag>`（`dsh-` / `cc-` / `agent-`），可 `run_command` / `shell_info` / `rename_tab` / `close_tab`；不碰用户的 tab |
+| 给 tab 改名 | `rename_tab(session, name)`，只能改本会话自己开的 tab |
+
+**每个 tab 类工具都必须传 `session_tag`**，取值见下面的「身份」一节；不传会退化成看不见的
+一次性临时 tab，或直接报错。
+
+## 主机的三种写法
+
+`list_hosts` 每行末尾是 `#<local_id>`。三种写法都可以传进 `hosts`：
+
+- `#142` —— 精确，**推荐**
+- `192.0.2.10` —— 按地址匹配，多台同地址时会报错列候选
+- `devbox` —— 按 label 匹配，重名会报错
+
+**坑**：84 台里约 74 台没有 label，`list_hosts` 第一列对这类主机显示的是地址。
+所以看到第一列是 IP，不代表它是地址写法，用它当 label 传也能命中。
+
+`run_on_host` 的 `hosts` 可以是一个字符串，也可以是数组（多台主机依次执行，一台失败不影响其他）。
+
+## 身份：`(客户端前缀, session_tag)`
+
+MCP 协议层拿不到调用方的会话身份，而 DSH 是**单进程多会话**共用一份 termius-mcp，
+所以身份只能由调用方显式传。
+
+- **前缀**由进程环境自动推导，不是参数：`TERMIUS_CLIENT` 最优先，其次 `CLAUDECODE`（→ `cc`）、
+  `DSH_SESSION_ID`（→ `dsh`），都没有则 `agent`。
+- **tag** 取**当前工作目录的末级目录名**：在 `D:\work\myproject` 里工作就传 `myproject`。
+  同一台机器上不同项目各自成 tag，tab 也各自分开。
+- 完整身份是这一对。同一对的 tab 会持久复用（跨调用保持 cwd 与变量）；跨前缀或跨 tag
+  完全隔离——看不见、关不掉、抢不走、不复用。
+- 因此 DSH 和 Claude Code 即使传同一个 tag，也各开各的 tab：`dsh-default-workspace` 与
+  `cc-default-workspace`。
+
+## 典型工作流
+
+**查日志**
+
+```
+run_on_host(hosts="192.0.2.10", command="tail -100 /var/log/xxx/app.log")
+```
+
+在远端就把量降下来：`grep`、`awk`、`tail`、`sort | uniq -c`。工具的输出有上限，
+一次拉回几百 MB 日志既慢又没用。
+
+**部署**
+
+1. `put_file` 传包（本地路径用 `local_path`，几 MB 的包直接传，没有 256KB 上限）
+2. `run_on_host` 跑部署命令
+3. `run_on_host` 验证：端口在听、进程在、健康检查 200
+
+## 传文件
+
+`put_file`（写入远端）和 `get_file`（取回本机）走 **Termius 自己的 SFTP 通道**：在 tab 已经建立的 SSH 连接上
+开一个独立的 SFTP channel，**终端没有任何输出**——传 70MB 和传 7 字节一样安静。
+
+这也是它比本机 `scp` 强的地方：84 台里只有 11 台能被本机 `scp` 直连（45 台密钥未授权），
+而密码保存的主机照样能 `put_file`，因为连接在 Termius 里已经认证过了，SFTP 只是继承它。
+**不要为了"保险"退回 `scp`。**
+
+### put_file：没有大小上限
+
+旧的 256KB 限制只作用于 `run_script`，`put_file` 不经过那条路径。实测 70MB 一次传完，md5 一致。
+
+| 传什么 | 怎么传 |
+| --- | --- |
+| 文本、配置、几 KB 的脚本 | `content="..."` 直接给内容 |
+| 二进制、安装包、任意大小的文件 | `local_path="D:\\path\\to\\file"`，**几百 KB 以上一律用这个** |
+
+- `content=` 会把内容整个塞进 MCP 的 JSON 消息里驻留内存，大文件用它又慢又占内存
+- `mode="755"` 上传后 chmod，给可执行脚本用
+- `timeout` 默认 60 秒。几十 MB 的包要放大——实测 70MB 用了 `timeout=300`
+- **超过 64MB 时远端 md5 回读会跳过**，只校验精确字节数，返回里写 `md5 read-back skipped`。
+  数据本身没错，但工具不再替你核对 md5；要确认就自己 `run_on_host` 跑一次 `md5sum`
+
+### get_file：默认放行 256MB
+
+默认 `max_bytes` 是 **256MB**。这是一道防止误拉超大文件的护栏，**不是传输能力上限**——超过就在
+**下载前**拒绝，不会白传一遍。要更大的文件就显式传更大的 `max_bytes`。
+
+- `inline=true` 时 4KB 以内的文本直接把正文带回来，省一次读本地文件
+- 落到 `TERMIUS_FILE_DIR`（默认 `%LOCALAPPDATA%\termius-mcp\files`），权限 0600
+- 大文件同样要放大 `timeout`
+
+### 传整个目录
+
+`put_file` 只传单个文件。传目录就打包成单文件，不要因此在本地开 `scp`：
+
+```
+run_on_host:  tar czf /tmp/pkg.tgz -C /path/to/dir .
+put_file:     传 /tmp/pkg.tgz
+run_on_host:  tar xzf /tmp/pkg.tgz -C /目标目录
+```
+
+### 失败时的行为
+
+上传是**直接写目标路径**，没有先写临时文件再 rename。中途失败会在远端留下**部分文件**。
+所以传完要看返回值里是不是 `verified on both sides`，拿不准就自己 `wc -c` / `md5sum` 确认。
+`get_file` 用的是 `.part` 临时文件，失败会清掉，不会留下半个目标文件。
+
+### run_script：POSIX 走终端，本机 PowerShell 走本地文件
+
+**POSIX 主机**上脚本内容是**通过终端**上传的（base64 分块打进 shell），**保留 256KB 上限**。
+脚本超过这个量就先 `put_file` 落盘，再 `run_on_host` 执行。
+
+**本机 PowerShell tab**（`open_local_tab()` 开的）上，`run_script` 走另一条路：脚本和参数写到
+**本机**的临时目录（`%LOCALAPPDATA%\termius-mcp\files\kcscript-xxxx\`），再由一个小包装脚本执行。
+脚本正文**不进终端**，也不经过 PowerShell 的解析层——内联传参会被重新加引号，失败的脚本会报
+exit 0 而不是它自己的退出码（实测）。
+
+- **必须写明解释器**：`interpreter="powershell"` / `"bash"` / `"python3"`，或脚本自带 `#!`
+  行（`#!/bin/sh` 走 Git for Windows 的 bash，`#!/usr/bin/env python3` 走 PATH 里的 python3）。
+  两个都不写就明确报错拒绝——不替调用方猜语言。
+- `args` 按 Windows 规则切分（空白分隔、引号成组、反斜杠原样保留），逐个传给脚本。
+- 解释器不存在就报错说明找过哪里，不会换一个解释器跑出别的结果。
+- 目录每次调用唯一（`mkdtemp`），调用结束即删；两个 session 不会互相覆盖。
+
+**多机批量**
+
+```
+run_on_host(hosts=["#142", "#145", "devbox"], command="uptime", repeat=3, interval=5)
+```
+
+`repeat` / `interval` 是轮流采样 N 轮，适合观察负载变化。
+
+## 会话与被占用的 tab
+
+`list_terminal_sessions` 的 `opened by agent` 标记说明这个 tab 是本 agent 进程开的。
+**有没有这个标记不影响能不能用**——用户手动开的空闲 tab，`claim_terminal` 一样能接管。
+
+但有两种情况会被拒绝，这是对的，不要绕过：
+
+- tab 里正在跑前台程序（`tail -f`、`vim`、一个没跑完的安装）→ 报 `not at a shell prompt`。
+  接管它意味着发 `ctrl-c` 打断用户正在看的东西，工具拒绝得正确。
+- tab 已被另一个活跃会话 claim → 报已占用。
+
+**永远不要**为了"接管"而给用户正在看的 tab 发 ctrl-c / ctrl-d。
+
+## 一个工作 tab，不要开开关关
+
+用户 2026-12-06 明确要求：**同一个会话尽量只用一个 agent tab**，只要它没有命令在跑，就继续
+在里面执行，不要每条命令都新开/关闭。`open_local_tab()` 现在默认就是复用：
+
+- 调用时先找本会话自己开过的 Local Terminal tab；只要它停在 prompt、没有 dirty、没有被别的
+  session claim，就直接**复用**它并 claim，返回同一个 session id。
+- 如果那个 tab 正在跑前台程序（`Start-Sleep`、构建、`tail -f`），**不会打断**：先等最多
+  `REUSED_PROMPT_WAIT`（5 秒）看它是否回到 prompt；还没回就**另开一个**新 tab，原来的
+  程序继续跑。绝不发 ctrl-c。
+- `new_tab=true` 会强制新开一个；多个 agent tab 只在确实需要并行时用。
+- 复用会保留当前工作目录和 shell 变量：上一条命令的 `cd`/`export` 会影响下一条，
+  这正是"一个连续工作 tab"的预期。要一个干净环境就 `new_tab=true`。
+- `close_tab` / `close_all` 是**收尾**用的，不是每步之间用；命令之间不要关 tab。
+- 用户手开的 Local Terminal 永远不参与复用；只认 `.opened` token 是本会话的 tab。
+- 如果用户手动把 agent tab 关了，下次 `open_local_tab()` 会新开一个，不会报"复用失败"。
+
+### 自动命名与 rename
+
+新开的 tab 自动命名为 `<客户端前缀>-<session_tag>`：
+
+| 客户端 | 前缀 |
+| --- | --- |
+| 显式声明（`TERMIUS_CLIENT`） | `<TERMIUS_CLIENT>`，值会被清理成 `[A-Za-z0-9._-]` |
+| Claude Code（`CLAUDECODE`） | `cc` |
+| DSH（`DSH_SESSION_ID`） | `dsh` |
+| 识别不出 | `agent` |
+
+标题里的 tag 是**调用方传的 session_tag**，不是进程 id。同一目录下两种 agent 的写法并列：
+
+- DSH：`dsh-default-workspace`、第二个 `dsh-default-workspace-2`、远程 tab
+  `dsh-default-workspace-192.0.2.10`
+- Claude Code：`cc-default-workspace`、`cc-default-workspace-2`、远程 tab
+  `cc-default-workspace-192.0.2.10`
+
+**不传 tag 的旧调用方**才退回 `<前缀>-<短 id>`（客户端会话 id 去掉 `session-` 后的前 8 位，
+没有会话 id 时用进程 token 的前 8 位）。
+
+- **`TERMIUS_CLIENT` 最优先**：宿主愿意设置它时以它为准。
+  在 DSH 下它是**唯一可靠信号**——DSH 会把 MCP 子进程里所有 `DSH_` 开头的变量清掉
+  （`dsh-subprocess` 的 `scrubbedParentEnv`），`DSH_SESSION_ID` 永远到不了 server，
+  所以要靠插件侧在 `cordis.patch.yml` 里设 `env: {TERMIUS_CLIENT: dsh}`。
+  Claude Code 自带 `CLAUDECODE`，不需要额外声明。
+- **判定顺序 `CLAUDECODE` 优先于 `DSH_`**：DSH 委托出去的 Claude Code 同时带两组变量，
+  反了会把 CC 错标成 `dsh-`。
+- 复用已有 tab **不会**重写标题；只有新 tab 或标题为空/仍是 `Local Terminal` 时才命名。
+- `rename_tab(session, name)` 显式改名；只能改本会话自己的 tab，用户 tab/别人的 tab 会拒绝。
+- 实现上标题走 Termius 的 `UPDATE_TAB_TITLE` action，`payload.tabId` 必须是
+  `state.terminal.tabs[].id`（`/tabs/terminals/<uuid>`），不是 session uuid。不要用
+  `PATCH_TERMINAL_TAB` 或 `UPDATE_TERMINAL_TITLE`——它们看起来成功但 tab 栏不变。
+
+`open_local_tab()` 的底层 action 仍是 `OPEN_LOCAL_TERMINAL`（`payload.windowId`），
+不是点 `+`（这个 build 的 `+` 会开占位 New Tab）。
+
+## 关闭 tab
+
+- `close_tab(session)`：只允许关**本 MCP 进程打开过的** tab（判断依据是 `.opened` token）。
+  用户手开的 `Local Terminal`、别的 agent session 开的 tab，都会明确拒绝；已被别的活跃
+  session claim 的本进程 tab 也拒绝，避免把别人正在用的 tab 拉走。
+- `close_all()`：一次关闭本 MCP session 打开的全部 tab，返回 `closed N tab(s)`。没有
+  就返回 `closed 0 tab(s)`，不会误伤用户 tab。
+- `run_on_host(..., close_after=true)`：跑完把这次调用**新开**的 tab 关掉；复用已有 tab
+  时不会关。连不上的 tab 会留着看诊断信息，`close_after` 也不把它偷偷关掉。
+- `session` 参数可用 tab id 前缀、host name/label、address，也可用 `#<local_id>`；同一主机
+  有多个 tab 时 `#<local_id>` 会提示歧义，选具体 id。
+- 关闭动作走 Termius tab-bar 的 React `onCloseTab(tabPath)`。注意 `tabPath` 是
+  `state.terminal.tabs[].id`（形如 `/tabs/terminals/<uuid>`），不是 tab/session uuid；
+  传错 uuid 会静默无效。当前实现会先按 `terminalId` 找到 path，关闭后校验
+  `state.terminal.all` 和 `state.terminal.tabs` 都已移除，否则报错而不是假装成功。
+- 关闭成功后会清理该 tab 的 `.opened` / `.claim` / `.dirty` / `.shell` / `.lock` 状态文件，
+  之后 `connect_host` 同一主机会开一个干净的新 tab。
+
+## Local Terminal 也能用 `run_command`
+
+Termius 的 Local Terminal 是 **PowerShell 5.1**。`run_command` 原本只按 POSIX 的 `$?` 取退出码，
+在 PowerShell 里取不到，于是超时并把 tab 标成 blocked。**这个限制已经修掉。**
+
+server.py 会在第一次用到某个 tab 时探测它的**真实 shell**，之后按该 shell 自己的方式取退出码：
+
+| shell | 退出码怎么取 |
+| --- | --- |
+| POSIX（bash / zsh / sh） | `$?` |
+| PowerShell | `$LASTEXITCODE`，未设置时回落 `$?` |
+| cmd | `ERRORLEVEL` |
+| fish | `$status` |
+
+探测命令写成了三种 shell 各自解释出不同结果的形式（`${VAR:-default}` 是 POSIX 展开，
+PowerShell 当整体变量名、cmd 原样不展开），再把探测痕迹从屏幕和 scrollback 里清掉，用户看不见。
+
+识别结果缓存在 `LOCK_DIR/<tab>.shell`：
+
+- `shell_info` 看当前这个 tab 被判成了什么、依据是哪一行
+- `reset_shell` 忘掉结论并重新探测 —— 在 tab 里手打了 `bash`、`wsl`、`cmd` 之后必须重探
+
+所以本机 PowerShell tab 现在可以直接 `run_command`。要隔离用户的 tab，就先 `open_local_tab()`，
+拿到它返回的 session id 再 `run_command`，收尾时 `close_tab`。
+
+**本机命令走哪边的取舍**（用户 2026-12-06 明确要求「local 也能走 Termius，让我可以看到 agent 的行为」）：
+
+- **文件读写**走各自环境的文件工具（见开头表格），不必刷到终端。
+- **其余本机命令一律走 `open_local_tab()`**，包括只看不改的 `ls`、`git status`——没有
+  「太琐碎不值得开个终端」这个台阶。构建、跑脚本、git 提交/推送、启停进程尤其如此。
+- `open_local_tab()` 新开 tab 时会把新 tab 置为前台；复用已有 tab 时不会强行切焦点。
+  在用户正打字时开新 tab 前先说一声。
+
+### 什么时候值得借 Local Terminal
+
+用户想**看见** agent 在本机做什么时。shell 工具的输出只在对话里，用户看不到执行过程；
+走 Local Terminal 的每条命令都落在他眼前的真实终端里，他能看见、能接管、能叫停。
+
+实测可用的能力（2026-12-06 验证）：
+
+| 项 | 结果 |
+| --- | --- |
+| PowerShell 命令 | ✅ 退出码正确 |
+| 中文 / 特殊符号（`✓ ★ →`） | ✅ |
+| 管道、`Format-Table`、`Out-String` | ✅ |
+| 120 行长输出 | ✅ 一行不丢 |
+| 跨命令保持工作目录 | ✅ `Set-Location` 之后的下一条仍在 |
+| `run_script` 多行脚本 | ✅ 写明解释器（`interpreter="powershell"`）或脚本自带 `#!` 行 |
+
+**三个必须知道的限制：**
+
+1. **优先 `open_local_tab()` 自开一个**，别去抢用户正在用的那个 tab；只有用户明确说
+   「用我现在这个」时才 `claim_terminal` 接管他的 tab。
+2. **借用用户 tab 会占用他的窗口、污染他的命令历史和工作目录。** 用完必须 `Set-Location` 还原。
+3. **多行脚本**用 `run_script` 并写明解释器（见上一节）。
+
+因此：**本机除文件读写外，一律走 Local Terminal。** 用完的 tab 不必每条命令都关，
+收尾时 `close_tab`（自开的）或 `release_terminal`（借用的）。
+
+## 权限与安全
+
+- `sudo=true` 时 Termius 会用它自己保存的密码，密码不经过我、也不回传。密码被拒不会重试
+  （三次会锁账号）。
+- **会改变远程状态的操作先问用户**：重启服务、删文件、改配置、`kill` 进程、跑安装。
+  工具能跑通不代表该跑。
+- 只读诊断（`df`、`free`、`ps`、`uptime`、`tail`、`grep`）可以直接做。
+
+## 与 shell 工具的分工
+
+- 本机**文件读写** → 各自环境的文件工具，直接做
+- 本机**其余命令**（测试、构建、git、装包、查进程与端口、递归搜索、调 CLI）→ `open_local_tab()` 后 `run_command` / `run_script`，用完不急着关
+- 一切远程操作、传文件 → `mcp__termius__*`
+- **不要**用 shell 工具跑本机命令——用户看不见过程，卡住了也不知道；也**不要**用 `ssh user@host '...'`、`scp`、`rsync` 到远程、`ssh -t`
+
+例外只有两种，且要在回答里点明：文件工具读不了的临时探查；Termius 本身不可用（CDP 断了）时的应急。

@@ -287,6 +287,23 @@ SSH 密钥、硬件密钥与 known-host 记录里种下的秘密，不会出现�
 
 3. 在 Termius 里打开你想让 agent 用的标签。优先给它一个专属标签，而不是你正在打字的那一个。
 
+### 技能文件（可选）
+
+`skills/termius-remote-ops/SKILL.md` 是一份**复制过去就能用**的技能说明，给操作本服务器的
+agent 读：该用哪个工具、身份与标签标题怎么算、传文件保证什么又不保证什么、本地终端有哪些
+约定。它写成了 DeepSeek Harness 和 Claude Code 通吃的形式——真正有差异的三处（文件工具、
+shell 工具、标签前缀）在文首的对照表里点明。
+
+安装就是把这一个文件复制到你的客户端查找技能的位置：
+
+| 客户端 | 路径 |
+| --- | --- |
+| Claude Code | `~/.claude/skills/termius-remote-ops/SKILL.md` |
+| DeepSeek Harness | `~/.dsh/skills/termius-remote-ops/SKILL.md` |
+
+服务器本身不读这个文件。它是给 agent 的提示材料，不是配置——可以随便改、随便删，
+也可以复制到任意多台机器上。
+
 ### 配置
 
 | 变量 | 默认 | 含义 |

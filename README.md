@@ -318,6 +318,24 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
 3. Open the tabs you want the agent to use in Termius. Prefer a tab of its own over one you are typing in.
 
+### Skill (optional)
+
+`skills/termius-remote-ops/SKILL.md` is a ready-to-copy skill for an agent that drives this
+server: which tool to reach for, how identities and tab titles work, what file transfer
+guarantees and what it does not, and the conventions around local terminals. It is written to
+work unchanged under both DeepSeek Harness and Claude Code — the three places that genuinely
+differ (file tools, shell tool, tab prefix) are named in a table at the top.
+
+Install it by copying the single file where your client looks for skills:
+
+| Client | Path |
+| --- | --- |
+| Claude Code | `~/.claude/skills/termius-remote-ops/SKILL.md` |
+| DeepSeek Harness | `~/.dsh/skills/termius-remote-ops/SKILL.md` |
+
+Nothing in the server reads this file. It is prompt material for the agent, not configuration —
+edit or drop it freely, and copy it to as many machines as you like.
+
 ### Configuration
 
 | Variable | Default | Meaning |
