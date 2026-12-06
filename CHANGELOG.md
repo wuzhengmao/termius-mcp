@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.0 - 2026-12-06
+
+### Added
+- Runtime shell identification per tab. The first command typed into a tab runs one probe that
+  distinguishes POSIX (`bash`/`zsh`/`sh`), PowerShell, cmd and fish, and the answer is cached on
+  disk next to the tab's other markers so a later MCP process reuses it without typing the probe
+  again. The connection protocol is never consulted: a `local` tab can be PowerShell, bash (via
+  `wsl.exe`) or cmd, and an SSH host can end in any of them. The probe's echo and marker are
+  erased from the visible screen after it answers; an unrecognized shell fails fast with a clear
+  message instead of being treated as POSIX and timing out.
+- `shell_info(session?)` shows the identification and its evidence; `reset_shell(session?,
+  detect=true)` forgets it and probes again (after typing `bash`/`wsl.exe`/`cmd.exe` inside a tab,
+  for example).
+- PowerShell exit codes: `$LASTEXITCODE` for native commands (exact, e.g. `cmd /c "exit 3"` -> 3)
+  and `$?` for cmdlets (0/1). The command is wrapped in `try/catch/finally`, so a terminating
+  error (`throw`, `-ErrorAction Stop`) prints its text and reports 1 instead of skipping the
+  marker and timing out. cmd exit codes through `call echo ...%^ERRORLEVEL%` (a delayed
+  expansion, because `%ERRORLEVEL%` in the same line is expanded before the command runs). fish
+  uses `$status`.
+- A no-trailing-space prompt (`C:\Users\me>`, cmd.exe's default) is now recognised as idle.
+
+### Changed
+- `run_command` and `run_on_host` work on PowerShell, cmd, POSIX and fish tabs. `sudo=true`,
+  `run_script`, `put_file` and `get_file` refuse a non-POSIX tab with a clear message instead of
+  sending commands the shell cannot run.
+
+### Fixed
+- `run_command` on a Windows PowerShell tab no longer appends a POSIX `printf` marker that
+  PowerShell rejects, which used to report `status=timeout` and block the tab even though the
+  command itself had run.
+
 ## 0.4.0 - 2026-12-03
 
 ### Added

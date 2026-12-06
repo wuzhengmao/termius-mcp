@@ -180,6 +180,23 @@ class FakeBridge:
         self.windows = windows
         self.active = terms[0].id
         self.password = self.PASSWORD
+        # The existing end-to-end tests describe a tab whose shell was already identified
+        # (what a reused tab looks like). Seeding the cache keeps their `sent` / `ran`
+        # assertions about the caller's command only; test_shell_detection.py clears it
+        # to exercise the probe itself. Only under the isolated test lock dir, never in
+        # the real state directory.
+        for t in terms:
+            self._seed_shell(t)
+
+    def _seed_shell(self, t):
+        if server.LOCK_DIR == server._DEFAULT_LOCK_DIR:
+            return
+        try:
+            server._write_shell(t.id, {"kind": "posix", "family": "sh",
+                                       "version": "test", "at": time.time(),
+                                       "evidence": "(seeded by the test fixture)"})
+        except OSError:
+            pass
 
     async def __aenter__(self):
         return self

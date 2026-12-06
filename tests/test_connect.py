@@ -89,6 +89,7 @@ class ConnectBridge(FakeBridge):
                     t.sudo = self.sudo_mode
                     t.lines[:0] = list(self.banner)
                     self.terms[t.id] = t
+                    self._seed_shell(t)
                     self._pending[t.id] = {"local_id": h["local_id"], "label": h["label"],
                                            "address": h["address"], "reads": 0}
         return {"label": h["label"], "address": h["address"], "dry_run": bool(dry_run)}

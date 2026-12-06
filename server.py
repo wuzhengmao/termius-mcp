@@ -20,6 +20,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import base64
 import binascii
@@ -65,6 +66,9 @@ BRIDGE_ID = hashlib.sha1(BRIDGE.encode()).hexdigest()[:12]
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?")
 PROMPT_TAIL = re.compile(r"[$#%>❯]\s*$")
+# cmd.exe's default prompt is "$P$G": a drive path and ">", with NO trailing space.
+# PowerShell's is "PS <path>> " and already passes the trailing-space test above.
+CMD_PROMPT = re.compile(r"^(?:[A-Za-z]:\\[^>]*|\\\\[^>]*)>$")
 # oh-my-zsh robbyrussell ("➜  ~", "➜  repo git:(main) ✗"). Its prompt ends in a
 # directory name, so only a FULL-line match counts: anything typed after it breaks it.
 PROMPT_OMZ = re.compile(r"^➜ +\S+( git:\([^)]*\))?( ✗)?$")
@@ -93,8 +97,12 @@ def _at_prompt(read: dict) -> bool:
     Output such as "Downloading... 45%" fails: no space after the symbol."""
     line = ANSI.sub("", read["prompt_line"]).rstrip()
     before = ANSI.sub("", read.get("before_cursor", ""))
-    return (_is_prompt(line) and before.endswith(" ")
-            and bool(before.strip()) and line.endswith(before.rstrip()))
+    if (_is_prompt(line) and before.endswith(" ")
+            and bool(before.strip()) and line.endswith(before.rstrip())):
+        return True
+    # cmd.exe's default prompt ends at ">" with the cursor immediately after it. Only a
+    # line that really is a drive path prompt qualifies; "Done>" from a program does not.
+    return bool(CMD_PROMPT.fullmatch(line)) and before.rstrip() == line
 MAX_LINES = 200
 HINT_TABS = 8
 
@@ -154,6 +162,14 @@ Output costs
   when polling.
 - run_script and put_file take multi-line text as-is: do not fold a script into one
   command line or base64 it yourself.
+
+Shells
+- Each tab's interactive shell is identified at runtime, once, and cached: PowerShell,
+  cmd, POSIX (bash/zsh/sh) or fish. It is never inferred from the connection protocol.
+- run_command and run_on_host work on all four. `sudo=true`, run_script, put_file and
+  get_file need a POSIX shell and say so instead of failing obscurely.
+- shell_info shows what a tab was identified as; reset_shell forgets it and probes again
+  (useful after changing the shell inside a tab, e.g. typing `bash` or `wsl.exe`).
 """
 
 mcp = FastMCP("termius", instructions=INSTRUCTIONS)
@@ -577,6 +593,63 @@ def _raise_if_dirty(s: dict) -> None:
         raise RuntimeError(_dirty_message(s, reason))
 
 
+# ---------- shell identity ---------------------------------------------------
+# The interactive shell is a property of the TAB, not of Termius' connection protocol:
+# a local tab is PowerShell on a default Windows install, bash when Termius is pointed at
+# wsl.exe, cmd when it is pointed at cmd.exe, and an SSH host can end anywhere too. The
+# only trustworthy answer is the one the shell itself gives, so the first command typed
+# into a tab probes it and the answer is cached on disk next to the tab's other markers
+# (another MCP process may use the same tab later and must not probe it again).
+SHELL_KINDS = ("posix", "powershell", "cmd", "fish")
+SHELL_PROBE_TIMEOUT = float(os.environ.get("TERMIUS_SHELL_PROBE_TIMEOUT", "12"))
+SHELL_FISH_TIMEOUT = 5.0
+SHELL_CLEAN_TIMEOUT = 5.0
+# A probe is one short command plus one line of output. If a tab's buffer says the probe
+# used far more rows than that, do not erase an unbounded part of the user's screen.
+SHELL_CLEAN_MAX_ROWS = 40
+
+
+def _shell_path(tab_id: str) -> Path:
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".shell")
+
+
+def _read_shell(tab_id: str) -> dict | None:
+    try:
+        info = json.loads(_shell_path(tab_id).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(info, dict) or info.get("kind") not in SHELL_KINDS + ("unknown",):
+        return None
+    return info
+
+
+def _write_shell(tab_id: str, info: dict) -> None:
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(_shell_path(tab_id), info, ".shtmp")
+
+
+def _clear_shell(tab_id: str) -> None:
+    _shell_path(tab_id).unlink(missing_ok=True)
+
+
+def _shell_name(info: dict) -> str:
+    kind = info.get("kind") or "unknown"
+    family = info.get("family")
+    version = info.get("version")
+    if kind in ("posix", "fish") and family:
+        return family + (f" {version}" if version else "")
+    return kind
+
+
+def _unknown_shell_message(s: dict, reason: str, evidence: str = "") -> str:
+    seen = f" The shell said: {evidence}" if evidence else ""
+    return (f"could not identify the shell in tab {s['name']} ({s['id'][:8]}): {reason}."
+            f"{seen} Nothing was run and the result was cached, so the next command will "
+            "fail the same way instead of typing into an unknown shell again. Fix the tab "
+            f"(or use a supported shell), then call reset_shell(session='{s['id'][:8]}') "
+            "to probe it again.")
+
+
 def _mine(c: dict | None) -> bool:
     return bool(c) and c.get("token") == OWNER["token"]
 
@@ -636,7 +709,7 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
     try:
         live = {s["id"] for s in sessions}
         stale = [f for f in LOCK_DIR.iterdir()
-                 if f.suffix in (".opened", ".claim", ".lock", ".dirty")
+                 if f.suffix in (".opened", ".claim", ".lock", ".dirty", ".shell")
                  and TAB_STEM.match(f.stem) and f.stem not in live]
     except OSError:
         return
@@ -1354,6 +1427,17 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                     _claim_path(tid).unlink(missing_ok=True)
 
 
+async def _require_posix(p: Page, s: dict) -> dict:
+    """File transfer and run_script are built from POSIX tools (base64, wc, md5sum, sh).
+    Refusing early on anything else is clearer than a chain of "command not recognized"."""
+    shell = await _ensure_shell(p, s)
+    if shell.get("kind") != "posix":
+        raise ValueError(f"file transfer and run_script need a POSIX shell; this tab is "
+                         f"{_shell_name(shell)}. Use run_command for one command line, or "
+                         "connect to a POSIX host.")
+    return shell
+
+
 async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict:
     """One command that must succeed, or the transfer stops and says where. A missing
     exit code is a failure here, not a pass: without it there is no evidence the step
@@ -1470,6 +1554,7 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
     data = (Path(local_path).read_bytes() if local_path is not None
             else content.encode())
     async with _target(host, session, timeout, keep) as (p, s):
+        await _require_posix(p, s)
         md5 = await _put_bytes(p, s, data, remote_path, timeout)
         if mode:
             await _step(p, s, f"chmod {shlex.quote(mode)} {shlex.quote(remote_path)}",
@@ -1488,6 +1573,7 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     the host first (grep / tail / sort | uniq -c) rather than moving it all."""
     _one_line(remote_path, "remote_path")
     async with _target(host, session, timeout, keep) as (p, s):
+        await _require_posix(p, s)
         data = await _get_bytes(p, s, remote_path, max_bytes, timeout)
     XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     local = XFER_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
@@ -1536,6 +1622,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
             raise ValueError("interpreter is empty")
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
     async with _target(host, session, timeout, keep) as (p, s):
+        await _require_posix(p, s)
         try:
             await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
             if shebang and not interpreter:
@@ -1738,6 +1825,32 @@ def _rc_suffix(mark: str) -> str:
     return f"; printf '\\n{mark}=%s\\n' $?"
 
 
+def _ps_rc_suffix(mark: str) -> str:
+    # $LASTEXITCODE is the exact code of a native command and is $null after a cmdlet.
+    # A terminating error (throw / -ErrorAction Stop) would otherwise skip the marker;
+    # catch it, print it, and let finally print the marker last. $? is the success flag of
+    # the last command when no native code exists.
+    return (f'Write-Output ([string][char]10 + "{mark}=" + '
+            '$(if (-not $__kcrcOK) { 1 } elseif ($null -ne $LASTEXITCODE) '
+            '{ $LASTEXITCODE } else { [int](-not $?) })); '
+            'Remove-Variable __kcrcOK -ErrorAction SilentlyContinue }')
+
+
+PS_PREFIX = "$global:LASTEXITCODE = $null; $__kcrcOK = $true; try { "
+PS_MIDDLE = (" } catch { $__kcrcOK = $false; "
+             "Write-Output (($_ | Out-String).TrimEnd()) } finally { ")
+
+
+def _cmd_rc_suffix(mark: str) -> str:
+    # %ERRORLEVEL% would be expanded when the whole line is parsed, i.e. BEFORE the
+    # command runs. `call` forces a second expansion, after it has run.
+    return f" & echo.& call echo {mark}=%^ERRORLEVEL%"
+
+
+def _fish_rc_suffix(mark: str) -> str:
+    return f"; printf '\\n{mark}=%s\\n' $status"
+
+
 def _rc_re(mark: str) -> re.Pattern:
     return re.compile(rf"^{re.escape(mark)}=(-?\d+)$")
 
@@ -1779,8 +1892,8 @@ def _has_comment(command: str) -> bool:
     return False
 
 
-def _with_rc(command: str, mark: str) -> str:
-    """What to type so the shell reports the exit code. Only the checks that are exact
+def _with_rc_posix(command: str, mark: str) -> str:
+    """What to type so a POSIX shell reports the exit code. Only the checks that are exact
     are made here; the rest is handled by requiring the marker before a call counts as
     done, and by blocking the tab when it does not come back."""
     base = command.rstrip()
@@ -1804,6 +1917,74 @@ def _with_rc(command: str, mark: str) -> str:
     if not base:
         raise ValueError("empty command")
     return base + _rc_suffix(mark)
+
+
+# PowerShell's line continuation and the tails that leave it waiting for an expression.
+PS_OPEN_TAIL = ("|", "||", "&&", "{", "(", "`", ">", ">>", "2>", "*>")
+# cmd.exe's own line continuation, plus a pipeline/AND tail that is not finished.
+CMD_OPEN_TAIL = ("|", "||", "&&", "^")
+# `rem ...` and the `::` label trick consume the rest of the line, marker included.
+CMD_COMMENT = re.compile(r"^\s*@?\s*(?:rem(?:\s|$)|::)", re.IGNORECASE)
+
+
+def _with_rc_powershell(command: str, mark: str) -> str:
+    base = command.rstrip()
+    if base.endswith(";"):
+        base = base[:-1].rstrip()
+    if not base:
+        raise ValueError("empty command")
+    if base.endswith(PS_OPEN_TAIL):
+        raise ValueError(f"this command ends in {base[-3:].strip()!r}, so PowerShell would "
+                         "wait for the rest of it, or the exit-code marker would become "
+                         "part of a pipeline/expression. Send one complete command.")
+    if _has_comment(command):
+        raise ValueError("a PowerShell comment would swallow the exit-code marker, and "
+                         "then there is no way to tell this command apart from one that "
+                         "never finished. Drop the comment.")
+    return PS_PREFIX + base + PS_MIDDLE + _ps_rc_suffix(mark)
+
+
+def _with_rc_cmd(command: str, mark: str) -> str:
+    base = command.rstrip()
+    if base.endswith(CMD_OPEN_TAIL):
+        raise ValueError(f"this command ends in {base[-3:].strip()!r}, so cmd would wait "
+                         "for the rest of it. Send one complete command.")
+    if base.endswith("&"):                      # `cmd &` is complete; the suffix adds its own
+        base = base[:-1].rstrip()
+    if not base:
+        raise ValueError("empty command")
+    if CMD_COMMENT.match(base):
+        raise ValueError("a rem/:: comment would swallow the exit-code marker, and then "
+                         "there is no way to tell this command apart from one that never "
+                         "finished. Drop the comment.")
+    return base + _cmd_rc_suffix(mark)
+
+
+def _with_rc_fish(command: str, mark: str) -> str:
+    base = command.rstrip()
+    if base.endswith(";"):
+        base = base[:-1].rstrip()
+    if not base:
+        raise ValueError("empty command")
+    if base.endswith(("|", "||", "&&")):
+        raise ValueError(f"this command ends in {base[-3:].strip()!r}, so fish would "
+                         "wait for the rest of it. Send one complete command.")
+    if _has_comment(command):
+        raise ValueError("a fish comment would swallow the exit-code marker, and then "
+                         "there is no way to tell this command apart from one that never "
+                         "finished. Drop the comment.")
+    return base + _fish_rc_suffix(mark)
+
+
+def _with_rc(command: str, mark: str, kind: str = "posix") -> str:
+    """What to type so the identified shell reports the exit code."""
+    if kind == "powershell":
+        return _with_rc_powershell(command, mark)
+    if kind == "cmd":
+        return _with_rc_cmd(command, mark)
+    if kind == "fish":
+        return _with_rc_fish(command, mark)
+    return _with_rc_posix(command, mark)
 
 
 def _take_rc(body: list[str], mark: str) -> tuple[list[str], int | None]:
@@ -1854,7 +2035,8 @@ async def _answer_sudo(p: Page, s: dict) -> None:
 
 
 async def _run_locked(p: Page, s: dict, command: str, timeout: int,
-                      sudo_mark: str | None = None, rc_re: re.Pattern | None = None):
+                      sudo_mark: str | None = None, rc_re: re.Pattern | None = None,
+                      prompt_only: bool = False):
     if not s["connected"]:
         raise RuntimeError(f"session {s['name']} is disconnected")
     before = await p.call("read", s["id"])
@@ -1949,6 +2131,13 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
                 and (tail == prompt or (_at_prompt(data) and stable >= 4)):
             status = "done"
             break
+        # The shell-identification probe asks for no exit code: a shell that rejected the
+        # command (fish reports a syntax error) is back at a prompt with no marker. A
+        # stable, genuine prompt is then a finished probe, not a reason to wait out the
+        # timeout. Only detection/cleanup pass this; ordinary commands never do.
+        if prompt_only and _at_prompt(data) and stable >= 4:
+            status = "returned"
+            break
         if stable >= 8 and tail.endswith((":", "?", "]")):
             status = "waiting-for-input"
             break
@@ -1956,12 +2145,192 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
     return status, last, prompt
 
 
+# ---------- shell identification --------------------------------------------
+# One line that means different things on purpose:
+#   POSIX      ${VAR:-default} expands (to the value, or "none")
+#   PowerShell ${...} is one variable name, ":" and "-" included -> empty
+#   cmd        no expansion at all -> the source text comes back literally
+# The nonce makes the line unforgeable by whatever was on screen before, and `echo` is
+# available (as an alias) in all of them. Fish rejects the syntax, so it gets a second,
+# fish-only probe before the answer is called unknown.
+def _shell_probe_cmd(nonce: str) -> str:
+    return ('echo "@@B=${BASH_VERSION:-none}@@P=${PSVersionTable:-none}'
+            '@@Z=${ZSH_VERSION:-none}@@N=' + nonce + '@@C=%OS%@@' '"')
+
+
+def _shell_probe_re(nonce: str) -> re.Pattern:
+    return re.compile(r'^"?@@B=(.*?)@@P=(.*?)@@Z=(.*?)@@N='
+                      + re.escape(nonce) + r'@@C=(.*?)@@"?$')
+
+
+def _fish_probe_cmd(nonce: str) -> str:
+    return ('set -q version; and echo "@@FISH=' + nonce + '=$version@@"')
+
+
+def _fish_probe_re(nonce: str) -> re.Pattern:
+    return re.compile(r'^"?@@FISH=' + re.escape(nonce) + r'=(.*?)@@"?$')
+
+
+def _classify_shell_probe(b: str, p: str, z: str, c: str) -> dict:
+    """What the four fields say. Only the shell itself produced these; protocol,
+    terminal path and OS name are deliberately not consulted."""
+    if c == "Windows_NT" or b.startswith("${BASH_VERSION"):
+        return {"kind": "cmd", "family": "cmd", "version": ""}
+    if "none" in (b, p, z):
+        family = "bash" if b not in ("", "none") else ("zsh" if z not in ("", "none")
+                                                        else "sh")
+        version = b if family == "bash" else (z if family == "zsh" else "")
+        return {"kind": "posix", "family": family, "version": version}
+    if not b and not p and not z and c == "%OS%":
+        return {"kind": "powershell", "family": "powershell", "version": ""}
+    return {"kind": "unknown", "family": "", "version": "",
+            "reason": "the probe line did not match a known shell"}
+
+
+def _parse_shell_probe(lines: list[str], nonce: str) -> dict | None:
+    rx = _shell_probe_re(nonce)
+    for line in reversed(lines or []):
+        m = rx.match(line.strip())
+        if not m:
+            continue
+        info = _classify_shell_probe(*(x.strip() for x in m.groups()))
+        info["evidence"] = line.strip()[:200]
+        return info
+    return None
+
+
+def _parse_fish_probe(lines: list[str], nonce: str) -> dict | None:
+    rx = _fish_probe_re(nonce)
+    for line in reversed(lines or []):
+        m = rx.match(line.strip())
+        if m:
+            return {"kind": "fish", "family": "fish", "version": m.group(1).strip(),
+                    "evidence": line.strip()[:200]}
+    return None
+
+
+def _cleanup_shell_cmd(kind: str, ups: int) -> str:
+    """A command that erases the probe's echo and output from the visible screen and
+    leaves the cursor where the probe started (so the fresh prompt redraws there)."""
+    if kind == "powershell":
+        return ('[Console]::Write(([char]13)+([char]27)+"[2K"+'
+                '(([char]27)+"[1A"+([char]13)+([char]27)+"[2K")*%d)' % ups)
+    if kind == "cmd":
+        # cmd writes its next prompt after a newline, so erase the residue and then move
+        # one row above where the prompt should land; the newline puts it back there.
+        return ('powershell -NoProfile -Command "[Console]::Write(([char]13)+([char]27)'
+                "+'[2K'+(([char]27)+'[1A'+([char]13)+([char]27)+'[2K')*%d+"
+                "([char]27)+'[1A')\"" % ups)
+    seq = "\\r\\033[2K" + "\\033[1A\\r\\033[2K" * ups
+    return f"printf '{seq}'"
+
+
+async def _cleanup_shell_probe(p: Page, s: dict, kind: str, p0: int) -> None:
+    """Best effort: a failed cleanup must not fail the command that needs the shell. The
+    tab's prompt check is the real guard against typing into a half-cleaned screen."""
+    try:
+        d = await p.call("read", s["id"])
+        p1 = int(d.get("prompt_row") or 0)
+        cols = max(20, int(d.get("cols") or 80))
+        prompt = ANSI.sub("", d.get("prompt_line") or "").rstrip()
+        rows = p1 - p0
+        if rows <= 0:
+            return
+        rows = min(rows, SHELL_CLEAN_MAX_ROWS)
+        sep = 0 if kind == "cmd" else 1
+        width = 1
+        cmd = ""
+        for _ in range(6):
+            ups = rows + width
+            cmd = _cleanup_shell_cmd(kind, ups)
+            wrapped = max(1, math.ceil((len(prompt) + sep + len(cmd)) / cols))
+            if wrapped == width:
+                break
+            width = wrapped
+        await _run_locked(p, s, cmd, SHELL_CLEAN_TIMEOUT, prompt_only=True)
+    except Exception:
+        return
+
+
+async def _run_probe_locked(p: Page, s: dict, command: str, timeout: int,
+                            rc_re: re.Pattern, tries: int = 3):
+    """Run a probe, retrying only failures that happened BEFORE anything ran: a newly
+    connected tab can still be drawing its banner/prompt when run_on_host reaches it, and
+    treating that as "a command is running" made the first run_on_host fail at random.
+    A user's command is never retried this way."""
+    for attempt in range(tries):
+        try:
+            return await _run_locked(p, s, command, timeout,
+                                     rc_re=rc_re, prompt_only=True)
+        except RuntimeError as e:
+            transient = any(text in str(e) for text in (
+                "screen is still changing", "not at a shell prompt",
+                "typed command never settled"))
+            if not transient or attempt + 1 >= tries:
+                raise
+            await asyncio.sleep(0.6)
+
+
+async def _detect_shell(p: Page, s: dict) -> dict:
+    """Probe once, classify, and remove the probe from the user's screen. NEVER consults
+    `protocol`: a local tab can be PowerShell, bash (via wsl.exe) or cmd, and an SSH host
+    can be any of them too."""
+    before = await p.call("read", s["id"])
+    p0 = int(before.get("prompt_row") or 0)
+    nonce = uuid.uuid4().hex[:8]
+    status, last, _ = await _run_probe_locked(
+        p, s, _shell_probe_cmd(nonce), SHELL_PROBE_TIMEOUT, _shell_probe_re(nonce))
+    lines = _clean(last or [])
+    info = _parse_shell_probe(lines, nonce)
+    if info is None and status == "returned":
+        # Fish rejects ${var:-default}; ask it in a syntax only fish accepts.
+        fnonce = uuid.uuid4().hex[:8]
+        fstatus, flast, _ = await _run_probe_locked(
+            p, s, _fish_probe_cmd(fnonce), SHELL_FISH_TIMEOUT, _fish_probe_re(fnonce))
+        info = _parse_fish_probe(_clean(flast or []), fnonce)
+        if info is not None:
+            status, lines = fstatus, _clean(flast or [])
+        else:
+            status = fstatus        # a fish probe that timed out is still a bad state
+    if info is None:
+        evidence = " / ".join(lines[-2:])[:300] if lines else ""
+        bad_state = status in ("timeout", "waiting-for-input")
+        if bad_state:
+            _mark_dirty(s["id"], f"the shell-identification probe did not finish "
+                                 f"(status={status})")
+            reason = f"the probe did not come back within {SHELL_PROBE_TIMEOUT:g}s"
+        else:
+            reason = ("the probe came back but matched no supported shell (POSIX, "
+                      "PowerShell, cmd or fish)")
+            await _cleanup_shell_probe(p, s, "posix", p0)
+        return {"kind": "unknown", "reason": reason, "evidence": evidence,
+                "at": time.time()}
+    await _cleanup_shell_probe(p, s, info["kind"], p0)
+    info["at"] = time.time()
+    return info
+
+
+async def _ensure_shell(p: Page, s: dict) -> dict:
+    """The tab's identified shell, probing once if needed. The answer is cached on disk:
+    another MCP process may work the same tab after this one exits, and it must not add
+    a second probe to the user's screen."""
+    info = _read_shell(s["id"])
+    if info is None:
+        info = await _detect_shell(p, s)
+        _write_shell(s["id"], info)
+    if info.get("kind") == "unknown":
+        raise RuntimeError(_unknown_shell_message(
+            s, info.get("reason") or "unknown shell", info.get("evidence") or ""))
+    return info
+
+
 async def _run_one(p: Page, s: dict, typed: str, timeout: int,
-                   sudo_mark: str | None = None) -> dict:
+                   sudo_mark: str | None = None, shell: dict | None = None) -> dict:
     """Type one prepared line and return {status, rc, body}: the OUTPUT only, with the
     echo, the prompt, the exit-code marker and any sudo prompt taken out."""
     mark = _rc_mark()
-    status, last, _ = await _run_locked(p, s, _with_rc(typed, mark), timeout,
+    kind = (shell or {}).get("kind", "posix")
+    status, last, _ = await _run_locked(p, s, _with_rc(typed, mark, kind), timeout,
                                         sudo_mark=sudo_mark, rc_re=_rc_re(mark))
     body = list(last or [])
     if status == "done" and body:
@@ -2014,11 +2383,15 @@ async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False
     -- not a model of shell grammar -- is what keeps the next command out of a running
     program or a continuation prompt."""
     _raise_if_dirty(s)
+    shell = await _ensure_shell(p, s)
+    if sudo and shell.get("kind") != "posix":
+        raise ValueError(f"sudo=true is only supported on a POSIX shell; this tab is "
+                         f"{_shell_name(shell)}")
     if not sudo:
-        out = await _run_one(p, s, command, timeout)
+        out = await _run_one(p, s, command, timeout, shell=shell)
     else:
         await _sudo_preauth(p, s, timeout)
-        out = await _run_one(p, s, _sudo_wrap(command), timeout)
+        out = await _run_one(p, s, _sudo_wrap(command), timeout, shell=shell)
     if out["status"] != "done":
         _mark_dirty(s["id"], f"the last command did not finish (status={out['status']})")
     return out
@@ -2065,6 +2438,51 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
             out = await _exec(p, s, command, timeout, sudo=sudo)
             _touch_claim(s)        # a long command must not leave the claim looking idle
     return _fmt_result(s["name"], out, MAX_LINES)
+
+
+@mcp.tool(annotations=READ)
+async def shell_info(session: str | None = None) -> str:
+    """Show which shell this tab was identified as (posix/bash/zsh/sh, powershell, cmd or
+    fish), when it was detected, and the line the shell itself produced as evidence. The
+    identification is cached per tab; use reset_shell to forget and probe again."""
+    async with Page() as p:
+        s = await _resolve(p, session)
+    info = _read_shell(s["id"])
+    if info is None:
+        return (f"[{s['name']}] shell not identified yet. The first command typed into this "
+                f"tab probes it; reset_shell(session='{s['id'][:8]}') probes now.")
+    if info.get("kind") == "unknown":
+        return (f"[{s['name']}] shell NOT identified: {info.get('reason')}. "
+                f"Evidence: {info.get('evidence') or '(none)'}. The next command will fail "
+                f"without typing; fix the tab, then call reset_shell(session='{s['id'][:8]}').")
+    return (f"[{s['name']}] shell={_shell_name(info)} (kind={info['kind']}); "
+            f"detected {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(info.get('at', 0)))}; "
+            f"evidence: {info.get('evidence') or '(none)'}")
+
+
+@mcp.tool(annotations=EXEC)
+async def reset_shell(session: str | None = None, detect: bool = True) -> str:
+    """Forget a tab's cached shell identification and (default) probe it again now.
+    detect=true types the probe, so the tab must be claimed by this session; detect=false
+    only forgets the answer, and the next command probes it."""
+    async with Page() as p:
+        s = await _resolve(p, session, strict=True)
+        if not detect:
+            _clear_shell(s["id"])
+            return (f"[{s['name']}] shell identification forgotten; it will be probed "
+                    "again by the next command.")
+        async with _tab_lock(s):
+            _require_claim(s)
+            _raise_if_dirty(s)
+            _clear_shell(s["id"])
+            info = await _detect_shell(p, s)
+            _write_shell(s["id"], info)
+            _touch_claim(s)
+    if info.get("kind") == "unknown":
+        return (f"[{s['name']}] shell NOT identified: {info.get('reason')}. "
+                f"Evidence: {info.get('evidence') or '(none)'}")
+    return (f"[{s['name']}] shell={_shell_name(info)} (kind={info['kind']}); cached; "
+            f"evidence: {info.get('evidence') or '(none)'}")
 
 
 if __name__ == "__main__":

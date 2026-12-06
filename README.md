@@ -49,6 +49,7 @@ What that means in practice:
 |---|---|
 | Read | `list_hosts`, `list_keychain` (names only, whitelisted fields), `list_terminal_sessions`, `read_terminal` (screen, full scrollback, or only what is new since your last read) |
 | Execute | `run_command` types one command, waits for the prompt to return, and returns that command's output and its exit code (echo, prompt and the command text stripped) |
+| Shells | The interactive shell is identified per tab at runtime -- POSIX (bash/zsh/sh), PowerShell, cmd or fish -- never from the connection protocol, and the answer is cached. The exit code is read in that shell's own way: `$?` on POSIX, `$LASTEXITCODE`/`$?` on PowerShell, `ERRORLEVEL` on cmd, `$status` on fish. `shell_info` shows the identification; `reset_shell` forgets it and probes again |
 | Several hosts at once | `run_on_host` connects, claims, runs and releases by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
 | Root | `sudo=true` on `run_command`, `run_on_host` and `run_script`: Termius types its own saved password for the host; this server neither reads nor returns it |
 | Files | `put_file` and `get_file` move a file without pasting it into a command line (base64 in chunks, md5 compared on both sides); `run_script` runs a multi-line script with no quoting to escape |
@@ -71,12 +72,14 @@ Not included: opening a local terminal or a new window, connecting to an address
 | `list_keychain()` | read | Identities (only whether a password exists), SSH key names, hardware key names, known-host key types |
 | `list_terminal_sessions()` | read | Open tabs: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner |
 | `read_terminal(session?, lines=40, scrollback=false, new_only=false)` | read | Last `lines` lines of the screen, the whole history (capped at 200 lines), or only what appeared since this session's previous read of that tab |
+| `shell_info(session?)` | read | Which shell this tab was identified as (kind, family/version, detection time, and the line the shell itself produced as evidence). Never consults the connection protocol |
+| `reset_shell(session?, detect=true)` | **execute** | Forget a tab's cached shell identification; `detect=true` probes it again now (the tab must be claimed), `detect=false` leaves the next command to probe it |
 | `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this session's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another session is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text |
 | `claim_terminal(session)` | claim | Take exclusive input rights on a tab |
 | `release_terminal(session)` | claim | Give them up (only the owner can) |
 | `send_text(text, session)` | input | Type text without pressing Enter; rejects newlines |
 | `send_key(key, session)` | input | One control key from a fixed list |
-| `run_command(command, session, timeout=30, sudo=false)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. `sudo=true` runs it as root, with Termius typing its own saved password |
+| `run_command(command, session, timeout=30, sudo=false)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. Works in PowerShell, cmd, POSIX and fish (the tab's shell is identified once, on first use); `sudo=true` runs it as root, with Termius typing its own saved password, on a POSIX shell only |
 | `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs claimed |
 | `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false)` | **execute** | Uploads a multi-line script to a temp file, runs it, removes it, returns output and `exit=N`. A `#!` line is honoured, otherwise `sh`, or `interpreter` names one |
 | `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false)` | **execute** | Writes a file on the host: base64'd here, typed in 1024-character chunks, decoded there, md5 compared on both sides. `mode` chmods it afterwards |
@@ -105,7 +108,8 @@ call and **nothing is typed**.
    caller waits up to 5 s, then is refused rather than queued behind a long command.
 4. **Claim.** The tab must be claimed by this session.
 5. **Prompt check** (`run_command` only). The cursor must sit right after a prompt symbol and a
-   space (`$ `, `% `, `# `, `> `, `❯ ` or the oh-my-zsh default) with nothing to its right, and
+   space (`$ `, `% `, `# `, `> `, `❯ ` or the oh-my-zsh default) with nothing to its right, or
+   after cmd.exe's default `C:\path>` prompt (which has no trailing space), and
    the screen must stay unchanged for 0.3 s. If a command is still running, text is already
    typed, or a program is drawing (`Downloading... 45%`), the call is refused: keystrokes would
    otherwise land in the running program's stdin and be executed later at an unpredictable moment.
@@ -215,15 +219,15 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
        "termius": {
          "command": "uv",
          "args": ["run", "--quiet", "--script", "/path/to/server.py"],
-         "autoApprove": ["list_hosts", "list_keychain", "list_terminal_sessions", "read_terminal"]
+         "autoApprove": ["list_hosts", "list_keychain", "list_terminal_sessions", "read_terminal", "shell_info"]
        }
      }
    }
    ```
 
    Auto-approve only the read tools. Leave `connect_host`, `claim_terminal`, `release_terminal`,
-   `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`, `put_file` and `get_file`
-   on manual approval so a human sees each command before it runs.
+   `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`, `put_file`, `get_file`
+   and `reset_shell` on manual approval so a human sees each command before it runs.
 
 3. Open the tabs you want the agent to use in Termius. Prefer a tab of its own over one you are typing in.
 
@@ -236,6 +240,7 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 | `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>` | Where `get_file` writes downloads (directory 0700, files 0600) |
 | `TERMIUS_LOCK_WAIT` | `5` | Seconds to wait for the per-tab call lock |
 | `TERMIUS_SETTLE` | `0.3` | Seconds the screen must stay unchanged before `run_command` types |
+| `TERMIUS_SHELL_PROBE_TIMEOUT` | `12` | Seconds the one-time shell-identification probe may take before the tab is called unrecognized |
 | `TERMIUS_CLAIM_IDLE` | `900` | Seconds without an input call before a claim expires |
 | `TERMIUS_HOSTKEY` | `add` | `connect_host` and a first-time host-key prompt: `add` presses "Add and continue", `once` presses "Continue", `ask` presses nothing. A changed key is never accepted |
 | `TERMIUS_CONNECT_ALLOW` | unset | Comma-separated host labels `connect_host` may open; unset allows every saved host |
