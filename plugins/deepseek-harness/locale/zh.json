@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Termius 会话",
+    "description": "直接操作你 Termius 里的会话：在已保存的主机上执行命令、读写终端内容、收发文件。装好即用，自动准备 Python 运行时与配套 skill。",
+    "detail": "README.md"
+  }
+}

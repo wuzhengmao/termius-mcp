@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Termius Sessions",
+    "description": "Drives the sessions you already have in Termius: run commands on saved hosts, read terminal output, move files. Works out of the box — the Python runtime and the companion skill are provisioned automatically.",
+    "detail": "README.md"
+  }
+}

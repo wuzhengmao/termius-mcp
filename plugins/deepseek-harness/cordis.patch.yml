@@ -1,0 +1,11 @@
+# dsh-termius-mcp · bundle patch layer
+#
+# 一行 Host 插件：包根入口 lib/index.js 是 Host 半端（ESM，只有具名导出
+# { name, inject, apply }，绝不能有 default export —— DSH loader 会把 ESM
+# 默认导出当成插件本体，从而丢掉 name / inject 元数据）。
+#
+# 本包不需要任何配置项：Python 解释器探测、venv 创建、依赖安装与 MCP 注册
+# 全部由插件自己在运行时完成。
+- insert:
+    - id: termius-mcp
+      name: dsh-termius-mcp

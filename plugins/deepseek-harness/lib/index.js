@@ -1,0 +1,219 @@
+/**
+ * dsh-termius-mcp · Host 半端入口（ESM）。
+ *
+ * 装好本包即自动获得两样东西，用户不需要配路径、不需要手动建 Python 环境：
+ *   1. `termius-remote-ops` skill —— `ctx.skills.register()`，在 apply 里**同步**完成；
+ *   2. `termius` MCP 服务器 —— 先把 Python 运行时准备好（探测解释器 → 建 venv →
+ *      装依赖），就绪后 `ctx.mcpManager.register()` 交给 DSH 托管。
+ *
+ * 导出形态：**只有具名导出** `{ name, inject, apply }`。
+ *   ⚠ 绝不能加 `export default`：DSH loader 会把 ESM 默认导出当成插件本体，
+ *   于是 name/inject 等元数据全部丢失。
+ *   `apply` 的返回值会被 cordis 当作 effect 解释，只允许 undefined / 清理函数 /
+ *   thenable / Iterator，返回普通对象会抛 `TypeError("Invalid effect")`，所以这里
+ *   **不返回任何东西**，清理逻辑一律通过 `ctx.effect` 登记。
+ *
+ * 失败策略：Python 引导失败属于「MCP 暂时用不了」，不是「DSH 装坏了」，
+ * 因此只写日志并把原因说清楚，**绝不从 apply 抛出**——否则插件行会变成 failed，
+ * 连带 skill 一起失效。
+ *
+ * @module dsh-termius-mcp
+ */
+
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { RuntimeBootstrapError, ensureRuntime, parsePep723 } from './provision.mjs'
+import { parseSkillMarkdown } from './skill.mjs'
+
+/** 宿主侧插件名（Loader 诊断用）。 */
+export const name = 'dsh-termius-mcp'
+
+/**
+ * 硬依赖只有 skills：skill 注册是本包的主功能之一，skills 服务必须就绪。
+ * mcpManager 走运行时 `ctx.get('mcpManager')` 探测——它在引导结束时必然已就绪，
+ * 但不必为它阻塞插件装载。
+ */
+export const inject = ['skills']
+
+/** MCP 服务器在 DSH 里的名字（工具前缀 `mcp__termius__*`）。 */
+const MCP_SERVER_NAME = 'termius'
+
+/** 工具调用超时：Termius 里跑长命令（部署、构建）需要宽裕的时间。 */
+const TOOL_CALL_TIMEOUT_MS = 180_000
+
+/** 首次启动要等 pip 装依赖，给足启动预算。 */
+const STARTUP_TIMEOUT_MS = 120_000
+
+const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const SERVER_PY = join(PACKAGE_ROOT, 'runtime', 'server.py')
+const SKILL_MD = join(PACKAGE_ROOT, 'SKILL.md')
+
+/**
+ * 插件装配。
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx 宿主上下文
+ * @param {{ bootstrap?: typeof ensureRuntime }} [config] patch 层配置；生产环境为空
+ * @returns {undefined} cordis 插件契约：不得返回普通对象
+ */
+export function apply(ctx, config) {
+  /**
+   * 宿主 logger 可能因平台差异缺方法，任何情况下都不让日志本身炸掉主流程。
+   *
+   * @param {'info' | 'warn' | 'error'} level
+   * @param {string} message
+   * @param {unknown} [detail]
+   */
+  const log = (level, message, detail) => {
+    try {
+      const sink = ctx.logger?.[level] ?? ctx.logger?.info
+      if (typeof sink !== 'function') return
+      if (detail === undefined) sink.call(ctx.logger, `[termius-mcp] ${message}`)
+      else sink.call(ctx.logger, `[termius-mcp] ${message}`, detail)
+    } catch {
+      // 日志通道异常不影响装配
+    }
+  }
+
+  let disposed = false
+  let mcpDispose = null
+  const lifetime = new AbortController()
+
+  // 撤除顺序：先标记已卸载（异步引导据此放弃注册），再中止子进程，最后撤 MCP。
+  ctx.effect(() => () => {
+    disposed = true
+    lifetime.abort()
+    const dispose = mcpDispose
+    mcpDispose = null
+    if (typeof dispose === 'function') {
+      try {
+        dispose()
+      } catch (error) {
+        log('warn', '撤除 MCP 服务器注册时出错', error)
+      }
+    }
+  })
+
+  // ── 1. skill：同步注册，不依赖 Python ──────────────────────────────────────
+  ctx.effect(() => {
+    const skill = parseSkillMarkdown(readFileSync(SKILL_MD, 'utf8'))
+    const dispose = ctx.skills.register({
+      name: skill.name,
+      description: skill.description,
+      content: skill.content,
+    })
+    log('info', `已注册 skill：${skill.name}`)
+    return () => {
+      if (typeof dispose === 'function') dispose()
+    }
+  })
+
+  // ── 2. MCP 服务器：后台引导，就绪后注册 ────────────────────────────────────
+  void bootstrapMcpServer({
+    ctx,
+    log,
+    signal: lifetime.signal,
+    isDisposed: () => disposed,
+    onRegistered: (dispose) => {
+      mcpDispose = dispose
+    },
+    ensureRuntime: pickBootstrap(config),
+  })
+}
+
+/**
+ * 引导实现的取值：只在测试里通过 config 注入替身，生产环境恒为真实实现。
+ *
+ * @param {{ bootstrap?: unknown }} [config]
+ * @returns {typeof ensureRuntime}
+ */
+function pickBootstrap(config) {
+  const candidate = config?.bootstrap
+  return typeof candidate === 'function' ? candidate : ensureRuntime
+}
+
+/**
+ * 准备 Python 运行时并注册 MCP 服务器。
+ *
+ * `ensureRuntime` 以参数形式注入（默认用真实实现），单元测试可以完全离线地
+ * 验证「就绪前不注册、就绪后只注册一次」这条契约。
+ *
+ * @param {object} options
+ * @param {import('@deepseek-ai/cordis').Context} options.ctx
+ * @param {(level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void} options.log
+ * @param {AbortSignal} options.signal
+ * @param {() => boolean} options.isDisposed
+ * @param {(dispose: () => void) => void} options.onRegistered
+ * @param {typeof ensureRuntime} [options.ensureRuntime] 引导实现，测试可替换
+ * @returns {Promise<void>}
+ */
+export async function bootstrapMcpServer(options) {
+  const { ctx, log, signal, isDisposed, onRegistered, ensureRuntime: bootstrap = ensureRuntime } = options
+
+  try {
+    const { minMajor, minMinor, dependencies } = parsePep723(readFileSync(SERVER_PY, 'utf8').slice(0, 8_000))
+    const dshHome = resolveDshHome()
+
+    const { python, provisioned } = await bootstrap({
+      dshHome,
+      dependencies,
+      minMajor,
+      minMinor,
+      signal,
+      log: (message) => log('info', message),
+    })
+    if (signal.aborted || isDisposed()) return
+    log('info', provisioned ? 'Python 运行时已就绪' : 'Python 运行时已存在，跳过安装')
+
+    const manager = ctx.get('mcpManager')
+    if (manager === undefined || manager === null) {
+      log('warn', '没有找到 mcpManager 服务，Termius MCP 服务器未注册')
+      return
+    }
+
+    if (signal.aborted || isDisposed()) return
+
+    const dispose = manager.register(MCP_SERVER_NAME, {
+      transport: 'stdio',
+      command: python,
+      args: [SERVER_PY],
+      env: { TERMIUS_CLIENT: 'dsh' },
+      cwd: PACKAGE_ROOT,
+      toolCallTimeoutMs: TOOL_CALL_TIMEOUT_MS,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      reconnect: { initialDelayMs: 2_000, maxDelayMs: 60_000, maxAttempts: 20 },
+    })
+
+    if (signal.aborted || isDisposed()) {
+      // 引导期间插件已被卸载：立刻撤回，别留下孤儿注册。
+      try {
+        dispose()
+      } catch {
+        // 已被管理器回收
+      }
+      return
+    }
+
+    onRegistered(dispose)
+    log('info', `已注册 MCP 服务器：${MCP_SERVER_NAME}`)
+  } catch (error) {
+    if (signal.aborted || isDisposed()) return
+    if (error instanceof RuntimeBootstrapError) {
+      log('warn', `Termius MCP 未能启动：${error.message}`)
+      return
+    }
+    log('warn', 'Termius MCP 启动过程出现意外错误', error)
+  }
+}
+
+/**
+ * DSH 数据根目录：优先 `DSH_HOME`，否则 `~/.dsh`。
+ *
+ * @returns {string}
+ */
+function resolveDshHome() {
+  const configured = process.env.DSH_HOME
+  if (typeof configured === 'string' && configured.trim() !== '') return configured.trim()
+  return join(homedir(), '.dsh')
+}
