@@ -1,27 +1,31 @@
 #!/usr/bin/env node
 /**
- * 把仓库根的两个运行时文件同步进本包的 runtime/ 目录。
+ * 把仓库根的运行时文件与技能说明同步进本包。
  *
  * 为什么要有副本：pnpm 从 Git 仓库安装子目录时只会打包子目录里的文件，
- * `../../server.py` 在安装后并不存在。副本是必须的，本脚本保证两者不分叉。
+ * `../../server.py` 在安装后并不存在；SKILL.md 也必须随 npm 包分发。
+ * 副本是必须的，本脚本保证副本与源文件不分叉。
  *
- *   node scripts/sync-runtime.mjs            # 覆盖写入 runtime/
+ *   node scripts/sync-runtime.mjs            # 覆盖写入 runtime/ 与包内 SKILL.md
  *   node scripts/sync-runtime.mjs --check    # 只校验，不一致时非 0 退出（CI 用）
  *
  * @module dsh-termius-mcp/scripts/sync-runtime
  */
 
-import { copyFileSync, existsSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-/** 需要与仓库根保持逐字节一致的文件。 */
-const FILES = ['server.py', 'bridge.js']
+/** 需要与源文件逐字节一致的映射：仓库相对路径 → 包内相对路径。 */
+const FILES = [
+  { source: 'server.py', target: 'runtime/server.py' },
+  { source: 'bridge.js', target: 'runtime/bridge.js' },
+  { source: 'skills/termius-remote-ops/SKILL.md', target: 'SKILL.md' },
+]
 
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const REPO_ROOT = join(PACKAGE_ROOT, '..', '..')
-const RUNTIME_DIR = join(PACKAGE_ROOT, 'runtime')
 
 const checkOnly = process.argv.includes('--check')
 
@@ -36,9 +40,9 @@ function sha256(path) {
 
 let failed = false
 
-for (const file of FILES) {
-  const source = join(REPO_ROOT, file)
-  const target = join(RUNTIME_DIR, file)
+for (const { source: sourceFile, target: targetFile } of FILES) {
+  const source = join(REPO_ROOT, sourceFile)
+  const target = join(PACKAGE_ROOT, targetFile)
 
   if (!existsSync(source)) {
     console.error(`✗ 源文件不存在：${source}`)
@@ -48,25 +52,26 @@ for (const file of FILES) {
 
   if (checkOnly) {
     if (!existsSync(target)) {
-      console.error(`✗ runtime/${file} 缺失；运行 node scripts/sync-runtime.mjs 生成`)
+      console.error(`✗ ${targetFile} 缺失；运行 node scripts/sync-runtime.mjs 生成`)
       failed = true
       continue
     }
     const sourceHash = sha256(source)
     const targetHash = sha256(target)
     if (sourceHash !== targetHash) {
-      console.error(`✗ runtime/${file} 与仓库根 ${file} 不一致`)
+      console.error(`✗ ${targetFile} 与源文件 ${sourceFile} 不一致`)
       console.error(`    ${sourceHash}  ${source}`)
       console.error(`    ${targetHash}  ${target}`)
       failed = true
       continue
     }
-    console.log(`✓ runtime/${file} ${sourceHash}`)
+    console.log(`✓ ${targetFile} ${sourceHash}`)
     continue
   }
 
+  mkdirSync(dirname(target), { recursive: true })
   copyFileSync(source, target)
-  console.log(`✓ 已同步 runtime/${file} ${sha256(target)}`)
+  console.log(`✓ 已同步 ${targetFile} ${sha256(target)}`)
 }
 
 if (failed) process.exitCode = 1

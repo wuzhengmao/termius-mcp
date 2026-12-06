@@ -1,0 +1,59 @@
+name: Publish to npm
+
+# 只允许手动触发：刻意不加 push / pull_request / release / schedule，
+# 任何提交都不会自动发包。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'npm dist-tag'
+        required: false
+        default: latest
+        type: choice
+        options:
+          - latest
+          - next
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish dsh-termius-mcp
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: plugins/deepseek-harness
+    env:
+      # 账号开了 2FA 时，CI 里必须用 Automation 类型的 token，
+      # 或勾选了 Bypass 2FA 的 Granular token；普通 token 会 403。
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          # 满足 package.json 的 engines: ^22.19.0 || >=24.0.0
+          node-version: '22.19.0'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Refuse to publish an existing version
+        shell: bash
+        run: |
+          package_name="$(node -p "require('./package.json').name")"
+          package_version="$(node -p "require('./package.json').version")"
+          echo "检查 ${package_name}@${package_version} 是否已发布"
+          if npm view "${package_name}@${package_version}" version >/dev/null 2>&1; then
+            echo "::error::${package_name}@${package_version} 已存在于 registry；请先 bump package.json 的 version 再发布。"
+            exit 1
+          fi
+          echo "${package_name}@${package_version} 尚未发布，继续。"
+
+      - name: Publish
+        env:
+          NPM_DIST_TAG: ${{ inputs.tag }}
+        run: npm publish --tag "$NPM_DIST_TAG" --access public --provenance

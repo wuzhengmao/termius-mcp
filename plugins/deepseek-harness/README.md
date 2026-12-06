@@ -9,23 +9,25 @@
 | `termius` MCP 服务器（`mcp__termius__*` 工具） | 先自动准备 Python 运行时，就绪后通过 `ctx.mcpManager.register()` 交给 DSH 托管 |
 
 **不需要**手动配 `MCP_HOST` / `MCP_PORT` / `PATH`，**不需要**预装 `uv`，**不需要**单独克隆仓库。
-`server.py` 与 `bridge.js` 已随包附带，运行时与仓库根文件逐字节一致（`npm run sync:check` 会校验）。
+`server.py`、`bridge.js` 与 `SKILL.md` 在打包时由 `scripts/sync-runtime.mjs` 从仓库源文件同步进包，随 npm 包一起分发，
+并与源文件逐字节一致（`npm run sync:check` 会校验）。
 
 ## 安装
 
 ```bash
-# 锁定提交（推荐，升级时显式改 SHA）
-dsh plugin install "github:wuzhengmao/termius-mcp#<40位commit-sha>&path:plugins/deepseek-harness"
-
-# 跟随默认分支
-dsh plugin install "github:wuzhengmao/termius-mcp#path:plugins/deepseek-harness"
+# 从 npm 安装（推荐；固定版本，升级时改版本号）
+dsh plugin add dsh-termius-mcp@0.2.0
 
 # 本地开发
-dsh plugin install "file:D:/git/termius-mcp/plugins/deepseek-harness"
+dsh plugin add "file:D:/git/termius-mcp/plugins/deepseek-harness"
 ```
 
-> `#path:` 片段由 pnpm 解析，DSH 的 `parseInstallSpec` 会把它规范成固定的 git origin，
-> 所以「锁定提交」和「跟随分支」是**两个不同的安装来源**，切换方式等于重装。
+> 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像），新版本同步可能有延迟；
+> 装不到对应版本时，对这一次安装临时指定官方源：
+>
+> ```bash
+> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> ```
 
 装完**重启 DSH**（或重载 profile），工具才会出现在会话里。
 
@@ -74,18 +76,19 @@ plugins/deepseek-harness/
 ├── lib/index.js          # apply：注册 skill + 引导并注册 MCP
 ├── lib/provision.mjs     # PEP 723 解析 / venv 定位 / 依赖安装（全部依赖注入，可离线测）
 ├── lib/skill.mjs         # 解析 SKILL.md frontmatter
-├── runtime/server.py     # ← 仓库根同位文件的副本
-├── runtime/bridge.js     # ← 仓库根同位文件的副本
+├── runtime/server.py     # 构建产物：打包时从仓库根生成，不入 git
+├── runtime/bridge.js     # 构建产物：打包时从仓库根生成，不入 git
 ├── SKILL.md              # ← skills/termius-remote-ops/SKILL.md 的副本
 ├── scripts/sync-runtime.mjs
 ├── locale/{zh,en}.json   # 插件目录里的标题与简介
 └── tests/                # node:test，全部离线
 ```
 
-改完 `server.py` / `bridge.js` / `SKILL.md` 记得在包内同步：
+`runtime/` 是构建产物，不需要手动维护：`npm test`、`npm pack` 与 `npm publish` 前会自动执行
+`scripts/sync-runtime.mjs`，从仓库根同步 `server.py` / `bridge.js`，并从 `skills/termius-remote-ops/` 同步 `SKILL.md`。
+改完这些文件后跑：
 
 ```bash
-npm run sync          # 从仓库根复制最新版本
 npm run verify        # 语法检查 + 副本一致性 + 全部单测
 ```
 
@@ -110,6 +113,43 @@ npm run verify        # 语法检查 + 副本一致性 + 全部单测
 | `mcp-manager: server "termius" is already configured` | 还有旧的手工 `mcpServers` 条目或旧本地插件占着同一个名字，先删掉那份配置 |
 | 依赖装到一半失败 | 删掉 `<DSH_HOME>/termius-mcp/.venv` 后重启 DSH 重试 |
 
+## 发布
+
+插件发布到公网 npm（包名 `dsh-termius-mcp`）。仓库里的 `.github/workflows/publish.yml`
+只配置了 `workflow_dispatch`，**只支持手动触发**：不配置 `push` / `pull_request` /
+`release` 自动发布，任何提交都不会自动发包。
+
+### 通过 GitHub Action 发布
+
+1. **配置 secret（首次使用前）**：在仓库 **Settings → Secrets and variables → Actions**
+   里添加名为 `NPM_TOKEN` 的 secret。
+   - 必须是 npm 的 **Automation** 类型 token；
+   - 或使用 Granular token，并勾选 **Bypass 2FA**。
+   - 账号开启 2FA 时，普通 token 在 CI 里会直接 403：
+     `Two-factor authentication or granular access token with bypass 2fa enabled is required to publish packages`。
+2. **bump 版本**：先在 `package.json` 里把 `version` 改成新版本。workflow 会在发布前
+   主动检查该版本是否已存在于 registry；存在就失败并提示 bump，避免白跑发布步骤。
+3. **手动触发**：打开 GitHub 仓库页面 → **Actions** → 左侧 **Publish to npm** →
+   **Run workflow**，选择 npm dist-tag（`latest` / `next`，默认 `latest`），然后运行。
+
+workflow 用 `--provenance` 发布，因此需要 `permissions: id-token: write`（workflow 里
+已配置）和 `package.json` 的 `repository` 字段（已配置）。provenance 还要求 npm 能
+识别到这是一个公开仓库。
+
+`npm publish` 会依次触发 `prepublishOnly` → `npm run verify`（`check && test && sync:check`）
+和 `prepack` → 生成 `runtime/`。所以干净 checkout 也能直接发布，不需要先手动跑 sync。
+
+### 本地手动发布
+
+也可以在本机直接发布：
+
+```bash
+cd plugins/deepseek-harness
+npm publish
+```
+
+如果本机全局 npmrc 指向内网 Nexus，包里的 `publishConfig.registry` 会把本次发布扳回
+公网 `https://registry.npmjs.org`。
 ## 卸载
 
 ```bash

@@ -1,11 +1,12 @@
 /**
  * 打包一致性测试：包内副本必须与仓库根的同名文件逐字节一致，
- * 且 bundle 元数据完整。跑 `npm run sync` 可以修好不一致。
+ * 且 bundle 元数据完整。runtime 缺失时先自动同步，再校验一致性。
  */
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -24,7 +25,16 @@ function readJson(path) {
 }
 
 test('runtime 副本与仓库根文件逐字节一致', () => {
-  for (const file of ['server.py', 'bridge.js']) {
+  const files = ['server.py', 'bridge.js']
+  if (files.some(file => !existsSync(join(PACKAGE_ROOT, 'runtime', file)))) {
+    const result = spawnSync(
+      process.execPath,
+      [join(PACKAGE_ROOT, 'scripts', 'sync-runtime.mjs')],
+      { stdio: 'inherit' },
+    )
+    assert.equal(result.status, 0, 'runtime 缺失，且自动执行 sync-runtime.mjs 失败')
+  }
+  for (const file of files) {
     assert.equal(
       sha256(join(PACKAGE_ROOT, 'runtime', file)),
       sha256(join(REPO_ROOT, file)),
