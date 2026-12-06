@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 - 2026-12-06
+
+### Added
+- `open_local_tab()`: opens a **new** Local Terminal tab in the current Termius window,
+  waits for its prompt, claims it, and records it as opened by this session. Every call is
+  a new tab; the user's existing Local Terminal is never reused, claimed or touched. The
+  returned session id works with `run_command` / `shell_info` / `close_tab` / `close_all`.
+- The tab is visible in the user's Termius window, and its shell is identified during the
+  open call (so `shell_info` immediately reports `powershell` for the Windows local tab)
+  without changing the user's tab.
+- The action was captured with path A: hook `store.dispatch`, click the Hosts screen's
+  Terminal toolbar button, and record the real action. It is
+  `{type:"OPEN_LOCAL_TERMINAL", payload:{windowId}, meta:{windowId, scope:"local"}}`;
+  `bridge.js` dispatches exactly that shape and detects the new terminal uuid by diffing
+  `state.terminal.all`. The top `+` button in this Termius build opens a `newTab`
+  placeholder instead, so it is not used.
+
 ## 0.7.0 - 2026-12-06
 
 ### Added

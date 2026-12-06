@@ -4,3 +4,5 @@ __pycache__/
 .venv/
 node_modules/
 .DS_Store
+# 本机 Claude Code 的项目级 MCP 注册，含绝对路径，不进仓库
+.mcp.json

@@ -757,6 +757,61 @@
           : ' (onCloseTab returned without removing it)'));
     },
 
+    // Open a new Local Terminal tab by dispatching the same Redux action the Hosts
+    // toolbar's Terminal button dispatches. Captured from a real click:
+    //   {type:"OPEN_LOCAL_TERMINAL", payload:{windowId}, meta:{windowId, scope:"local"}}
+    // The tab appears in state.terminal.all as a new session uuid. Always a new tab;
+    // nothing here reuses or touches an existing tab.
+    async openLocalTab() {
+      const st = state();
+      const all = st.terminal && st.terminal.all ? st.terminal.all : {};
+      const rawTabs = st.terminal && st.terminal.tabs;
+      const tabs = Array.isArray(rawTabs) ? rawTabs
+        : (rawTabs && typeof rawTabs === 'object' ? Object.values(rawTabs) : []);
+      let windowId = null;
+      const tabWithWindow = tabs.find(t => t && t.windowId != null);
+      if (tabWithWindow) windowId = tabWithWindow.windowId;
+      if (windowId == null) {
+        const terminalWithWindow = Object.values(all).find(t => t && t.windowId != null);
+        if (terminalWithWindow) windowId = terminalWithWindow.windowId;
+      }
+      if (windowId == null) {
+        throw new Error('could not determine the Termius window id; open a terminal '
+          + 'tab once and retry');
+      }
+      const store = findStore();
+      if (!store || typeof store.dispatch !== 'function') {
+        throw new Error('Termius Redux store is not reachable; cannot open a local tab');
+      }
+      const before = new Set(Object.keys(all));
+      store.dispatch({
+        type: 'OPEN_LOCAL_TERMINAL',
+        payload: { windowId: windowId },
+        meta: { windowId: windowId, scope: 'local' },
+      });
+      for (let i = 0; i < 60; i++) {
+        await new Promise(r => setTimeout(r, 150));
+        const afterState = state();
+        const after = afterState.terminal && afterState.terminal.all
+          ? afterState.terminal.all : {};
+        const newIds = Object.keys(after).filter(id => !before.has(id));
+        if (!newIds.length) continue;
+        const locals = newIds.filter(id => {
+          const t = after[id];
+          return t && (t.connectionProtocol === 'local'
+            || String(t.title || '').startsWith('Local Terminal'));
+        });
+        const pick = locals.length === 1 ? locals[0]
+          : (newIds.length === 1 ? newIds[0] : null);
+        if (!pick) {
+          throw new Error('Termius opened ' + newIds.length
+            + ' tabs at once; refusing to guess which one is the local terminal');
+        }
+        return { id: pick, name: after[pick].title || 'Local Terminal' };
+      }
+      throw new Error('Termius did not create a local terminal tab');
+    },
+
     input(id, data) {
       const a = api(id);
       if (!a) throw new Error('terminal not found in Termius (neither mediator pool nor DOM) — switch to its tab once');

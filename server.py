@@ -142,6 +142,9 @@ Tabs and claims
   session opened is never taken implicitly, and one claimed by another session is never
   taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
 - A claim ends with release_terminal, when this process exits, or after 15 idle minutes.
+- open_local_tab opens a NEW Local Terminal tab in the current window, waits for its
+  prompt and claims it. Every call is a new tab; it never reuses or touches the user's
+  Local Terminal. Use it when the user should watch local commands run.
 - close_tab closes one tab only if THIS session opened it; close_all does the same for all
   of them. A user's tab or another session's tab is refused, never closed silently.
   run_on_host(close_after=true) closes only the tabs that call itself newly opened.
@@ -1342,6 +1345,51 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
 
 
 HOSTS_MAX = 20
+
+
+@mcp.tool(annotations=EXEC)
+async def open_local_tab() -> str:
+    """Open a NEW Local Terminal tab in the current Termius window, wait until its prompt
+    is ready, claim it, and record it as opened by this session. Every call opens a new
+    tab: it never reuses or touches the user's Local Terminal (or any other existing
+    tab). The returned session id works with run_command / shell_info / close_tab; use
+    close_tab or close_all when done."""
+    async with Page() as p:
+        if p.windows > 1:
+            raise RuntimeError(_window_warning(p) + " Nothing was opened.")
+        res = await p.call("openLocalTab")
+        new_id = res.get("id") if isinstance(res, dict) else None
+        if not new_id:
+            raise RuntimeError("Termius did not return a new local tab id; nothing was "
+                               "claimed")
+        sessions = []
+        for _ in range(10):                       # the tab is added synchronously, but be
+            sessions = await p.call("sessions")   # tolerant of a render tick
+            if any(s["id"] == new_id for s in sessions):
+                break
+            await asyncio.sleep(0.15)
+        s = next((x for x in sessions if x["id"] == new_id), None)
+        if s is None:
+            raise RuntimeError(f"Termius opened tab {new_id[:8]} but it is not in the "
+                               "session list; nothing was claimed")
+        _mark_opened(s["id"])
+        if _claim_for_run(s, True) is None:
+            raise RuntimeError(f"the new tab {s['id'][:8]} was claimed by another session "
+                               "before this call could claim it")
+        loop = asyncio.get_running_loop()
+        if not await _wait_for_prompt(p, s, loop.time() + NEW_PROMPT_WAIT_MAX):
+            raise RuntimeError(f"Local Terminal tab {s['id'][:8]} opened but did not reach "
+                               f"a prompt within {NEW_PROMPT_WAIT_MAX:g}s; it is left open "
+                               f"and owned by this session. read_terminal to see why, or "
+                               f"close_tab(session='{s['id'][:8]}').")
+        _touch_claim(s)
+        # Populate the per-tab shell cache now, so shell_info reports powershell (or
+        # whatever the local shell really is) before the first caller command. A failed
+        # probe must not turn a successfully opened tab into a failed call.
+        with contextlib.suppress(Exception):
+            await _ensure_shell(p, s)
+    return (f"[{s['name']}] opened as tab {s['id'][:8]} — connected. Claimed by this "
+            f"session; use session='{s['id'][:8]}'.")
 
 
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,

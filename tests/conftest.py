@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -306,6 +307,20 @@ class FakeBridge:
         self.sftp_calls.append(("unlink", remote_path))
         Path(remote_path).unlink(missing_ok=True)
         return True
+
+    def _openLocalTab(self):
+        """A new Local Terminal tab: a fresh FakeTerm, never an existing one."""
+        n = len([t for t in self.terms.values() if t.protocol == "local"]) + 1
+        tid = str(uuid.uuid4())
+        t = FakeTerm(tid, name=f"Local Terminal ({n})", protocol="local",
+                     prompt="PS C:\\Users\\me>")
+        self.terms[tid] = t
+        self.active = tid
+        if server.LOCK_DIR != server._DEFAULT_LOCK_DIR:
+            server._write_shell(tid, {"kind": "powershell", "family": "powershell",
+                                      "version": "test", "at": time.time(),
+                                      "evidence": "(fake local)"})
+        return {"id": tid, "name": t.name}
 
     def _closeTab(self, tid):
         """Termius removed the tab from state.terminal.all/tabs; the fake removes it from

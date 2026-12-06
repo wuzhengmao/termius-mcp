@@ -55,6 +55,7 @@ What that means in practice:
 | Files | `put_file` and `get_file` stream through Termius' own SFTP channel: no terminal output, no 256 KB keyboard cap, and works for password-only hosts because it reuses the SSH connection Termius already holds. `run_script` still uploads its multi-line script through the terminal |
 | Low-level input | `send_text` (no Enter), `send_key` (enter, ctrl-c, ctrl-u, arrows, ...) |
 | Connect | `connect_host` gives the calling session a tab for a **saved** host: it reuses a tab of that host that **this session's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another session opened are never reused implicitly. The tab is claimed for the session, and a new one is probed for its OS, kernel, arch, shell and iproute2 version |
+| Local terminal | `open_local_tab` opens a **new** Local Terminal tab in the current window, waits for its prompt, claims it and records it as this session's. Every call is a new tab; the user's own Local Terminal is never reused, claimed or touched. The returned session id works with `run_command` / `shell_info`; `close_tab` / `close_all` clean it up |
 | Diagnosing a failed connect | The tab's own text is classified: nothing answered, refused port, rejected credentials, host-key prompt waiting, name does not resolve. A tab that printed nothing is reported as packets dropped on the way out |
 | Multi-agent safety | `claim_terminal` / `release_terminal`; one input call per tab at a time; input refused when the tab list is incomplete (multiple windows) |
 | Tab cleanup | `close_tab` closes one tab, `close_all` closes every tab this MCP session opened, and `run_on_host(close_after=true)` closes only the tabs that call itself newly opened. A user's tab or another session's tab is always refused |
@@ -63,7 +64,7 @@ What that means in practice:
 | Background tabs | Tabs are located through Termius' terminal pool, so tabs that are not on screen can be read and typed into (verified by simulation; see SECURITY.md) |
 | Tool annotations | Read tools are marked read-only, `run_command` destructive, so a client can auto-approve only the safe ones |
 
-Not included: opening a local terminal or a new window, connecting to an address that is not a saved host, resizing.
+Not included: opening a new window, connecting to an address that is not a saved host, resizing.
 
 ## Tools
 
@@ -76,6 +77,7 @@ Not included: opening a local terminal or a new window, connecting to an address
 | `shell_info(session?)` | read | Which shell this tab was identified as (kind, family/version, detection time, and the line the shell itself produced as evidence). Never consults the connection protocol |
 | `reset_shell(session?, detect=true)` | **execute** | Forget a tab's cached shell identification; `detect=true` probes it again now (the tab must be claimed), `detect=false` leaves the next command to probe it |
 | `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this session's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another session is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text |
+| `open_local_tab()` | **execute** | Open a **new** Local Terminal tab in the current Termius window, wait for its prompt, claim it, and record it as opened by this session. Every call opens a new tab: the user's existing Local Terminal is never reused, claimed or touched. The returned session id works with `run_command`, `shell_info`, `close_tab` and `close_all` |
 | `claim_terminal(session)` | claim | Take exclusive input rights on a tab |
 | `release_terminal(session)` | claim | Give them up (only the owner can) |
 | `close_tab(session)` | **execute** | Close one terminal tab, but only if **this MCP session opened it**. A user tab or another session's tab is refused with an explicit error; so is a tab another live session has claimed. The tab's ownership/claim/shell/dirty state is removed, so a later `connect_host` opens a fresh tab instead of reusing a dead one. An already-closed tab is an explicit error |
@@ -229,10 +231,10 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    }
    ```
 
-   Auto-approve only the read tools. Leave `connect_host`, `claim_terminal`, `release_terminal`,
-   `close_tab`, `close_all`, `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`,
-   `put_file`, `get_file` and `reset_shell` on manual approval so a human sees each command before
-   it runs.
+   Auto-approve only the read tools. Leave `connect_host`, `open_local_tab`, `claim_terminal`,
+   `release_terminal`, `close_tab`, `close_all`, `send_text`, `send_key`, `run_command`,
+   `run_on_host`, `run_script`, `put_file`, `get_file` and `reset_shell` on manual approval so
+   a human sees each command before it runs.
 
 3. Open the tabs you want the agent to use in Termius. Prefer a tab of its own over one you are typing in.
 
