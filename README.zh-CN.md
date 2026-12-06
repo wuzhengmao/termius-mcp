@@ -85,7 +85,7 @@
 | `shell_info(session?, session_tag?)` | 读取 | 该标签被识别成什么 shell（种类、家族/版本、识别时间，以及 shell 自己产出的那行证据）。从不参考连接协议。必须传 tag |
 | `reset_shell(session?, detect=true, session_tag?)` | **执行** | 忘掉标签缓存的 shell 识别结果；`detect=true` 立即重新探测（标签必须由该 tag claim），`detect=false` 则留给下一条命令去探测。必须传 tag |
 | `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true, session_tag?)` | **执行** | 针对名称等于 `host`（不区分大小写）的已保存主机：复用本身份此前 `connect_host` 打开、且无人 claim 或本就属于你的已连接标签，并 claim 它；否则开一个新标签，最多等 `wait` 秒（上限 120）等它连上并 claim。被别的身份持有的标签绝不接管，也不会背着它再开一个重复的（调用会失败并点出持有者）。存在多个空闲标签属于歧义，同样失败。`new_tab=true` 总是另开。`dry_run` 不开也不 claim，只报告会复用还是新开。新标签会探测 `os`、`kernel`、`arch`、`shell` 与 iproute2 版本，除非 `probe=false`；始终连不上的标签按其自身文字分类。新标签自动命名 `<前缀>-<session_tag>-<主机>`，复用的标签不改名。不带 tag 时只允许 `dry_run` |
-| `open_local_tab(new_tab=false, session_tag?)` | **执行** | 拿到一个属于本身份的本地终端标签。默认在其处于提示符时**复用本身份已有的本地终端标签**；若它正在跑前台程序，会短暂有限地等待后另开一个，绝不打断。`new_tab=true` 总是另开。用户自己的本地终端永不被复用、claim 或触碰。新标签自动命名为 `<前缀>-<session_tag>`，更多标签加 `-2`/`-3`；复用不改名。开标签会把 Termius 窗口带到前台，好让你看得见；`close_all` 把焦点还回去。必须传 tag。返回的会话 id 可用于 `run_command`、`shell_info`、`rename_tab`、`close_tab`、`close_all` |
+| `open_local_tab(new_tab=false, session_tag?)` | **执行** | 拿到一个属于本身份的本地终端标签。默认在其处于提示符时**复用本身份已有的本地终端标签**；若它正在跑前台程序，会短暂有限地等待后另开一个，绝不打断。`new_tab=true` 总是另开。用户自己的本地终端永不被复用、claim 或触碰。新标签自动命名为 `<前缀>-<session_tag>`，更多标签加 `-2`/`-3`；复用不改名。**新开**标签会把 Termius 窗口带到前台，好让你看得见；复用标签绝不抢焦点；`close_all` 把焦点还回去。必须传 tag。返回的会话 id 可用于 `run_command`、`shell_info`、`rename_tab`、`close_tab`、`close_all` |
 | `rename_tab(session, name, session_tag?)` | **执行** | 重命名**本身份打开的**一个标签；用户标签、别的身份的标签、本身份但被另一个活身份 claim 的标签都会被拒。新标题会被记住，供后续自动编号使用。必须传 tag |
 | `claim_terminal(session, session_tag?)` | claim | 以本身份取得某标签的独占输入权。必须传 tag |
 | `release_terminal(session, session_tag?)` | claim | 交还输入权（只有持有身份能交）。必须传 tag |
@@ -304,8 +304,8 @@ SSH 密钥、硬件密钥与 known-host 记录里种下的秘密，不会出现�
 
 #### 标签标题
 
-本服务器打开的标签命名为 `<前缀>-<短 id>`，你可以一眼看出是哪个 agent 在打字。前缀取自 MCP
-进程的环境：
+本服务器打开的标签命名为 `<前缀>-<session_tag>`，你可以一眼看出是哪个 agent 在打字。前缀取自
+MCP 进程的环境：
 
 1. `TERMIUS_CLIENT`，在启动服务器的宿主愿意设置它时。这是唯一可靠的信号，因为有些宿主会把
    自己的变量从子进程里抹掉：DSH 会丢弃**所有** `DSH_*` 变量，所以 `DSH_SESSION_ID` 永远到不了，
@@ -315,8 +315,11 @@ SSH 密钥、硬件密钥与 known-host 记录里种下的秘密，不会出现�
 3. `DSH_SESSION_ID`，在宿主确实透传它时。
 4. 以上都没有，用 `agent-`。
 
-短 id 取客户端会话 id 的前八个字母数字——先剥掉 `session-`——或者在没有可见会话 id 时取本进程
-自己的 token。远程标签会追加主机名：`dsh-a8e82b1e-192.0.2.10`。复用的标签永不改名。
+标题里带的是**调用方的 tag**，绝不是进程 id：前缀不同、tag 相同的两个客户端分别得到
+`dsh-default-workspace` 与 `cc-default-workspace`，是两个一眼就能分开的标签。不传 tag 的调用方
+沿用旧的进程身份标题 `<前缀>-<短 id>`，其中短 id 取客户端会话 id 的前八个字母数字——先剥掉
+`session-`——或者在没有可见会话 id 时取本进程自己的 token。同一身份的更多标签加 `-2`/`-3`，远程
+标签再追加主机名：`dsh-a8e82b1e-192.0.2.10`。复用的标签永不改名。
 
 ## 测试
 

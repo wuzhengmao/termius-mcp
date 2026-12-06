@@ -238,8 +238,8 @@
   `wsl.exe`) or cmd, and an SSH host can end in any of them. The probe's echo and marker are
   erased from the visible screen after it answers; an unrecognized shell fails fast with a clear
   message instead of being treated as POSIX and timing out.
-- `shell_info(session?)` shows the identification and its evidence; `reset_shell(session?,
-  detect=true)` forgets it and probes again (after typing `bash`/`wsl.exe`/`cmd.exe` inside a tab,
+- `shell_info(session?)` shows the identification and its evidence; `reset_shell(session?, detect=true)`
+  forgets it and probes again (after typing `bash`/`wsl.exe`/`cmd.exe` inside a tab,
   for example).
 - PowerShell exit codes: `$LASTEXITCODE` for native commands (exact, e.g. `cmd /c "exit 3"` -> 3)
   and `$?` for cmdlets (0/1). The command is wrapped in `try/catch/finally`, so a terminating

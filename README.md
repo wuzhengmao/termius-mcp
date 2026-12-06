@@ -86,7 +86,7 @@ readable; where it is required, the description says so.
 | `shell_info(session?, session_tag?)` | read | Which shell this tab was identified as (kind, family/version, detection time, and the line the shell itself produced as evidence). Never consults the connection protocol; the tag is required |
 | `reset_shell(session?, detect=true, session_tag?)` | **execute** | Forget a tab's cached shell identification; `detect=true` probes it again now (the tab must be claimed by the tag), `detect=false` leaves the next command to probe it. The tag is required |
 | `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true, session_tag?)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this identity's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another identity is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text. A new tab is auto-named `<prefix>-<session_tag>-<host>`; a reused tab is never renamed. Without a tag, only `dry_run` is allowed |
-| `open_local_tab(new_tab=false, session_tag?)` | **execute** | Get a Local Terminal tab for this identity. By default it **reuses this identity's existing Local Terminal tab** when that tab is at a prompt; if the tab is running a foreground program it waits a short bounded time and then opens another, never interrupting it. `new_tab=true` always opens a separate tab. The user's own Local Terminal is never reused, claimed or touched. New tabs get an automatic title `<prefix>-<session_tag>`, with `-2`/`-3` for more tabs; reuse does not rewrite it. Opening a tab brings the Termius window to the front, so the work is visible; `close_all` hands focus back. The tag is required. The returned session id works with `run_command`, `shell_info`, `rename_tab`, `close_tab` and `close_all` |
+| `open_local_tab(new_tab=false, session_tag?)` | **execute** | Get a Local Terminal tab for this identity. By default it **reuses this identity's existing Local Terminal tab** when that tab is at a prompt; if the tab is running a foreground program it waits a short bounded time and then opens another, never interrupting it. `new_tab=true` always opens a separate tab. The user's own Local Terminal is never reused, claimed or touched. New tabs get an automatic title `<prefix>-<session_tag>`, with `-2`/`-3` for more tabs; reuse does not rewrite it. Opening a new tab brings the Termius window to the front, so the work is visible; reusing a tab never steals focus; `close_all` hands focus back. The tag is required. The returned session id works with `run_command`, `shell_info`, `rename_tab`, `close_tab` and `close_all` |
 | `rename_tab(session, name, session_tag?)` | **execute** | Rename one terminal tab that **this identity opened**; the user's tab, another identity's tab, and an own tab claimed by another live identity are refused. The new title is remembered for later automatic numbering. The tag is required |
 | `claim_terminal(session, session_tag?)` | claim | Take exclusive input rights on a tab under this identity; the tag is required |
 | `release_terminal(session, session_tag?)` | claim | Give them up (only the owning identity can); the tag is required |
@@ -335,7 +335,7 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
 #### Tab titles
 
-A tab this server opens is named `<prefix>-<short id>`, so the user can tell at a glance
+A tab this server opens is named `<prefix>-<session_tag>`, so the user can tell at a glance
 which agent is typing. The prefix comes from the environment of the MCP process:
 
 1. `TERMIUS_CLIENT`, when the host that launches the server sets it. This is the only
@@ -347,9 +347,13 @@ which agent is typing. The prefix comes from the environment of the MCP process:
 3. `DSH_SESSION_ID`, when the harness does pass it through.
 4. Otherwise `agent-`.
 
-The short id is the first eight alphanumerics of the client session id - `session-` is
-stripped first - or of this process's own token when no session id is visible. A remote
-tab appends the host: `dsh-a8e82b1e-192.0.2.10`. A reused tab is never renamed.
+The title carries the **caller's tag**, never the process id: two clients with different
+prefixes passing the same tag get `dsh-default-workspace` and `cc-default-workspace`, which
+are distinct tabs one glance apart. A caller that passes no tag keeps the older
+process-identity title `<prefix>-<short id>`, where the short id is the first eight
+alphanumerics of the client session id - `session-` is stripped first - or of this process's
+own token when no session id is visible. Further tabs of one identity get `-2`/`-3`, and a
+remote tab appends the host slug: `dsh-a8e82b1e-192.0.2.10`. A reused tab is never renamed.
 
 ## Tests
 
