@@ -71,26 +71,27 @@ def _default_session_tag(monkeypatch, request):
 
     orig_mark = server._mark_opened
 
-    def mark_opened(tab_id, target=None, title=None, tag=None, temp=None):
+    def mark_opened(tab_id, target=None, title=None, tag=None, temp=None,
+                    client=None):
         # A temp marker has temp= but no tag; leave it exactly as the caller asked.
         if tag is None and temp is None:
             tag = TEST_SESSION_TAG
-        return orig_mark(tab_id, target, title, tag, temp)
+        return orig_mark(tab_id, target, title, tag, temp, client)
 
     monkeypatch.setattr(server, "_mark_opened", mark_opened)
 
     orig_write = server._write_claim
 
-    def write_claim(tab_id, since=None, tag=None, temp=None):
+    def write_claim(tab_id, since=None, tag=None, temp=None, client=None):
         return orig_write(tab_id, since,
-                          TEST_SESSION_TAG if tag is None else tag, temp)
+                          TEST_SESSION_TAG if tag is None else tag, temp, client)
 
     monkeypatch.setattr(server, "_write_claim", write_claim)
 
     orig_mine = server._mine
 
-    def mine(claim, tag=None):
-        return orig_mine(claim, TEST_SESSION_TAG if tag is None else tag)
+    def mine(claim, tag=None, client=None):
+        return orig_mine(claim, TEST_SESSION_TAG if tag is None else tag, client)
 
     monkeypatch.setattr(server, "_mine", mine)
 

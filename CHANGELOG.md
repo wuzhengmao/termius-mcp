@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.12.0 - 2026-12-06
+
+### Fixed
+- Tab ownership is now the full identity `(client prefix, session_tag)`, not the tag
+  alone. The prefix is the process's existing client prefix (`TERMIUS_CLIENT`, else
+  `CLAUDECODE` -> `cc`, `DSH_SESSION_ID` -> `dsh`, else `agent`). A dsh caller and a cc
+  caller passing the same tag no longer reuse, see, claim or close each other's tabs.
+- `.opened` and `.claim` records now carry a `client` field. Records written by older
+  versions have no such field and are deliberately treated as orphans by every prefix:
+  invisible, not reusable, not closable and not claimable. This mirrors the earlier rule
+  for legacy records without a tag.
+- The per-identity lock is keyed by `(client prefix, session_tag)`, so the same tag in two
+  clients does not serialise against the other client; file names remain a hash and cannot
+  escape the lock directory.
+
+### Unchanged
+- The public `session_tag` parameter and all tool signatures are unchanged; callers still
+  pass only the tag, and the prefix comes from the process environment.
+- Tab titles remain `<client prefix>-<session_tag>` (remote tabs add the host), so the two
+  identities naturally get different titles.
+- Temporary tabs and user-opened tabs keep their previous one-shot / never-touch rules.
+
+### Tests
+- Added `tests/test_client_identity.py` for different prefixes with the same tag:
+  invisibility, refused close/claim/read, no reuse, `close_all` scoping, title separation,
+  ownerless legacy `.opened`, same-prefix reuse, agent fallback, claim scoping and prefix
+  path-safety.
+
 ## 0.11.0 - 2026-12-06
 
 ### Added

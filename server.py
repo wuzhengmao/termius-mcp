@@ -139,29 +139,33 @@ Reaching a host
   another main window are invisible to this server).
 
 Tabs and claims
-- Pass `session_tag` on every tab tool: it is the caller's persistent identity. Tabs are
-  reused and isolated per tag; one tag never sees, claims, types into or closes another
-  tag's tab. The same tag's concurrent calls are serialised.
+- Pass `session_tag` on every tab tool. The full identity is `(client prefix,
+  session_tag)`: the prefix comes from the process environment (`TERMIUS_CLIENT`, else
+  `CLAUDECODE` -> cc, `DSH_SESSION_ID` -> dsh, else agent), the tag from the call. Tabs are
+  reused and isolated only within the exact pair; two clients using the same tag never
+  see, claim, type into, reuse or close each other's tabs. A `.opened`/`.claim` record
+  from an older version has no client prefix and is an orphan for every prefix.
 - Without `session_tag`, `run_command` / `run_script` (no named tab) and `run_on_host` /
   `put_file` / `get_file` (with a host) use a temporary tab/connection and close it
   immediately, on success or failure; `open_local_tab`, `claim_terminal`,
   `release_terminal`, `read_terminal`, `send_text`, `send_key`, `shell_info`,
   `reset_shell`, `rename_tab`, `close_tab` and `close_all` are refused because no tag can
   own the tab. `list_terminal_sessions` without a tag lists only user-opened tabs.
-- A tab this tag opened and nobody else holds is reused; a tab a human or another tag
-  opened is never taken implicitly, and one claimed by another tag is never taken at all.
-  Hosts are worked one at a time, so a command cannot land in the wrong tab.
-- A claim ends with release_terminal, when its owning tag releases it, or after 15 idle
-  minutes.
-- open_local_tab reuses this tag's idle Local Terminal tab; if that tab is busy it waits a
-  short bounded time and then opens another, never interrupting it. new_tab=true forces a
-  separate tab. The user's Local Terminal is never reused. New tabs are named
+- A tab this identity opened and nobody else holds is reused; a tab a human or another
+  identity opened is never taken implicitly, and one claimed by another identity is never
+  taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
+- A claim ends with release_terminal, when its owning identity releases it, or after 15
+  idle minutes.
+- open_local_tab reuses this identity's idle Local Terminal tab; if that tab is busy it
+  waits a short bounded time and then opens another, never interrupting it. new_tab=true
+  forces a separate tab. The user's Local Terminal is never reused. New tabs are named
   `<prefix>-<session_tag>` (`cc-` for Claude Code, `dsh-` for DSH, `agent-` otherwise),
   with -2/-3 for more; a reused tab is not renamed. rename_tab(session, name) renames an
-  own tagged tab only.
-- close_tab closes one tab only if THIS session_tag opened it; close_all does the same for
-  all of them. A user's tab or another tag's tab is refused, never closed silently.
-  run_on_host(close_after=true) closes only the tags that call itself newly opened.
+  own identity's tab only.
+- close_tab closes one tab only if THIS `(client prefix, session_tag)` opened it;
+  close_all does the same for all of them. A user's tab or another identity's tab is
+  refused, never closed silently. run_on_host(close_after=true) closes only the tabs that
+  call itself newly opened.
 - Tab ids change when Termius reconnects a host; list_terminal_sessions re-reads them.
 
 Credentials and host keys
@@ -314,10 +318,11 @@ async def _resolve(page: Page, session: str | None, strict: bool = False,
     sessions = await page.call("sessions")
     if not sessions:
         raise RuntimeError("No open Termius session. Open one in Termius first.")
-    # TAG SCOPE. A tag sees its own agent tabs and the tabs a human opened; another
-    # tag's tabs, temporary tabs, and pre-tag (legacy) agent tabs do not exist for it.
-    # With no tag we intentionally do not filter, because the only callers are internal
-    # paths working on a tab they just opened; every public tool checks the tag first.
+    # IDENTITY SCOPE. A caller sees its own (client prefix, session_tag) tabs and the
+    # tabs a human opened; another prefix/tag's tabs, temporary tabs, and pre-tag
+    # (legacy) agent tabs do not exist for it. With no tag we intentionally do not
+    # filter, because the only callers are internal paths working on a tab they just
+    # opened; every public tool checks the tag first.
     if tag:
         sessions = [s for s in sessions if _is_user_tab(s) or _owns_tab(s, tag)]
     if session:
@@ -478,7 +483,8 @@ async def _tag_lock(tag: str):
         yield
         return
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    digest = hashlib.sha256(tag.encode("utf-8")).hexdigest()[:16]
+    identity = f"{_client_prefix()}\0{tag}".encode("utf-8")
+    digest = hashlib.sha256(identity).hexdigest()[:16]
     fd = os.open(LOCK_DIR / f"tag-{digest}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
@@ -627,9 +633,15 @@ def _write_json(path: Path, payload: dict, tmp_suffix: str) -> None:
 
 
 def _write_claim(tab_id: str, since: float | None = None,
-                 tag: str | None = None, temp: str | None = None) -> None:
+                 tag: str | None = None, temp: str | None = None,
+                 client: str | None = None) -> None:
     now = time.time()
-    payload = {**OWNER, "tag": tag, "temp": temp, "since": since or now, "last": now}
+    if tag and client is None:
+        client = _client_prefix()
+    payload = {**OWNER, "tag": tag, "temp": temp, "since": since or now,
+               "last": now}
+    if tag:
+        payload["client"] = client
     _write_json(_claim_path(tab_id), payload, ".tmp")
 
 
@@ -639,16 +651,24 @@ def _opened_path(tab_id: str) -> Path:
 
 def _mark_opened(tab_id: str, target: dict | None = None,
                  title: str | None = None, tag: str | None = None,
-                 temp: str | None = None) -> None:
+                 temp: str | None = None, client: str | None = None) -> None:
     """Record that a caller opened this tab.
 
-    `tag` is the persistent identity allowed to reuse/close it. `temp` marks a one-shot
-    tab that no tag owns and that is closed before its call returns. The process token is
-    kept as metadata (diagnostics and old-state tolerance), never as an ownership test.
+    The full identity is `(client, tag)`: `client` is the process's stable client
+    prefix (cc/dsh/agent or TERMIUS_CLIENT) and `tag` is the caller's session_tag. A
+    record without `client` is legacy and is owned by no prefix. `temp` marks a one-shot
+    tab that no identity owns and that is closed before its call returns. The process
+    token is kept as metadata (diagnostics and old-state tolerance), never as an
+    ownership test.
     """
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if tag and client is None:
+        client = _client_prefix()
     payload = {"session": OWNER["session"], "token": OWNER["token"],
-               "pid": OWNER["pid"], "at": time.time(), "tag": tag, "temp": temp}
+               "pid": OWNER["pid"], "at": time.time(), "tag": tag,
+               "temp": temp}
+    if tag:
+        payload["client"] = client
     if target is not None:
         payload.update({"host_local_id": target.get("local_id"),
                         "label": target.get("label"),
@@ -670,15 +690,25 @@ def _opened_tag(opened: dict | None) -> str | None:
     return (opened or {}).get("tag") or None
 
 
-def _owns_tab(s: dict, tag: str | None = None) -> bool:
-    """True only for a tab opened under this exact session_tag.
+def _opened_client(opened: dict | None) -> str | None:
+    return (opened or {}).get("client") or None
 
-    The process token is deliberately not consulted: two callers in one process may use
-    two tags, and a restarted process with the same tag must still recognise its tabs.
+
+def _owns_tab(s: dict, tag: str | None = None,
+              client: str | None = None) -> bool:
+    """True only for a tab opened under this exact (client, session_tag).
+
+    `client` defaults to this process's stable prefix. The process token is not
+    consulted: a restarted process with the same client prefix and tag still recognises
+    its tabs. A record without a client field is legacy and belongs to no prefix.
     """
     if not tag:
         return False
-    return _opened_tag(_read_opened(s["id"])) == tag
+    if client is None:
+        client = _client_prefix()
+    opened = _read_opened(s["id"])
+    return (_opened_tag(opened) == tag and opened is not None
+            and _opened_client(opened) == client)
 
 
 def _is_user_tab(s: dict) -> bool:
@@ -774,17 +804,20 @@ def _temp_tab_title(host: str | None = None) -> str:
 
 async def _next_tab_title(p: Page, host: str | None = None,
                           tag: str | None = None) -> str:
-    """A title for a NEW tab, unique among live tabs' remembered titles.
+    """A title for a NEW tab, unique among this identity's live remembered titles.
 
     The first one is `<prefix>-<tag>`, the second `...-2`, and so on. Stale .opened
     files for tabs Termius no longer has are ignored, so reopening after a user closed an
-    agent tab starts at the base name again."""
+    agent tab starts at the base name again. A legacy record without a client prefix is
+    ownerless and does not consume a title in this identity's sequence."""
     base = _base_tab_title(host, tag)
     titles = set()
     for s in await p.call("sessions"):
         opened = _read_opened(s["id"]) or {}
         title = opened.get("title")
-        if isinstance(title, str) and title:
+        if not isinstance(title, str) or not title:
+            continue
+        if tag is None or _owns_tab(s, tag):
             titles.add(title)
     title = base
     n = 2
@@ -898,10 +931,17 @@ def _unknown_shell_message(s: dict, reason: str, evidence: str = "") -> str:
             "to probe it again.")
 
 
-def _mine(c: dict | None, tag: str | None = None) -> bool:
-    """Whether a live claim belongs to this tag. No process-token comparison: one MCP
-    process may serve several tags, and a tag survives a process restart."""
-    return bool(tag and c and c.get("tag") == tag)
+def _mine(c: dict | None, tag: str | None = None,
+          client: str | None = None) -> bool:
+    """Whether a live claim belongs to this exact (client, tag). No process-token
+    comparison: one MCP process may serve several identities, and a restarted process
+    with the same client prefix and tag still owns its claims. A claim without a client
+    field is legacy and belongs to no prefix."""
+    if not tag or not c:
+        return False
+    if client is None:
+        client = _client_prefix()
+    return c.get("tag") == tag and c.get("client") == client
 
 
 def _tab_hint(sessions: list[dict], tag: str | None = None) -> str:
@@ -917,8 +957,10 @@ def _tab_hint(sessions: list[dict], tag: str | None = None) -> str:
 
 def _describe(c: dict) -> str:
     tag = c.get("tag")
-    tag_bit = f"session_tag {tag!r}, " if tag else ""
-    return (f"session {c.get('session')} ({tag_bit}pid {c.get('pid')}), "
+    client = c.get("client")
+    identity = (f"client {client!r}, session_tag {tag!r}, "
+                if tag and client else f"session_tag {tag!r}, " if tag else "")
+    return (f"session {c.get('session')} ({identity}pid {c.get('pid')}), "
             f"idle {int(time.time() - c['last'])}s of {CLAIM_IDLE}s")
 
 
