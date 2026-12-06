@@ -299,10 +299,23 @@ shell 工具、标签前缀）在文首的对照表里点明。
 | 客户端 | 路径 |
 | --- | --- |
 | Claude Code | `~/.claude/skills/termius-remote-ops/SKILL.md` |
-| DeepSeek Harness | `~/.dsh/skills/termius-remote-ops/SKILL.md` |
+| DeepSeek Harness | 装了下面的插件 bundle 就**不用复制**，它自己会注册这个技能；只有手工接线时才复制到 `~/.dsh/skills/termius-remote-ops/SKILL.md` |
 
 服务器本身不读这个文件。它是给 agent 的提示材料，不是配置——可以随便改、随便删，
 也可以复制到任意多台机器上。
+
+### DeepSeek Harness 插件包
+
+`plugins/deepseek-harness/` 是一个 DSH 插件 bundle，**一次安装把整套线接完**：注册 `termius`
+MCP 服务器、注册 `termius-remote-ops` 技能、首次启动时自动准备 Python 运行时（venv +
+`mcp` + `websockets`）——不用手写 `mcpServers` 条目，不用复制 `SKILL.md`，也不用自己建 venv。
+
+```bash
+dsh plugin add "github:wuzhengmao/termius-mcp#<sha>&path:plugins/deepseek-harness"
+```
+
+bundle 内自带一份 `server.py`；引导日志写在 `<DSH_HOME>/logs/termius-mcp.log`。
+前置条件、引导流程与排障见 [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md)。
 
 ### 配置
 

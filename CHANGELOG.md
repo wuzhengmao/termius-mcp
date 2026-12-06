@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.14.0 - 2026-12-07
+
+### Added
+- `plugins/deepseek-harness/`: a DeepSeek Harness plugin bundle that installs the whole
+  integration in one step — it registers the `termius` MCP server through the host's
+  `mcpManager`, registers the `termius-remote-ops` skill, and provisions the Python runtime
+  (venv plus the `mcp` / `websockets` pins parsed from the server's own PEP 723 header) on
+  first start. No hand-written `mcpServers` entry, no `SKILL.md` to copy, no venv to build.
+  The bundle carries its own copy of `server.py`, kept byte-identical to the repository root
+  by `scripts/sync-runtime.mjs` (a unit test fails if they drift).
+- Bootstrap diagnostics: every step (PEP 723 parse, interpreter chosen, `mcpManager` lookup,
+  registration, each failure branch) is appended to `<DSH_HOME>/logs/termius-mcp.log`, because
+  a GUI launch has no console and the host logger is invisible to the user.
+- 31 offline unit tests for the bundle (`node --test`), covering interpreter probing, venv
+  provisioning, skill parsing, the apply/unload contract and the packaged file layout.
+
+### Changed
+- Both READMEs now document the bundle as the DeepSeek Harness install path, and say that the
+  skill needs no manual copy once the bundle is installed.
+
 ## 0.13.0 - 2026-12-06
 
 ### Added

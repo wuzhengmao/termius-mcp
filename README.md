@@ -331,10 +331,25 @@ Install it by copying the single file where your client looks for skills:
 | Client | Path |
 | --- | --- |
 | Claude Code | `~/.claude/skills/termius-remote-ops/SKILL.md` |
-| DeepSeek Harness | `~/.dsh/skills/termius-remote-ops/SKILL.md` |
+| DeepSeek Harness | nothing to copy when you install the DSH plugin bundle below — it registers the skill itself; copy to `~/.dsh/skills/termius-remote-ops/SKILL.md` only when you wire the server up by hand |
 
 Nothing in the server reads this file. It is prompt material for the agent, not configuration —
 edit or drop it freely, and copy it to as many machines as you like.
+
+### DeepSeek Harness plugin bundle
+
+`plugins/deepseek-harness/` is a DSH plugin bundle that does the whole wiring in one install: it
+registers the `termius` MCP server, registers the `termius-remote-ops` skill, and provisions the
+Python runtime (venv + `mcp` + `websockets`) on first start — no manual `mcpServers` entry, no
+copying `SKILL.md`, no venv to build by hand.
+
+```bash
+dsh plugin add "github:wuzhengmao/termius-mcp#<sha>&path:plugins/deepseek-harness"
+```
+
+The bundle carries its own copy of `server.py`; bootstrap logs go to
+`<DSH_HOME>/logs/termius-mcp.log`. See [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md)
+for requirements, the bootstrap flow and troubleshooting.
 
 ### Configuration
 
