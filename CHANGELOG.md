@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.0 - 2026-12-06
+
+### Added
+- `run_script` works on a LOCAL PowerShell tab (a Windows Local Terminal). The script
+  and its arguments are written to a private directory under `TERMIUS_FILE_DIR` -- unique
+  per call, so two sessions never share a name -- and a small wrapper runs them there.
+  The script's text is never typed into the terminal and never passes through
+  PowerShell's parser: passed inline, PowerShell re-quotes it and a failing script
+  reports exit 0 instead of its own code.
+- The interpreter is always named. `interpreter="powershell"`, `"bash"`, `"python3"`,
+  ... works, and so does the script's own `#!` line (a POSIX `#!/bin/sh` maps to Git for
+  Windows' bash; `#!/usr/bin/env python3` resolves `python3` from PATH). Without one of
+  the two the call is refused rather than run under a language nobody asked for.
+- `args` reach the script as separate values, split with Windows quoting rules:
+  whitespace separates, single or double quotes group, backslashes stay literal (a
+  Windows path is not eaten as an escape).
+- A `.ps1` is written with a UTF-8 BOM: PowerShell 5.1 reads a BOM-less .ps1 as GBK
+  and turns Chinese into mojibake.
+- A missing interpreter is an error that names what was looked for, never a silent
+  substitute (no Git Bash, no `python3` on PATH, no Microsoft Store alias).
+
+### Unchanged
+- The POSIX path is exactly as before: the script is uploaded to the host, run there
+  and removed. `sudo=true` still needs a POSIX host.
+
 ## 0.8.0 - 2026-12-06
 
 ### Added

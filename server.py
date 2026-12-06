@@ -25,6 +25,7 @@ import os
 import base64
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import time
@@ -178,8 +179,11 @@ Files
 Shells
 - Each tab's interactive shell is identified at runtime, once, and cached: PowerShell,
   cmd, POSIX (bash/zsh/sh) or fish. It is never inferred from the connection protocol.
-- run_command and run_on_host work on all four. `sudo=true`, run_script, put_file and
-  get_file need a POSIX shell and say so instead of failing obscurely.
+- run_command and run_on_host work on all four. put_file and get_file use the SFTP
+  channel and need no shell at all. run_script runs POSIX scripts on a POSIX shell; on a
+  local PowerShell tab it runs the interpreter the caller names (interpreter= or the
+  script's own #! line) from files on this machine, never inline, and refuses when no
+  interpreter is named. `sudo=true` needs a POSIX shell.
 - shell_info shows what a tab was identified as; reset_shell forgets it and probes again
   (useful after changing the shell inside a tab, e.g. typing `bash` or `wsl.exe`).
 """
@@ -1383,6 +1387,16 @@ async def open_local_tab() -> str:
                                f"and owned by this session. read_terminal to see why, or "
                                f"close_tab(session='{s['id'][:8]}').")
         _touch_claim(s)
+        # The local shell's connection flag can lag behind its first prompt. The shell
+        # probe refuses a session that is not connected yet, so wait for the flag before
+        # asking what shell it is.
+        for _ in range(50):
+            live = next((x for x in await p.call("sessions")
+                         if x["id"] == s["id"]), None)
+            if live and live.get("connected"):
+                s = live            # the fresh record, not the one from before the wait
+                break
+            await asyncio.sleep(0.2)
         # Populate the per-tab shell cache now, so shell_info reports powershell (or
         # whatever the local shell really is) before the first caller command. A failed
         # probe must not turn a successfully opened tab into a failed call.
@@ -1573,18 +1587,6 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
             with _claims_mutex():
                 if _mine(_read_claim(tid)):
                     _claim_path(tid).unlink(missing_ok=True)
-
-
-async def _require_posix(p: Page, s: dict) -> dict:
-    """run_script still uploads through the terminal and runs the file with the host's
-    shell, so it is built on POSIX tools (base64, md5sum, sh). Refusing early on anything
-    else is clearer than a chain of "command not recognized"."""
-    shell = await _ensure_shell(p, s)
-    if shell.get("kind") != "posix":
-        raise ValueError(f"run_script needs a POSIX shell; this tab is "
-                         f"{_shell_name(shell)}. Use run_command for one command line, or "
-                         "connect to a POSIX host.")
-    return shell
 
 
 async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict:
@@ -1790,18 +1792,227 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     return head
 
 
+# ---------- local script execution (Windows / PowerShell tabs) ---------------
+# A Windows Local Terminal tab runs PowerShell 5.1, and a script must NOT be handed to
+# it inline: PowerShell re-parses the quotes and a failing script then reports exit 0
+# (measured: `& bash.exe -lc '...; exit 42'` came back 0). So on this machine the script
+# and its arguments are written to files and a tiny wrapper runs them; the terminal only
+# ever sees the wrapper's path, never the caller's text.
+GIT_BASH_PATHS = (
+    r"C:\Program Files\Git\bin\bash.exe",
+    r"C:\Program Files\Git\usr\bin\bash.exe",
+    r"C:\Program Files\Git\bin\sh.exe",
+    r"C:\Program Files\Git\usr\bin\sh.exe",
+)
+
+# The wrapper runs the script in a child process, so `exit N` and an unhandled error both
+# arrive as the child's exit code, and the wrapper's own exit code is the script's.
+LOCAL_WRAPPER = """\
+$ErrorActionPreference = 'Continue'
+$cfg = Get-Content -Raw -Encoding UTF8 -LiteralPath __CFG__ | ConvertFrom-Json
+$scriptArgs = @()
+if ($cfg.args -ne $null) { $scriptArgs = @($cfg.args) }
+if ($cfg.mode -eq 'powershell') {
+    & $cfg.ps_exe -NoProfile -ExecutionPolicy Bypass -File $cfg.script @scriptArgs
+} else {
+    $interp = @()
+    if ($cfg.interp_args -ne $null) { $interp = @($cfg.interp_args) }
+    & $cfg.exe @interp $cfg.script @scriptArgs
+}
+$rc = $LASTEXITCODE
+if ($null -eq $rc) { $rc = 0 }
+exit $rc
+"""
+
+# Script file suffix and encoding per interpreter. PowerShell 5.1 reads a .ps1 without a
+# BOM as GBK, so Chinese turns into mojibake; utf-8-sig is the only safe encoding there.
+SCRIPT_SUFFIX = {
+    "powershell": (".ps1", True),
+    "bash": (".sh", False),
+    "python": (".py", False),
+    "perl": (".pl", False),
+    "ruby": (".rb", False),
+    "node": (".js", False),
+}
+
+
+def _git_bash() -> str | None:
+    """Git for Windows' bash. The System32 bash.exe is the WSL launcher, not a shell that
+    can run a script from this machine's temp dir, so it is not accepted."""
+    for path in GIT_BASH_PATHS:
+        if os.path.isfile(path):
+            return path
+    for name in ("bash", "sh"):
+        found = shutil.which(name)
+        if found and "git" in found.lower() and "windowsapps" not in found.lower():
+            return found
+    return None
+
+
+def _powershell_exe() -> str | None:
+    for name in ("powershell", "pwsh"):
+        found = shutil.which(name)
+        if found and os.path.isfile(found) and "windowsapps" not in found.lower():
+            return found
+    fallback = (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+                / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    return str(fallback) if fallback.is_file() else None
+
+
+def _split_win_args(text: str) -> list[str]:
+    """Split an `args` string the way a Windows command line does: whitespace separates,
+    single or double quotes group, backslashes stay literal (a Windows path must not be
+    eaten as an escape)."""
+    out, cur, quote = [], [], None
+    for ch in text:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in "\"'":
+            quote = ch
+        elif ch.isspace():
+            if cur:
+                out.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if quote:
+        raise ValueError("args has an unbalanced quote")
+    if cur:
+        out.append("".join(cur))
+    return out
+
+
+def _shebang_words(text: str) -> list[str]:
+    """The interpreter words of a `#!` line, or [] when the script has none."""
+    if not text.startswith("#!"):
+        return []
+    return _split_win_args(text.split("\n", 1)[0][2:].strip())
+
+
+def _is_powershell(exe: str) -> bool:
+    return Path(exe).name.lower() in ("powershell.exe", "pwsh.exe")
+
+
+def _resolve_program(words: list[str]) -> tuple[str, list[str]]:
+    """(executable, extra argv) for an interpreter request. Nothing is substituted
+    silently: an interpreter that is not there is an error, not a different one."""
+    if not words:
+        raise ValueError("interpreter is empty")
+    name, extra = words[0], words[1:]
+    low = name.lower()
+    if low in ("sh", "bash", "sh.exe", "bash.exe", "/bin/sh", "/bin/bash",
+               "/usr/bin/sh", "/usr/bin/bash"):
+        exe = _git_bash()
+        if not exe:
+            raise ValueError(
+                "this script needs a POSIX shell, but Git Bash was not found (looked for "
+                r"C:\Program Files\Git\bin\bash.exe and for bash/sh on PATH). Install Git "
+                'for Windows, or pass interpreter="powershell" to run it as a PowerShell '
+                "script.")
+        return exe, extra
+    if low in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
+        exe = _powershell_exe()
+        if not exe:
+            raise ValueError("PowerShell (powershell.exe / pwsh) was not found on this "
+                             "machine")
+        return exe, extra
+    found = shutil.which(name)
+    if found and "windowsapps" in found.lower():
+        found = None                      # the Microsoft Store alias is not an interpreter
+    if found and os.path.isfile(found):
+        return found, extra
+    if os.path.isfile(name):
+        return name, extra
+    raise ValueError(f"interpreter {name!r} was not found on PATH")
+
+
+def _local_plan(text: str, interpreter: str | None) -> tuple[str, str, list[str], str, bool]:
+    """(mode, exe, extra args, file suffix, needs BOM) for a script run on THIS machine.
+
+    The interpreter is always named: either explicitly (`interpreter=`) or by the script's
+    own `#!` line. Nothing is guessed, because running a script under a different language
+    than the caller meant gives a different answer without saying so."""
+    if interpreter:
+        words = _split_win_args(interpreter)
+        exe, extra = _resolve_program(words)
+    else:
+        shebang = _shebang_words(text)
+        if shebang and shebang[0].lower().rsplit("/", 1)[-1] == "env":
+            shebang = shebang[1:]
+        if not shebang:
+            raise ValueError("no interpreter was named for this script: pass "
+                             "interpreter= (e.g. \"powershell\", \"bash\", \"python3\") "
+                             "or give the script a #! line")
+        exe, extra = _resolve_program(shebang)
+    mode = "powershell" if _is_powershell(exe) else "exe"
+    key = Path(exe).stem.lower()
+    suffix, bom = SCRIPT_SUFFIX.get(key, (".sh", False))
+    return mode, exe, extra, suffix, bom
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+async def _run_script_local(p: Page, s: dict, text: str, args: str,
+                            interpreter: str | None, timeout: int) -> dict:
+    """Run a script on THIS machine, through the tab's shell.
+
+    The script and its arguments live in a private directory under TERMIUS_FILE_DIR that
+    is unique per call (so two sessions never share a name), and the directory is removed
+    when the call ends. Only the wrapper's path is typed into the terminal: the script's
+    own text is never echoed there and never passes through PowerShell's parser."""
+    mode, exe, extra, suffix, bom = _local_plan(text, interpreter)
+    argv = _split_win_args(args)
+    XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmpdir = Path(tempfile.mkdtemp(prefix="kcscript-", dir=str(XFER_DIR)))
+    try:
+        script_path = tmpdir / ("script" + suffix)
+        script_path.write_text(text, encoding="utf-8-sig" if bom else "utf-8",
+                              newline="\n")
+        cfg_path = tmpdir / "args.json"
+        cfg_path.write_text(json.dumps(
+            {"mode": mode, "script": str(script_path), "args": argv, "exe": exe,
+             "interp_args": extra, "ps_exe": _powershell_exe() or ""},
+            ensure_ascii=False), encoding="utf-8", newline="\n")
+        wrapper_path = tmpdir / "wrapper.ps1"
+        wrapper_path.write_text(LOCAL_WRAPPER.replace("__CFG__", _ps_quote(str(cfg_path))),
+                               encoding="utf-8-sig", newline="\n")
+        ps = _powershell_exe()
+        if not ps:
+            raise RuntimeError("PowerShell (powershell.exe) was not found on this machine")
+        cmd = (f"& {_ps_quote(ps)} -NoProfile -ExecutionPolicy Bypass "
+               f"-File {_ps_quote(str(wrapper_path))}")
+        return await _exec(p, s, cmd, timeout)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 @mcp.tool(annotations=EXEC)
 async def run_script(script: str | None = None, local_path: str | None = None,
                      host: str | None = None, session: str | None = None,
                      args: str = "", interpreter: str | None = None, timeout: int = 120,
                      sudo: bool = False, keep: bool = False) -> str:
-    """Run a MULTI-LINE script on a host: it is uploaded to a temp file, executed there,
-    removed again, and its output and `exit=N` come back. Use this instead of folding a
-    script into one command line -- no quote escaping, no base64 by hand, and the
-    script's own text is not echoed back.
-    `script` is the text (or `local_path` to read it here). A `#!` line is honoured;
-    otherwise `sh` runs it, or pass `interpreter` (e.g. "python3", "bash").
-    `args` is appended to the command. `sudo=true` runs the script as root."""
+    """Run a MULTI-LINE script and get its output and `exit=N` back.
+
+    On a POSIX shell (a remote host, or a POSIX tab) the script is uploaded to a temp file
+    on the host, executed there and removed again -- unchanged behaviour.
+
+    On a LOCAL PowerShell tab the script is written to a file on this machine and run
+    there by a small wrapper. The script's text is never typed into the terminal and
+    never passes through PowerShell's parser: passed inline, PowerShell re-quotes it and
+    a failing script reports exit 0.
+
+    Name the interpreter there: `interpreter="powershell"`, `"bash"`, `"python3", ...`,
+    or give the script a `#!` line, which names its own interpreter. Without one of the
+    two the call is refused rather than run under a language nobody asked for.
+
+    `script` is the text (or `local_path` to read it here). `args` is appended to the
+    command on a POSIX tab and passed to the script on a local PowerShell tab.
+    `sudo=true` runs the script as root on a POSIX host."""
     if (script is None) == (local_path is None):
         raise ValueError("pass exactly one of script= or local_path=")
     _one_line(args, "args")
@@ -1823,20 +2034,43 @@ async def run_script(script: str | None = None, local_path: str | None = None,
             raise ValueError("interpreter is empty")
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
     async with _target(host, session, timeout, keep) as (p, s):
-        await _require_posix(p, s)
-        try:
-            await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
-            if shebang and not interpreter:
-                await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
-            out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
-                              timeout, sudo=sudo)
-        finally:
-            # Covers a failed upload too: the script is the caller's text, and leaving
-            # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
-            # tab must not turn the original "marker never came back" error into a
-            # second, less useful one.
-            with contextlib.suppress(Exception):
-                await _exec(p, s, f"rm -f {q}", min(timeout, 30))
+        shell = await _ensure_shell(p, s)
+        kind = shell.get("kind")
+        if kind == "posix":
+            try:
+                await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
+                if shebang and not interpreter:
+                    await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
+                out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
+                                  timeout, sudo=sudo)
+            finally:
+                # Covers a failed upload too: the script is the caller's text, and leaving
+                # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
+                # tab must not turn the original "marker never came back" error into a
+                # second, less useful one.
+                with contextlib.suppress(Exception):
+                    await _exec(p, s, f"rm -f {q}", min(timeout, 30))
+        elif kind == "powershell" and (s.get("protocol") or "").lower() == "local" \
+                and (interpreter or shebang):
+            if sudo:
+                raise ValueError("sudo=true is only supported on a POSIX shell; this tab "
+                                 "is powershell")
+            out = await _run_script_local(p, s, text, args, interpreter, timeout)
+        elif kind == "powershell" and (s.get("protocol") or "").lower() == "local":
+            raise ValueError(
+                "run_script needs a POSIX shell, or an explicit interpreter= to run a "
+                "script on this local PowerShell tab (interpreter=\"powershell\", "
+                "\"bash\", \"python3\", ...). A script with a #! line names its own "
+                "interpreter and needs no interpreter=. Nothing is guessed here: a "
+                "script run under the wrong language would answer something else.")
+        elif kind == "powershell":
+            raise ValueError("run_script cannot run on a REMOTE PowerShell tab: the "
+                             "script would have to be uploaded to that host first. Use "
+                             "put_file for the file and run_command to run it.")
+        else:
+            raise ValueError(f"run_script runs POSIX scripts on a POSIX shell and "
+                             f"PowerShell scripts on a local PowerShell tab; this tab is "
+                             f"{_shell_name(shell)}")
     return _fmt_result(s["name"], out, MAX_LINES)
 
 
