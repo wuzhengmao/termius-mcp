@@ -192,7 +192,8 @@ class FakeBridge:
 
     def _sessions(self):
         return [{"id": t.id, "title": t.name, "name": t.name, "protocol": t.protocol,
-                 "host": None, "address": None, "connected": True,
+                 "host": None, "host_local_id": getattr(t, "host_local_id", None),
+                 "address": None, "connected": True,
                  "active": t.id == self.active, "rendered": True, "via": "pool",
                  "mounted": True} for t in self.terms.values()]
 

@@ -168,6 +168,9 @@
         const cfg = h.ssh_config || {};
         const ident = identityOf(cfg);
         return {
+          // Termius gives every saved host a unique local_id. It is omitted only when a
+          // record has none (never in a real vault), keeping the whitelist exact.
+          ...(h.local_id === undefined || h.local_id === null ? {} : { local_id: h.local_id }),
           label: h.label || null,
           address: h.address || null,
           port: cfg.port || null,
@@ -209,6 +212,9 @@
         name: (s.host && s.host.label) || s.title || s.id.slice(0, 8),
         protocol: s.connectionProtocol || null,
         host: s.host ? s.host.label || null : null,
+        // The saved host's own id. It identifies a tab of a label-less host, where the
+        // label is null and the address can be shared by several saved entries.
+        host_local_id: s.host && s.host.local_id !== undefined ? s.host.local_id : null,
         address: s.host ? s.host.address || null : null,
         connected: !!s.connectionEstablished,
         active: !!s.isActive,
@@ -252,19 +258,39 @@
       return { lines: logical(b, 0, b.length) };
     },
 
-    // Open a SAVED host (exact label, case-insensitive, must be unique) in a new tab of
-    // this window. Never a free-form address and never a new window: a second main
-    // window would be invisible to this bridge. dryRun resolves everything and connects
-    // to nothing.
-    connectHost(label, dryRun) {
-      const want = String(label || '').trim().toLowerCase();
-      if (!want) throw new Error('host label is empty');
-      const hits = state().entities.hosts.filter(h => String(h.label || '').toLowerCase() === want);
-      if (hits.length === 0) throw new Error(`no saved host is labelled ${JSON.stringify(label)} (see list_hosts)`);
-      if (hits.length > 1) throw new Error(`${hits.length} saved hosts are labelled ${JSON.stringify(label)}; rename one in Termius`);
+    // Open a SAVED host by '#<local_id>', exact label (case-insensitive, must be
+    // unique), or exact address. Never a free-form address and never a new window: a
+    // second main window would be invisible to this bridge. dryRun resolves everything
+    // and connects to nothing.
+    connectHost(ref, dryRun) {
+      const raw = String(ref == null ? '' : ref).trim();
+      const id = /^#(\d+)$/.exec(raw);
+      const hosts = state().entities.hosts;
+      let h;
+      if (id) {
+        const hits = hosts.filter(x => String(x.local_id) === id[1]);
+        if (hits.length === 0) throw new Error(`no saved host has local_id ${id[1]} (see list_hosts)`);
+        if (hits.length > 1) throw new Error(`${hits.length} saved hosts have local_id ${id[1]}; nothing was opened`);
+        h = hits[0];
+      } else {
+        if (!raw) throw new Error('host label is empty');
+        const want = raw.toLowerCase();
+        const labelled = hosts.filter(x => String(x.label || '').toLowerCase() === want);
+        if (labelled.length > 1) throw new Error(`${labelled.length} saved hosts are labelled ${JSON.stringify(ref)}; rename one in Termius or pass its #<local_id>`);
+        if (labelled.length === 1) {
+          h = labelled[0];
+        } else {
+          const byAddress = hosts.filter(x => String(x.address || '') === raw);
+          if (byAddress.length === 0) throw new Error(`no saved host has address ${raw} (see list_hosts)`);
+          if (byAddress.length > 1) {
+            const candidates = byAddress.map(x => `#${x.local_id} (${x.address})`).join(', ');
+            throw new Error(`${byAddress.length} saved hosts have address ${raw}: ${candidates}; pass the #<local_id> of the one you mean`);
+          }
+          h = byAddress[0];
+        }
+      }
       const list = findHostsList();
       if (!list) throw new Error('Termius hosts list not found — open the Hosts screen once, then retry');
-      const h = hits[0];
       // The redux copy is a plain object. The app's connect code calls getters that only
       // exist on its own Host instances (getHostProtocol reads host.actions[0]), so the
       // live instance that the Hosts list itself renders is what must be passed in.

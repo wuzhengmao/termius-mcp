@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
+import errno
 import hashlib
 import json
 import os
@@ -25,18 +25,42 @@ import base64
 import binascii
 import re
 import shlex
+import sys
 import time
 import urllib.request
 import uuid
 from pathlib import Path
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 import websockets
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
-TERMIUS_ORIGIN = "file:///Applications/Termius.app/"
-BRIDGE = (Path(__file__).parent / "bridge.js").read_text()
+# Optional URL prefix override. Unset (the normal case) means the main window is
+# recognised by the shape of its URL, which is the same on every platform; set it only
+# to pin the server to a specific Termius build.
+TERMIUS_ORIGIN = os.environ.get("TERMIUS_ORIGIN", "")
+MAIN_WINDOW_PATH = "/app.asar/ui-process/src/ui-process/main.html"
+
+
+def _is_main_window(url: str) -> bool:
+    """Termius' primary renderer, not its settings or background process.
+
+    The URL is file:///.../app.asar/ui-process/src/ui-process/main.html?type=primary&id=N
+    on macOS and Windows alike, so no install path is baked in. TERMIUS_ORIGIN keeps the
+    old prefix match for anyone who set it."""
+    if TERMIUS_ORIGIN:
+        return url.startswith(TERMIUS_ORIGIN) and "type=primary" in url
+    return (url.startswith("file:///") and MAIN_WINDOW_PATH in url
+            and "type=primary" in url)
+
+
+BRIDGE = (Path(__file__).parent / "bridge.js").read_text(encoding="utf-8")
 BRIDGE_ID = hashlib.sha1(BRIDGE.encode()).hexdigest()[:12]
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?")
@@ -101,8 +125,9 @@ Reaching a host
   run_command + release_terminal.
 - connect_host ALREADY CLAIMS the tab it gives you. claim_terminal is only for adopting
   a tab a human or another session opened.
-- Only saved hosts, by their exact label; no free-form address, and no second window
-  (tabs in another main window are invisible to this server).
+- Only saved hosts, by their exact label, their exact address, or the `#<local_id>` at
+  the end of a list_hosts row; no free-form address, and no second window (tabs in
+  another main window are invisible to this server).
 
 Tabs and claims
 - A tab this session opened and nobody else holds is reused; a tab a human or another
@@ -146,14 +171,13 @@ def _target_ws() -> tuple[str, int]:
         targets = json.load(urllib.request.urlopen(
             f"http://127.0.0.1:{PORT}/json/list", timeout=3))
     except OSError:
-        raise RuntimeError(
-            f"Termius debug port {PORT} is not open. Start it with: "
-            f"osascript -e 'quit app \"Termius\"'; open -na Termius --args "
-            f"--remote-debugging-port={PORT}")
+        how = (f"Start Termius with --remote-debugging-port={PORT}."
+               if sys.platform == "win32" else
+               f"Start it with: osascript -e 'quit app \"Termius\"'; open -na Termius "
+               f"--args --remote-debugging-port={PORT}")
+        raise RuntimeError(f"Termius debug port {PORT} is not open. {how}")
     # Refuse anything that is not Termius' own primary window.
-    primary = sorted((t for t in targets
-                      if t.get("url", "").startswith(TERMIUS_ORIGIN)
-                      and "type=primary" in t.get("url", "")),
+    primary = sorted((t for t in targets if _is_main_window(t.get("url", ""))),
                      key=lambda t: t["url"])
     if not primary:
         raise RuntimeError(f"Port {PORT} is open but no Termius main window is on it.")
@@ -272,9 +296,85 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
                        + ", ".join(f"{s['name']} ({s['id'][:8]})" for s in sessions))
 
 
+# ---------- cross-process locks ---------------------------------------------
+# One lock per tab, plus a claims mutex and a connect lock. The platforms expose
+# different primitives -- flock on POSIX, byte-range locks through msvcrt on Windows --
+# but every call site below sees only try / wait / release.
+
+if sys.platform == "win32":
+    _LOCK_BYTES = 1
+
+    def _try_lock(fd: int) -> bool:
+        """Exclusive lock on the file, or False when another process holds it."""
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, _LOCK_BYTES)
+            return True
+        except OSError as e:
+            if e.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                return False
+            raise
+
+    def _wait_lock(fd: int) -> None:
+        """Exclusive lock, waiting until it is free. msvcrt's LK_LOCK gives up after ten
+        seconds, so the waiting is done here."""
+        while not _try_lock(fd):
+            time.sleep(0.05)
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, _LOCK_BYTES)
+else:
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+    def _wait_lock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _unlink_if_unlocked(path: Path) -> bool:
+    """Delete a lock file only when no process holds it: unlinking a held lock lets the
+    next caller make a fresh file and two callers each believe they hold the tab.
+    Windows will not delete a file that is still open -- not even by the process that has
+    it open -- so there the check and the delete cannot share a handle; on POSIX they do.
+    """
+    fd = os.open(path, os.O_RDWR)
+    if not _try_lock(fd):
+        os.close(fd)
+        return False
+    if sys.platform != "win32":
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        finally:
+            _unlock(fd)
+            os.close(fd)
+    _unlock(fd)
+    os.close(fd)
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 # Fixed path, NOT tempfile.gettempdir(): KiroCrew gives every session its own
 # TMPDIR, so a TMPDIR-based lock dir would never be shared between sessions.
-LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR", f"/tmp/termius-mcp-locks-{os.getuid()}"))
+if sys.platform == "win32":
+    _STATE_DIR = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+                  / "termius-mcp")
+    _DEFAULT_LOCK_DIR, _DEFAULT_FILE_DIR = _STATE_DIR / "locks", _STATE_DIR / "files"
+else:
+    _DEFAULT_LOCK_DIR = Path(f"/tmp/termius-mcp-locks-{os.getuid()}")
+    _DEFAULT_FILE_DIR = Path(f"/tmp/termius-mcp-files-{os.getuid()}")
+LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR", _DEFAULT_LOCK_DIR))
 LOCK_WAIT = float(os.environ.get("TERMIUS_LOCK_WAIT", "5"))
 # run_command requires the screen to stay unchanged this long before it types.
 SETTLE = float(os.environ.get("TERMIUS_SETTLE", "0.3"))
@@ -287,26 +387,24 @@ async def _tab_lock(s: dict):
     tab id, which the kernel releases even if the process dies mid-call. Wait briefly
     (a short send_key finishing), then refuse rather than queue behind a long command.
     Humans typing in Termius are not covered -- this only serialises MCP callers."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", s["id"])
     fd = os.open(LOCK_DIR / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + LOCK_WAIT
         while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _try_lock(fd):
                 break
-            except BlockingIOError:
-                if loop.time() >= deadline:
-                    raise RuntimeError(f"session {s['name']} is busy with another input call "
-                                       "(run_command / send_key / send_text); nothing was sent. "
-                                       "Check with read_terminal and retry.") from None
-                await asyncio.sleep(0.1)
+            if loop.time() >= deadline:
+                raise RuntimeError(f"session {s['name']} is busy with another input call "
+                                   "(run_command / send_key / send_text); nothing was sent. "
+                                   "Check with read_terminal and retry.")
+            await asyncio.sleep(0.1)
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _unlock(fd)
     finally:
         os.close(fd)
 
@@ -328,13 +426,16 @@ OWNER = {"pid": os.getpid(), "token": uuid.uuid4().hex,
 
 @contextlib.contextmanager
 def _claims_mutex():
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(LOCK_DIR / "claims.mutex", os.O_RDWR | os.O_CREAT, 0o600)
+    locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)      # held for a file read/write only
+        _wait_lock(fd)                      # held for a file read/write only
+        locked = True
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        if locked:
+            _unlock(fd)
         os.close(fd)
 
 
@@ -342,14 +443,39 @@ def _claim_path(tab_id: str) -> Path:
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".claim")
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+if sys.platform == "win32":
+    def _alive(pid: int) -> bool:
+        """A live process, without signalling it: on Windows os.kill(pid, 0) TERMINATES
+        the process instead of probing it. Access denied still means it is running."""
+        if pid <= 0:
+            return False
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = k32.OpenProcess
+        open_process.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+        open_process.restype = ctypes.c_void_p
+        handle = open_process(0x1000, 0, pid)       # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5     # ERROR_ACCESS_DENIED
+        # A terminated process can keep its PID usable while any handle to it is open,
+        # so the handle alone says it exists, not that it is running.
+        get_exit_code = k32.GetExitCodeProcess
+        get_exit_code.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
+        get_exit_code.restype = ctypes.c_int
+        code = ctypes.c_ulong()
+        running = bool(get_exit_code(handle, ctypes.byref(code))) and code.value == 259
+        k32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        k32.CloseHandle(handle)
+        return running
+else:
+    def _alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
 
 
 def _read_claim(tab_id: str) -> dict | None:
@@ -387,14 +513,21 @@ def _opened_path(tab_id: str) -> Path:
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".opened")
 
 
-def _mark_opened(tab_id: str) -> None:
+def _mark_opened(tab_id: str, target: dict | None = None) -> None:
     """Record that connect_host (not a human) opened this tab, so list_terminal_sessions
     can say whose it is and _reuse_tab can tell it apart from a human's tab. Outlives the
-    opener (reuse still needs a token match), and is swept when the tab goes away."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
-    _write_json(_opened_path(tab_id),
-                {"session": OWNER["session"], "token": OWNER["token"],
-                 "pid": OWNER["pid"], "at": time.time()}, ".otmp")
+    opener (reuse still needs a token match), and is swept when the tab goes away.
+
+    `target` is the saved host it was opened for. It is written down because a label-less
+    host has no session label to match on later, and its address may be shared."""
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {"session": OWNER["session"], "token": OWNER["token"],
+               "pid": OWNER["pid"], "at": time.time()}
+    if target is not None:
+        payload.update({"host_local_id": target.get("local_id"),
+                        "label": target.get("label"),
+                        "address": target.get("address")})
+    _write_json(_opened_path(tab_id), payload, ".otmp")
 
 
 def _read_opened(tab_id: str) -> dict | None:
@@ -417,7 +550,7 @@ def _dirty_path(tab_id: str) -> Path:
 
 
 def _mark_dirty(tab_id: str, reason: str) -> None:
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     _write_json(_dirty_path(tab_id), {"reason": reason, "at": time.time()}, ".dtmp")
 
 
@@ -515,14 +648,7 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
                 # Only when nobody holds it. Unlinking a held lock file would let the
                 # next caller create a fresh inode and two callers each believe they
                 # hold the tab -- exactly what the lock exists to prevent.
-                fd = os.open(f, os.O_RDWR)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    f.unlink(missing_ok=True)
-                except BlockingIOError:
-                    continue
-                finally:
-                    os.close(fd)
+                _unlink_if_unlocked(f)
             else:
                 # A live claim means the tab is not gone at all: it was opened after the
                 # tab list this sweep ran against was read, and a session is working in
@@ -541,30 +667,87 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
 
 @mcp.tool(annotations=READ)
 async def list_hosts(query: str | None = None) -> str:
-    """List saved Termius hosts: label, address, port, group, username, auth type.
-    Passwords and keys are never included. `query` filters by label/address/group."""
+    """List saved Termius hosts: label (or address when the label is empty), address,
+    port, group, username, auth type. Every row ends with `#<local_id>` (e.g. `#84`),
+    which connect_host and run_on_host accept as a unique reference. Passwords and keys
+    are never included. `query` filters by label/address/group."""
     async with Page() as p:
         hosts = await p.call("hosts")
     if query:
         q = query.lower()
         hosts = [h for h in hosts if any(q in str(h.get(k) or "").lower()
                                          for k in ("label", "address", "group"))]
-    rows = [f"{h['label']}\t{h['username'] or '-'}@{h['address']}:{h['port'] or 22}"
+    rows = [f"{h.get('label') or h.get('address') or '#' + str(h['local_id'])}"
+            f"\t{h['username'] or '-'}@{h['address']}:{h['port'] or 22}"
             f"\tgroup={h['group'] or '-'}\tauth={h['auth']}"
             + (f"\tjump={h['jump_hosts']}" if h["jump_hosts"] else "")
             # Termius' own saved OS, when the host has one: free, and worth having
             # before choosing commands. connect_host probes the live host for the rest.
             + (f"\tos={h['os']}" if h.get("os") else "")
+            + f"\t#{h['local_id']}"
             for h in hosts]
     return "\n".join(rows) or "(no hosts)"
 
 
 CONNECT_WAIT_MAX = 120
 
+# "#84" names a saved host by Termius' own local id. Only all digits after the # is an
+# id reference; anything else is a label, exactly as before.
+HOST_REF_ID = re.compile(r"#(\d+)")
+
+
+def _host_id(ref: str) -> str | None:
+    m = HOST_REF_ID.fullmatch(ref.strip())
+    return m.group(1) if m else None
+
+
+async def _resolve_ref(p: Page, ref: str) -> tuple[dict, bool]:
+    """(saved host, may_reuse) for a label, an address, or '#<local_id>'.
+
+    The order is fixed: id, then an exact case-insensitive label that is unique, then an
+    exact address. may_reuse is true only for a non-empty, unique label: that is the only
+    case where a tab can be recognised by the name Termius gives its session."""
+    want_id = _host_id(ref)
+    hosts = await p.call("hosts")
+    if want_id is not None:
+        hits = [h for h in hosts if str(h.get("local_id")) == want_id]
+        if not hits:
+            raise RuntimeError(f"no saved host has local_id {want_id} (see list_hosts)")
+        if len(hits) > 1:
+            raise RuntimeError(f"{len(hits)} saved hosts have local_id {want_id}; "
+                               "nothing was opened")
+        target = hits[0]
+    else:
+        want = ref.strip().lower()
+        if not want:
+            raise ValueError("host is empty; pass a label, an address, or #<local_id>")
+        labelled = [h for h in hosts if str(h.get("label") or "").lower() == want]
+        if len(labelled) > 1:
+            raise RuntimeError(f"{len(labelled)} saved hosts are labelled "
+                               f"{json.dumps(ref)}; rename one in Termius or pass its "
+                               "#<local_id>")
+        if labelled:
+            target = labelled[0]
+        else:
+            address = ref.strip()
+            by_addr = [h for h in hosts if str(h.get("address") or "") == address]
+            if not by_addr:
+                raise RuntimeError(f"no saved host has address {address} (see list_hosts)")
+            if len(by_addr) > 1:
+                cands = ", ".join(f"#{h['local_id']} ({h.get('address')})" for h in by_addr)
+                raise RuntimeError(f"{len(by_addr)} saved hosts have address {address}: "
+                                   f"{cands}; pass the #<local_id> of the one you mean")
+            target = by_addr[0]
+    label = str(target.get("label") or "").strip()
+    unique = bool(label) and sum(
+        1 for h in hosts if str(h.get("label") or "").strip().lower() == label.lower()) == 1
+    return target, unique
+
 
 def _connect_allowed(label: str) -> bool:
     """TERMIUS_CONNECT_ALLOW (comma separated labels) limits connect_host. Unset = any
-    saved host; the client's per-call approval is then the only gate."""
+    saved host; the client's per-call approval is then the only gate. A host with no
+    label is judged by its address."""
     raw = os.environ.get("TERMIUS_CONNECT_ALLOW", "").strip()
     if not raw:
         return True
@@ -583,24 +766,22 @@ def _hostkey_mode() -> str:
 async def _connect_lock():
     """One connect at a time across all MCP processes: the new tab is found by diffing
     the tab list, so two simultaneous connects could each take the other's tab."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(LOCK_DIR / "connect.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 30
         while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _try_lock(fd):
                 break
-            except BlockingIOError:
-                if loop.time() >= deadline:
-                    raise RuntimeError("another connect_host call is in progress; "
-                                       "nothing was opened. Retry shortly.") from None
-                await asyncio.sleep(0.2)
+            if loop.time() >= deadline:
+                raise RuntimeError("another connect_host call is in progress; "
+                                   "nothing was opened. Retry shortly.")
+            await asyncio.sleep(0.2)
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _unlock(fd)
     finally:
         os.close(fd)
 
@@ -638,6 +819,106 @@ def _reuse_tab(sessions: list[dict], want: str, label: str, claim: bool) -> dict
         raise RuntimeError(f"every connected tab of {label} is claimed by another session "
                            f"({held}); nothing was opened. Wait for release, or pass "
                            "new_tab=true to open a separate tab.")
+
+
+# run_on_host may type only into a tab this process opened AND that is sitting at a
+# prompt. A reused tab gets a short grace period (a shell may still be drawing its
+# prompt); a tab with a program in the foreground is refused, never interrupted.
+REUSED_PROMPT_WAIT = 5.0
+NEW_PROMPT_WAIT_MAX = 30.0
+
+
+def _session_is_for(s: dict, target: dict, want: str) -> bool:
+    """Whether a Termius session belongs to `target`: the saved host's exact local_id
+    when both sides expose it, else the unique label, else the exact address."""
+    hid = target.get("local_id")
+    if hid is not None and s.get("host_local_id") is not None:
+        return str(s["host_local_id"]) == str(hid)
+    if want:
+        return (s["host"] or "").lower() == want
+    address = str(target.get("address") or "")
+    return bool(address) and str(s.get("address") or "") == address
+
+
+def _claim_for_run(s: dict, claim: bool = True) -> bool | None:
+    """Claim the tab for this process; None when another live session holds it."""
+    with _claims_mutex():
+        c = _read_claim(s["id"])
+        if c and not _mine(c):
+            return None
+        held = bool(c)
+        if claim:
+            _write_claim(s["id"], c["since"] if c else None)
+        return not held
+
+
+async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str | None,
+                        wait: float, claim: bool = True) -> tuple[dict | None, bool]:
+    """(one of this process's tabs for the host that is at a prompt, new_claim).
+
+    Only tabs carrying this process's own .opened marker are considered: a tab a human
+    or another session opened is never touched. Several own tabs are fine here: the
+    first usable one is taken instead of failing, so repeated run_on_host calls reuse
+    one tab. If an own tab exists but none is at a prompt, refuse after a short bounded
+    wait -- a running program is not interrupted."""
+    want = (label or "").strip().lower()
+    own = [s for s in sessions
+           if s.get("connected") and _session_is_for(s, target, want)
+           and (_read_opened(s["id"]) or {}).get("token") == OWNER["token"]]
+    if not own:
+        return None, False
+    with _claims_mutex():
+        claims = {s["id"]: _read_claim(s["id"]) for s in own}
+    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]])]
+    if not usable:
+        return None, False           # every own tab is held elsewhere: open a new one
+    usable.sort(key=lambda s: s["id"])
+    for s in usable:
+        try:
+            data = await p.call("read", s["id"])
+        except Exception:
+            continue
+        if _at_prompt(data):
+            claimed = _claim_for_run(s, claim)
+            if claimed is not None:
+                return s, claimed
+    # Nothing is at a prompt right now. A shell that has just started may still draw
+    # one, so wait a moment; then refuse rather than type into a running program.
+    s = usable[0]
+    if _claim_for_run(s, claim=False) is None:
+        return None, False           # lost it to another session while we looked
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + min(wait, REUSED_PROMPT_WAIT)
+    while loop.time() < deadline:
+        await asyncio.sleep(0.4)
+        try:
+            data = await p.call("read", s["id"])
+        except Exception:
+            break
+        if _at_prompt(data):
+            claimed = _claim_for_run(s, claim)
+            if claimed is not None:
+                return s, claimed
+    raise RuntimeError(f"tab {s['id'][:8]} is not at a shell prompt (a command is still "
+                       "running in this tab, or text is already typed); nothing was sent. "
+                       "This tab is not usable right now: read_terminal to see what is "
+                       "running, or use another tab. This server will not interrupt a "
+                       "program it did not start.")
+
+
+async def _wait_for_prompt(p: Page, s: dict, deadline: float) -> bool:
+    """Wait for a newly connected tab's shell to draw an idle prompt. Read-only."""
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            data = await p.call("read", s["id"])
+        except Exception:
+            data = None
+        if data is not None and _at_prompt(data):
+            return True
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.4)
 
 
 # ---------- host probe -----------------------------------------------------
@@ -753,12 +1034,15 @@ def _said_nothing(s: dict) -> str:
 
 
 async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
-                       new_tab: bool = False, probe: bool = True) -> dict:
+                       new_tab: bool = False, probe: bool = True,
+                       ready: bool = False) -> dict:
     """Get a CLAIMED tab for a saved host and return the parts (never a message):
     {kind: dry-reuse|dry-open|reused|opened, s, label, hostkey, facts, ...}.
-    connect_host turns this into text; run_on_host uses the tab directly."""
-    if not _connect_allowed(host):
-        raise RuntimeError(f"host {host!r} is not in TERMIUS_CONNECT_ALLOW; nothing was opened.")
+    connect_host turns this into text; run_on_host uses the tab directly.
+
+    `ready=True` (run_on_host) additionally requires the tab to be at a shell prompt
+    before it is used: own tabs are checked first and busy ones are skipped; a newly
+    opened tab gets a bounded wait for its prompt."""
     wait = max(1, min(int(wait), CONNECT_WAIT_MAX))
     async with Page() as p:
         # Several main windows: the new tab might land in one this server cannot see.
@@ -768,12 +1052,24 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             existing = await p.call("sessions")
             _sweep_markers(existing)        # before this tab's own markers are written
             before = {s["id"] for s in existing}
-            # Resolve the label first (dry run opens nothing) so reuse can be checked.
+            # Resolve the reference first: TERMIUS_CONNECT_ALLOW is written in labels,
+            # and a label-less host is judged by its address. Nothing is opened here.
+            target, reuse_ok = await _resolve_ref(p, host)
+            who = (str(target.get("label") or "").strip()
+                   or str(target.get("address") or "").strip())
+            if not _connect_allowed(who):
+                raise RuntimeError(f"host {host!r} is not in TERMIUS_CONNECT_ALLOW; "
+                                   "nothing was opened.")
             res = await p.call("connectHost", host, True)
             want = (res["label"] or "").lower()
             if not new_tab:
-                reuse, new_claim = _reuse_tab(existing, want, res["label"],
-                                              claim=not dry_run)
+                reuse, new_claim = None, False
+                if ready:
+                    reuse, new_claim = await _pick_own_tab(
+                        p, existing, target, res["label"], wait, claim=not dry_run)
+                elif reuse_ok:
+                    reuse, new_claim = _reuse_tab(existing, want, res["label"],
+                                                  claim=not dry_run)
                 if reuse:
                     return {"kind": "dry-reuse" if dry_run else "reused", "s": reuse,
                             "label": res["label"], "new_claim": new_claim}
@@ -789,8 +1085,11 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             mode = _hostkey_mode()
             while True:
                 await asyncio.sleep(0.5)
-                new = [s for s in await p.call("sessions")
-                       if s["id"] not in before and (s["host"] or "").lower() == want]
+                seen = await p.call("sessions")
+                # Exact saved-host id when the bridge exposes it; label or address as
+                # the fallback. A local tab (no saved host) never matches.
+                new = [s for s in seen if s["id"] not in before
+                       and _session_is_for(s, target, want)]
                 if len(new) == 1 and not new[0]["connected"] and mode != "ask" \
                         and hostkey is None and hostkey_err is None:
                     try:
@@ -802,12 +1101,26 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                     break
             if len(new) != 1:
                 what = "several new tabs appeared" if new else "no new tab appeared"
-                raise RuntimeError(f"{what} for {res['label']} within {wait}s; nothing was "
+                shown = res.get("label") or res.get("address")
+                raise RuntimeError(f"{what} for {shown} within {wait}s; nothing was "
                                    "claimed. Check list_terminal_sessions.")
             s = new[0]
             with _claims_mutex():
-                _mark_opened(s["id"])
-                _write_claim(s["id"])
+                _mark_opened(s["id"], target)
+            if ready and s["connected"]:
+                # A new tab reports connected before its shell has drawn a prompt. Wait
+                # for it here so the first run_on_host does not have to be retried.
+                limit = min(wait, NEW_PROMPT_WAIT_MAX)
+                if not await _wait_for_prompt(p, s, loop.time() + limit):
+                    raise RuntimeError(
+                        f"tab {s['id'][:8]} opened but its shell did not reach a prompt "
+                        f"within {limit:g}s; nothing was sent. read_terminal to see why.")
+                if _claim_for_run(s, claim=not dry_run) is None:
+                    raise RuntimeError(f"tab {s['id'][:8]} was claimed by another session "
+                                       "while it was starting; nothing was sent.")
+            else:
+                with _claims_mutex():
+                    _write_claim(s["id"])
         # Outside the connect lock (another connect need not wait for this), inside the
         # claim: only a tab that reached a shell can answer.
         facts, facts_err, trouble = None, None, None
@@ -824,11 +1137,13 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
 @mcp.tool(annotations=EXEC)
 async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
                        new_tab: bool = False, probe: bool = True) -> str:
-    """Get a tab for a SAVED Termius host (exact label from list_hosts) AND CLAIM IT --
-    no separate claim_terminal call is needed. A tab this session opened earlier and
-    nobody else holds is reused; `new_tab=true` always opens a new one. The new tab is
-    probed and its OS / kernel / arch / shell / iproute2 version reported, so commands
-    can be written for the userland that is really there (`probe=false` skips it).
+    """Get a tab for a SAVED Termius host AND CLAIM IT -- no separate claim_terminal
+    call is needed. `host` is the host's exact label, its exact address, or the
+    `#<local_id>` at the end of a list_hosts row (needed when the label is empty or
+    shared). A tab this session opened earlier and nobody else holds is reused;
+    `new_tab=true` always opens a new one. The new tab is probed and its OS / kernel /
+    arch / shell / iproute2 version reported, so commands can be written for the
+    userland that is really there (`probe=false` skips it).
     `dry_run=true` resolves the host and opens nothing.
     Reuse, host-key and credential rules: see this server's instructions.
     To run one command on one or several hosts, prefer run_on_host."""
@@ -837,7 +1152,11 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
         return (f"dry run ok: would reuse tab {r['s']['id'][:8]} "
                 f"({r['label']}); nothing was opened or claimed.")
     if r["kind"] == "dry-open":
-        return (f"dry run ok: would open {r['label']} ({r['address']}) "
+        if r["label"]:
+            return (f"dry run ok: would open {r['label']} ({r['address']}) "
+                    "in a new tab; nothing was opened.")
+        # A label-less host is shown by its address, never as "None".
+        return (f"dry run ok: would open {r['address']} "
                 "in a new tab; nothing was opened.")
     s = r["s"]
     if r["kind"] == "reused":
@@ -869,7 +1188,8 @@ HOSTS_MAX = 20
 
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                         claimed: dict) -> tuple[dict, dict]:
-    r = await _connect_tab(name, probe=False, wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+    r = await _connect_tab(name, probe=False, ready=True,
+                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
     s = r["s"]
     # Only a claim THIS call created may be released at the end. Releasing one the caller
     # already held (connect_host, then run_on_host on the same host) would take the tab
@@ -898,10 +1218,11 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     """Run ONE command on one or SEVERAL saved hosts in a SINGLE call: it connects (or
     reuses a tab), claims, runs and releases by itself, so no connect_host /
     claim_terminal / run_command / release_terminal round trips are needed.
-    Each host reports its own output and `exit=N`; a host that fails is reported and the
-    others still run. Hosts are done one at a time, never in parallel, so a command can
-    never land in the wrong tab. Per-host output is capped, so aggregate on the remote
-    side (grep / awk / sort | uniq -c) rather than returning everything.
+    Each entry of `hosts` is a host label, an exact address, or a `#<local_id>` from
+    list_hosts. Each host reports its own output and `exit=N`; a host that fails is
+    reported and the others still run. Hosts are done one at a time, never in parallel,
+    so a command can never land in the wrong tab. Per-host output is capped, so aggregate
+    on the remote side (grep / awk / sort | uniq -c) rather than returning everything.
     `repeat` / `interval`: take N samples of the same command, round 1 across every host,
     then wait `interval` seconds and do round 2.
     `sudo=true` as in run_command. `keep=true` leaves the tabs claimed for follow-up."""
@@ -973,7 +1294,7 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
 XFER_MAX = 256 * 1024
 XFER_CHUNK = 1024
 B64_START, B64_END = "kcb64-start", "kcb64-end"
-XFER_DIR = Path(os.environ.get("TERMIUS_FILE_DIR", f"/tmp/termius-mcp-files-{os.getuid()}"))
+XFER_DIR = Path(os.environ.get("TERMIUS_FILE_DIR", _DEFAULT_FILE_DIR))
 # BSD base64 has no positional file argument and spells decode -D; GNU uses -d. Reading
 # from stdin and trying both spellings covers Linux, macOS and the old userlands.
 B64_DEC = "base64 -d < {src} > {dst} 2>/dev/null || base64 -D < {src} > {dst}"
@@ -1168,7 +1489,7 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     _one_line(remote_path, "remote_path")
     async with _target(host, session, timeout, keep) as (p, s):
         data = await _get_bytes(p, s, remote_path, max_bytes, timeout)
-    XFER_DIR.mkdir(mode=0o700, exist_ok=True)
+    XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     local = XFER_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
     local.write_bytes(data)
     os.chmod(local, 0o600)
@@ -1198,7 +1519,8 @@ async def run_script(script: str | None = None, local_path: str | None = None,
         raise ValueError("pass exactly one of script= or local_path=")
     _one_line(args, "args")
     _one_line(interpreter, "interpreter")
-    text = (Path(local_path).read_text() if local_path is not None else script)
+    text = (Path(local_path).read_text(encoding="utf-8")
+            if local_path is not None else script)
     if not text.strip():
         raise ValueError("the script is empty")
     shebang = text.startswith("#!")
@@ -1543,9 +1865,11 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
     #   1. the cursor sits right after "<prompt symbol> " with nothing to its right;
     #   2. the screen does not change over SETTLE seconds (a live progress bar does).
     if not _at_prompt(before):
-        raise RuntimeError("cursor is not at a shell prompt (a command is still running, "
-                           "or text is already typed). Check with read_terminal; use "
-                           "send_key('ctrl-c') to interrupt or ctrl-u to clear the line.")
+        raise RuntimeError("cursor is not at a shell prompt (a command is still running "
+                           "in this tab, or text is already typed); nothing was sent. "
+                           "This tab is not usable right now: read_terminal to see what "
+                           "is running, or use another tab. This server will not "
+                           "interrupt a program it did not start.")
     await asyncio.sleep(SETTLE)
     again = await p.call("read", s["id"])
     if again["lines"] != before["lines"] or again["cursor_row"] != before["cursor_row"] \

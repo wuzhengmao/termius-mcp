@@ -1,5 +1,6 @@
 """connect_host: opens a saved host in a new tab, claims it, and fails closed."""
 import os
+import re
 import shutil
 import subprocess
 
@@ -23,6 +24,7 @@ class ConnectBridge(FakeBridge):
         self.answered = []
         self.hosts = hosts
         self.connect_calls = []
+        self.resolved = []                      # local_id of every _connectHost resolution
         self.delay_reads = delay_reads          # session reads before the tab is "connected"
         self.connects = connects
         self.extra_tabs = extra_tabs            # tabs opened per connect (>1 = ambiguous)
@@ -34,6 +36,7 @@ class ConnectBridge(FakeBridge):
             tab = self._pending.get(s["id"])
             if tab:
                 s["host"], s["name"] = tab["label"], tab["label"]
+                s["host_local_id"] = tab.get("local_id")
                 s["protocol"], s["address"] = "ssh", tab["address"]
                 if tab["reads"] < self.delay_reads or (self.prompt and not self.answered):
                     s["connected"] = False
@@ -46,15 +49,36 @@ class ConnectBridge(FakeBridge):
         self.answered.append((address, mode))
         return {"address": address, "fingerprint": "SHA256:abc", "pressed": "Add and continue"}
 
-    def _connectHost(self, label, dry_run):
-        hits = [h for h in self.hosts if h["label"].lower() == label.strip().lower()]
-        if not hits:
-            raise RuntimeError(f"no saved host is labelled {label!r} (see list_hosts)")
-        if len(hits) > 1:
-            raise RuntimeError(f"{len(hits)} saved hosts are labelled {label!r}")
-        h = hits[0]
+    def _hosts(self):
+        return self.hosts
+
+    def _connectHost(self, ref, dry_run):
+        raw = ref.strip()
+        m = re.fullmatch(r"#(\d+)", raw)
+        if m:
+            hits = [h for h in self.hosts if str(h["local_id"]) == m.group(1)]
+            if not hits:
+                raise RuntimeError(f"no saved host has local_id {m.group(1)} (see list_hosts)")
+            if len(hits) > 1:
+                raise RuntimeError(f"{len(hits)} saved hosts have local_id {m.group(1)}")
+            h = hits[0]
+        else:
+            labelled = [h for h in self.hosts
+                        if (h["label"] or "").lower() == raw.lower()]
+            if len(labelled) > 1:
+                raise RuntimeError(f"{len(labelled)} saved hosts are labelled {ref!r}")
+            if labelled:
+                h = labelled[0]
+            else:
+                by_address = [h for h in self.hosts if (h["address"] or "") == raw]
+                if not by_address:
+                    raise RuntimeError(f"no saved host has address {raw} (see list_hosts)")
+                if len(by_address) > 1:
+                    raise RuntimeError(f"{len(by_address)} saved hosts have address {raw}")
+                h = by_address[0]
+        self.resolved.append(h["local_id"])
         if not dry_run:
-            self.connect_calls.append(h["label"])
+            self.connect_calls.append(h.get("label") or h["address"])
             if self.connects:
                 for i in range(self.extra_tabs or 1):
                     t = FakeTerm(f"cccc{len(self.terms):04d}-0000-0000-0000-00000000000{i}",
@@ -65,11 +89,13 @@ class ConnectBridge(FakeBridge):
                     t.sudo = self.sudo_mode
                     t.lines[:0] = list(self.banner)
                     self.terms[t.id] = t
-                    self._pending[t.id] = {"label": h["label"], "address": h["address"], "reads": 0}
+                    self._pending[t.id] = {"local_id": h["local_id"], "label": h["label"],
+                                           "address": h["address"], "reads": 0}
         return {"label": h["label"], "address": h["address"], "dry_run": bool(dry_run)}
 
 
-HOSTS = [{"label": "web-1", "address": "10.0.0.1"}, {"label": "db-1", "address": "10.0.0.2"}]
+HOSTS = [{"local_id": 1, "label": "web-1", "address": "10.0.0.1"},
+         {"local_id": 2, "label": "db-1", "address": "10.0.0.2"}]
 
 
 @pytest.fixture

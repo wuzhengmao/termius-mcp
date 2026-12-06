@@ -22,6 +22,15 @@ class FakeResponse:
         return False
 
 
+# These three fixtures spell the renderer URL as TERMIUS_ORIGIN + "main.html?...".
+# In auto-detection mode TERMIUS_ORIGIN is empty, so that is not a Termius URL at all;
+# test_windows_origin.py covers the same behaviour with the URLs Termius really serves.
+legacy_url = pytest.mark.skipif(
+    not server.TERMIUS_ORIGIN,
+    reason="fixture builds its URL from TERMIUS_ORIGIN, which is unset in auto mode; "
+           "see test_windows_origin.py")
+
+
 def target(n, kind="primary", origin=server.TERMIUS_ORIGIN):
     return {"url": f"{origin}main.html?type={kind}&id={n}",
             "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/devtools/page/{n}"}
@@ -31,16 +40,19 @@ def serve(monkeypatch, targets):
     monkeypatch.setattr(server.urllib.request, "urlopen", lambda *a, **k: FakeResponse(targets))
 
 
+@legacy_url
 def test_single_main_window(monkeypatch):
     serve(monkeypatch, [target(3), target(2, "preferences")])
     assert server._target_ws() == ("ws://127.0.0.1:9222/devtools/page/3", 1)
 
 
+@legacy_url
 def test_preferences_and_background_windows_are_not_counted(monkeypatch):
     serve(monkeypatch, [target(2, "preferences"), target(3), target(9, "background")])
     assert server._target_ws()[1] == 1
 
 
+@legacy_url
 def test_window_choice_is_deterministic_whatever_the_list_order(monkeypatch):
     serve(monkeypatch, [target(7), target(3)])
     first = server._target_ws()

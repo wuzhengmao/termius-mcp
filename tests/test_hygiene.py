@@ -1,10 +1,16 @@
 """Marker-file hygiene, incremental reads, and the saved OS in list_hosts."""
-import fcntl
+import itertools
 import json
 import os
 import stat
+import sys
 
 import pytest
+
+try:
+    import fcntl
+except ImportError:                 # Windows: the one test that needs it is skipped
+    fcntl = None
 
 import server
 from conftest import FakeBridge, FakeTerm, run
@@ -19,6 +25,9 @@ def mode_of(path):
 
 # ---- file modes -------------------------------------------------------------
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="Windows has no POSIX permission bits to assert (stat reports "
+                           "0o666 for a 0600 file)")
 def test_markers_are_not_readable_by_other_accounts(lockdir):
     server._mark_opened(LIVE)
     server._write_claim(LIVE)
@@ -101,6 +110,8 @@ def test_the_sweep_leaves_the_shared_lock_files_alone(lockdir):
     assert (lockdir / "claims.mutex").exists() and (lockdir / "connect.lock").exists()
 
 
+@pytest.mark.skipif(fcntl is None, reason="needs fcntl.flock to hold the lock from this "
+                                           "process while the sweep runs")
 def test_a_lock_someone_still_holds_is_never_unlinked(lockdir):
     """Unlinking a held lock would let the next caller make a fresh inode and leave two
     callers each believing they hold the tab."""
@@ -185,8 +196,12 @@ class HostBridge(FakeBridge):
         return self.hosts
 
 
+_HOST_IDS = itertools.count(1)
+
+
 def _host(label, **kw):
-    base = {"label": label, "address": "10.0.0.1", "port": 22, "group": None,
+    base = {"local_id": next(_HOST_IDS), "label": label, "address": "10.0.0.1",
+            "port": 22, "group": None,
             "username": "sre-wells", "identity": "id", "auth": "password",
             "jump_hosts": 0, "os": None}
     base.update(kw)

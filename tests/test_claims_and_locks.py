@@ -1,5 +1,4 @@
 """Tab claims (who may type) and per-tab call locks (one input call at a time)."""
-import fcntl
 import json
 import os
 import subprocess
@@ -8,8 +7,15 @@ import time
 
 import pytest
 
-import server
-from conftest import foreign_claim, run
+if sys.platform == "win32":
+    pytest.skip("POSIX-only: starts child processes that hold fcntl.flock locks and "
+                "asserts POSIX file modes; Windows lock behaviour is covered by "
+                "test_windows_locks.py", allow_module_level=True)
+
+import fcntl  # noqa: E402
+
+import server  # noqa: E402
+from conftest import foreign_claim, run  # noqa: E402
 
 TAB = "aaaa1111-0000-0000-0000-000000000001"
 S = {"id": TAB, "name": "Local Terminal"}

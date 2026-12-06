@@ -7,12 +7,19 @@ not a model of a shell that could agree with a bug.
 import hashlib
 import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
 
 import server
 from conftest import FakeBridge, ShellTerm, run
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="ShellTerm runs every typed command through /bin/sh, which native Windows "
+           "Python cannot start; test_windows_files.py runs the same transfer commands "
+           "through Git's sh.exe")
 
 TAB = "aaaa1111-0000-0000-0000-000000000001"
 

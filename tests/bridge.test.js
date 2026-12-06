@@ -391,3 +391,69 @@ test('typeHostPassword refuses an unknown session', () => {
   const kc = load({ terminals: {}, sessions: [] });
   assert.throws(() => kc.typeHostPassword('zz'), /no such session/);
 });
+
+// ---- host references: #<local_id>, label, address ----------------------------
+test('hosts() exposes the local_id Termius assigns', () => {
+  const h = HOST('web-1');
+  const kc = load({ state: { entities: { hosts: [h] } } });
+  assert.equal(kc.hosts()[0].local_id, h.local_id);
+});
+
+test('hosts() omits local_id for a record that has none', () => {
+  const kc = load({ state: { entities: { hosts: [{ label: 'x', address: '1.2.3.4' }] } } });
+  assert.equal('local_id' in kc.hosts()[0], false);
+});
+
+test('connectHost resolves #<local_id> to its own live entry, even with a twin label', () => {
+  const first = HOST('docker-harbor', { address: '192.0.2.84', local_id: 145 });
+  const second = HOST('docker-harbor', { address: '192.0.2.84', local_id: 146 });
+  const { calls, live, kc } = withList([first, second]);
+  const r = plain(kc.connectHost('#146', false));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].hosts[0], live[1]);
+  assert.equal(r.address, '192.0.2.84');
+});
+
+test('connectHost opens a label-less host by its exact address', () => {
+  const h = HOST('', { address: '192.0.2.118' });
+  h.label = null;
+  const { calls, live, kc } = withList([h]);
+  const r = plain(kc.connectHost('192.0.2.118', false));
+  assert.equal(calls[0].hosts[0], live[0]);
+  assert.equal(r.label, null);
+  assert.equal(r.address, '192.0.2.118');
+});
+
+test('a unique label wins over an address', () => {
+  const byLabel = HOST('10.0.0.9', { address: '10.1.1.1' });
+  const byAddress = HOST('other', { address: '10.0.0.9' });
+  const { calls, live, kc } = withList([byLabel, byAddress]);
+  const r = plain(kc.connectHost('10.0.0.9', false));
+  assert.equal(calls[0].hosts[0], live[0]);
+  assert.equal(r.label, '10.0.0.9');
+});
+
+test('connectHost refuses an ambiguous address and names the candidate ids', () => {
+  const a = HOST('docker-harbor', { address: '192.0.2.84', local_id: 145 });
+  const b = HOST('docker-harbor', { address: '192.0.2.84', local_id: 146 });
+  const { calls, kc } = withList([a, b]);
+  assert.throws(() => kc.connectHost('192.0.2.84', true), e => {
+    assert.match(e.message, /2 saved hosts have address 10\.168\.4\.84/);
+    assert.ok(e.message.includes('#145') && e.message.includes('#146'));
+    return true;
+  });
+  assert.equal(calls.length, 0);
+});
+
+test('connectHost reports a missing address and a missing local_id by name', () => {
+  const { kc } = withList([HOST('web-1')]);
+  assert.throws(() => kc.connectHost('192.0.2.99', true),
+                /no saved host has address 10\.168\.4\.99 \(see list_hosts\)/);
+  assert.throws(() => kc.connectHost('#99999', true),
+                /no saved host has local_id 99999 \(see list_hosts\)/);
+});
+
+test('connectHost still refuses a duplicate label', () => {
+  const { kc } = withList([HOST('web-1'), HOST('web-1'), HOST('db-1')]);
+  assert.throws(() => kc.connectHost('web-1', true), /2 saved hosts are labelled/);
+});
