@@ -1,6 +1,5 @@
 """close_tab / close_all / run_on_host(close_after): ownership is the gate and closing
 forgets the tab's per-session state so a later connect starts clean."""
-import json
 
 import pytest
 
@@ -63,9 +62,8 @@ def test_a_tab_opened_by_another_session_is_never_closed(monkeypatch, lockdir):
     term = FakeTerm(TAB, name="web-1", protocol="ssh")
     bridge = FakeBridge([term])
     monkeypatch.setattr(server, "Page", lambda: bridge)
-    server._opened_path(TAB).write_text(json.dumps({"token": "someone-else",
-                                                    "session": "other", "pid": 1}))
-    with pytest.raises(RuntimeError, match="was not opened by this session"):
+    server._mark_opened(TAB, tag="other")
+    with pytest.raises(RuntimeError, match="matches no session"):
         run(server.close_tab(TAB))
     assert term.id in bridge.terms
 

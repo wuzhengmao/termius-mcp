@@ -130,15 +130,15 @@ def test_new_tabs_get_client_titles_and_reuse_does_not_rewrite_them(monkeypatch,
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "a53f305c-88c8-4a11-8a8b-9318fdd8511a")
     bridge, _ = make(monkeypatch, lockdir)
     before = set(bridge.terms)
-    run(server.open_local_tab())
+    run(server.open_local_tab(session_tag="a53f305c"))
     first = new_tabs(bridge, before)[0]
     assert bridge.titles[first.id] == "cc-a53f305c"
     assert (server._read_opened(first.id) or {}).get("title") == "cc-a53f305c"
     calls = list(bridge.rename_calls)
-    run(server.open_local_tab())                   # reuse: no title dispatch
+    run(server.open_local_tab(session_tag="a53f305c"))                   # reuse: no title dispatch
     assert bridge.rename_calls == calls
     assert new_tabs(bridge, before)[0].id == first.id
-    run(server.open_local_tab(new_tab=True))
+    run(server.open_local_tab(new_tab=True, session_tag="a53f305c"))
     second = [t for t in new_tabs(bridge, before) if t.id != first.id][0]
     assert bridge.titles[second.id] == "cc-a53f305c-2"
 

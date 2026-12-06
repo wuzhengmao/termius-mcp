@@ -128,11 +128,11 @@ def _bridge(monkeypatch, lockdir):
 def test_remote_new_tab_gets_a_host_title_and_reuse_does_not_rename(monkeypatch,
                                                                    lockdir):
     b = _bridge(monkeypatch, lockdir)
-    run(server.connect_host("web-1", probe=False, wait=10))
+    run(server.connect_host("web-1", probe=False, wait=10, session_tag="a53f305c"))
     new = [t for t in b.terms.values() if t.name == "web-1"][0]
     assert b.titles[new.id] == "cc-a53f305c-web-1"
     calls = list(b.rename_calls)
-    run(server.connect_host("web-1", probe=False, wait=10))
+    run(server.connect_host("web-1", probe=False, wait=10, session_tag="a53f305c"))
     assert b.rename_calls == calls
     assert [t.id for t in b.terms.values()].count(new.id) == 1
 
@@ -141,7 +141,7 @@ def test_run_on_host_reuses_one_titled_tab(monkeypatch, lockdir):
     b = _bridge(monkeypatch, lockdir)
     own_before = [t for t in b.terms.values() if t.name == "web-1"]
     for _ in range(3):
-        run(server.run_on_host("web-1", "echo hi", timeout=5))
+        run(server.run_on_host("web-1", "echo hi", timeout=5, session_tag="a53f305c"))
     own = [t for t in b.terms.values() if t.name == "web-1"]
     assert own_before == [] and len(own) == 1
     assert b.titles[own[0].id] == "cc-a53f305c-web-1"
@@ -156,11 +156,11 @@ def test_close_all_clears_the_title_sequence(monkeypatch, lockdir):
                     protocol="local")
     bridge = FakeBridge([user])
     monkeypatch.setattr(server, "Page", lambda: bridge)
-    run(server.open_local_tab())
-    run(server.open_local_tab(new_tab=True))
+    run(server.open_local_tab(session_tag="a53f305c"))
+    run(server.open_local_tab(new_tab=True, session_tag="a53f305c"))
     assert len([t for t in bridge.terms.values() if t.id != user.id]) == 2
-    assert run(server.close_all()).startswith("closed 2 tab(s)")
-    run(server.open_local_tab())
+    assert run(server.close_all(session_tag="a53f305c")).startswith("closed 2 tab(s)")
+    run(server.open_local_tab(session_tag="a53f305c"))
     tab = [t for t in bridge.terms.values() if t.id != user.id][0]
     assert bridge.titles[tab.id] == "cc-a53f305c"     # sequence restarted
     assert user.id in bridge.terms

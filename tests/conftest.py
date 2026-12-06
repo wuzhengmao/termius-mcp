@@ -1,6 +1,7 @@
 """Shared fixtures: an isolated lock directory, and a fake Termius that stands in for
 the CDP bridge so the tools can be exercised without Termius running."""
 import asyncio
+import functools
 import hashlib
 import os
 import re
@@ -15,6 +16,99 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
+
+
+TEST_SESSION_TAG = "pytest"
+
+# These test modules were written against the old process-identity model. They are
+# exercised as one persistent tag so their coverage still applies. New tests (including
+# the tag-isolation suite and any external acceptance suite) are NOT auto-tagged: they
+# must exercise both tagged and untagged behaviour explicitly.
+LEGACY_TAG_MODULES = {
+    "test_claims_and_locks.py", "test_close_tabs.py", "test_connect.py",
+    "test_files.py", "test_filters.py", "test_host_refs.py", "test_hygiene.py",
+    "test_multi_window.py", "test_open_local_tab.py", "test_run_on_host.py",
+    "test_run_on_host_reuse.py", "test_run_script_local.py", "test_sftp_transfer.py",
+    "test_shell_detection.py", "test_tab_reuse_naming.py", "test_tools.py",
+    "test_windows_files.py", "test_windows_locks.py", "test_windows_origin.py",
+}
+
+TOOL_NAMES = (
+    "list_hosts", "connect_host", "open_local_tab", "run_on_host", "put_file",
+    "get_file", "run_script", "list_keychain", "list_terminal_sessions",
+    "claim_terminal", "release_terminal", "rename_tab", "close_tab", "close_all",
+    "read_terminal", "send_text", "send_key", "run_command", "shell_info",
+    "reset_shell",
+)
+
+
+@pytest.fixture(autouse=True)
+def _default_session_tag(monkeypatch, request):
+    """The pre-tag suite exercises one persistent agent identity. Give it one.
+
+    Tests that assert tag isolation (tests/test_session_tag.py) set
+    NO_DEFAULT_SESSION_TAG = True and pass or omit tags themselves.
+    """
+    if getattr(request.module, "NO_DEFAULT_SESSION_TAG", False):
+        yield
+        return
+    if Path(str(request.node.fspath)).name not in LEGACY_TAG_MODULES:
+        yield
+        return
+
+    for name in TOOL_NAMES:
+        fn = getattr(server, name)
+        if "session_tag" not in fn.__code__.co_varnames[:fn.__code__.co_argcount]:
+            continue
+
+        @functools.wraps(fn)
+        async def wrapper(*args, __fn=fn, **kwargs):
+            if "session_tag" not in kwargs:
+                kwargs["session_tag"] = TEST_SESSION_TAG
+            return await __fn(*args, **kwargs)
+
+        monkeypatch.setattr(server, name, wrapper)
+
+    orig_mark = server._mark_opened
+
+    def mark_opened(tab_id, target=None, title=None, tag=None, temp=None):
+        # A temp marker has temp= but no tag; leave it exactly as the caller asked.
+        if tag is None and temp is None:
+            tag = TEST_SESSION_TAG
+        return orig_mark(tab_id, target, title, tag, temp)
+
+    monkeypatch.setattr(server, "_mark_opened", mark_opened)
+
+    orig_write = server._write_claim
+
+    def write_claim(tab_id, since=None, tag=None, temp=None):
+        return orig_write(tab_id, since,
+                          TEST_SESSION_TAG if tag is None else tag, temp)
+
+    monkeypatch.setattr(server, "_write_claim", write_claim)
+
+    orig_mine = server._mine
+
+    def mine(claim, tag=None):
+        return orig_mine(claim, TEST_SESSION_TAG if tag is None else tag)
+
+    monkeypatch.setattr(server, "_mine", mine)
+
+    orig_require = server._require_claim
+
+    def require_claim(s, tag=None):
+        return orig_require(s, TEST_SESSION_TAG if tag is None else tag)
+
+    monkeypatch.setattr(server, "_require_claim", require_claim)
+
+    orig_sweep = server._sweep_markers
+
+    def sweep(sessions, partial=False, tag=None):
+        return orig_sweep(sessions, partial,
+                          TEST_SESSION_TAG if tag is None else tag)
+
+    monkeypatch.setattr(server, "_sweep_markers", sweep)
+    yield
 
 
 def run(coro):

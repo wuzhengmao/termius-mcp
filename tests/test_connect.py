@@ -328,9 +328,7 @@ def test_new_tab_flag_skips_reuse(cb):
 def test_tab_claimed_by_another_session_is_never_taken_or_duplicated(cb, monkeypatch):
     t = _web_tab(cb, "dddd0001-0000-0000-0000-000000000001")
     _mark_host(cb, t)
-    with monkeypatch.context() as m:                    # write the claim as another session
-        m.setattr(server, "OWNER", dict(server.OWNER, token="someone-else"))
-        server._write_claim(t.id)
+    server._write_claim(t.id, tag="other")              # a claim under another tag
     with pytest.raises(RuntimeError, match="claimed by another session"):
         run(server.connect_host("web-1"))
     assert cb.connect_calls == []
@@ -399,13 +397,14 @@ def test_list_marks_agent_opened_tabs(cb):
     assert "opened by agent" not in [l for l in out.splitlines() if "aaaa1111" in l][0]
 
 
-def test_a_tab_opened_by_another_session_is_listed_with_that_session(cb, monkeypatch):
+def test_a_tab_opened_by_another_tag_is_completely_hidden(cb):
+    """Replaces the old token-based assertion: another tag's tab must not even be
+    listed, so its name/session cannot leak into this caller's view."""
     t = _web_tab(cb, "dddd0001-0000-0000-0000-000000000001")
     _mark_host(cb, t, agent=False)
-    with monkeypatch.context() as m:
-        m.setattr(server, "OWNER", dict(server.OWNER, token="x", session="runtime-other"))
-        server._mark_opened(t.id)
-    assert "opened by agent: session runtime-other" in run(server.list_terminal_sessions())
+    server._mark_opened(t.id, tag="other")
+    out = run(server.list_terminal_sessions())
+    assert "dddd0001" not in out and "opened by agent" not in out
 
 
 # ---- host probe --------------------------------------------------------------
@@ -515,12 +514,10 @@ def test_probe_runs_in_a_real_shell_with_no_os_release(shell, tmp_path):
     assert leak.stdout.strip() == "[unset]"
 
 
-def test_a_tab_another_session_opened_is_not_reused(cb, monkeypatch):
+def test_a_tab_another_tag_opened_is_not_reused(cb):
     t = _web_tab(cb, "dddd0001-0000-0000-0000-000000000001")
     _mark_host(cb, t, agent=False)
-    with monkeypatch.context() as m:
-        m.setattr(server, "OWNER", dict(server.OWNER, token="x", session="runtime-other"))
-        server._mark_opened(t.id)                       # unclaimed, opened by someone else
+    server._mark_opened(t.id, tag="other")              # unclaimed, opened under another tag
     run(server.connect_host("web-1"))
     assert cb.connect_calls == ["web-1"]                # own new tab, theirs untouched
     assert server._read_claim(t.id) is None

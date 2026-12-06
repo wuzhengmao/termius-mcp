@@ -54,12 +54,13 @@ What that means in practice:
 | Several hosts at once | `run_on_host` connects, claims, runs and releases by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
 | Root | `sudo=true` on `run_command`, `run_on_host` and `run_script`: Termius types its own saved password for the host; this server neither reads nor returns it |
 | Files | `put_file` and `get_file` stream through Termius' own SFTP channel: no terminal output, no 256 KB keyboard cap, and works for password-only hosts because it reuses the SSH connection Termius already holds. `run_script` uploads its multi-line script through the terminal on a POSIX host; on a local PowerShell tab the script is written to a file on this machine and run from there |
+| Session tags | Every tab tool accepts an optional `session_tag`. Supplied, it is the caller's persistent identity: its tabs are reused and fully isolated from every other tag. Omitted, only one-shot work is possible: `run_command` / `run_script` (and `run_on_host` / `put_file` / `get_file` with a host) open a temporary tab or connection, run, and close it on success, failure or timeout; `open_local_tab`, claims, reads, sends, `rename_tab` and `close_*` are refused with an error naming `session_tag` |
 | Low-level input | `send_text` (no Enter), `send_key` (enter, ctrl-c, ctrl-u, arrows, ...) |
-| Connect | `connect_host` gives the calling session a tab for a **saved** host: it reuses a tab of that host that **this session's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another session opened are never reused implicitly. The tab is claimed for the session, and a new one is probed for its OS, kernel, arch, shell and iproute2 version |
-| Local terminal | `open_local_tab` **reuses this session's idle Local Terminal tab** when it is at a prompt; if the tab is busy or dirty it waits a short bounded time and then opens another, never interrupting the program. `new_tab=true` forces a separate tab. The user's own Local Terminal is never reused, claimed or touched. New tabs are auto-named `cc-<short>` (Claude Code), `dsh-<short>` (DSH) or `agent-<short>` (unknown), with `-2`/`-3` for further tabs; `rename_tab` changes a title explicitly. Reuse keeps the tab's working directory and shell variables (one continuous work tab); pass `new_tab=true` for a clean shell |
+| Connect | `connect_host` gives the calling tag a tab for a **saved** host: it reuses a tab of that host that **this tag's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another tag opened are never reused implicitly. The tab is claimed for the tag, and a new one is probed for its OS, kernel, arch, shell and iproute2 version. Without a tag only `dry_run=true` is allowed; `run_on_host` is the untagged, self-closing path |
+| Local terminal | `open_local_tab` **reuses this tag's idle Local Terminal tab** when it is at a prompt; if the tab is busy or dirty it waits a short bounded time and then opens another, never interrupting the program. `new_tab=true` forces a separate tab. The user's own Local Terminal is never reused, claimed or touched. New tabs are auto-named `<prefix>-<session_tag>` (`cc-` for Claude Code, `dsh-` for DSH, `agent-` otherwise), with `-2`/`-3` for further tabs; `rename_tab` changes a title explicitly. Reuse keeps the tab's working directory and shell variables (one continuous work tab); pass `new_tab=true` for a clean shell. A tag is required |
 | Diagnosing a failed connect | The tab's own text is classified: nothing answered, refused port, rejected credentials, host-key prompt waiting, name does not resolve. A tab that printed nothing is reported as packets dropped on the way out |
-| Multi-agent safety | `claim_terminal` / `release_terminal`; one input call per tab at a time; input refused when the tab list is incomplete (multiple windows) |
-| Tab cleanup | `close_tab` closes one tab, `close_all` closes every tab this MCP session opened, and `run_on_host(close_after=true)` closes only the tabs that call itself newly opened. A user's tab or another session's tab is always refused |
+| Multi-agent safety | `claim_terminal` / `release_terminal` under a `session_tag`; one input call per tab at a time; same-tag calls serialised by a tag lock; input refused when the tab list is incomplete (multiple windows) |
+| Tab cleanup | `close_tab` closes one tab, `close_all` closes every tab this tag opened, and `run_on_host(close_after=true)` closes only the tagged tabs that call itself newly opened. A user's tab or another tag's tab is always refused |
 | Output filtering | ANSI stripped, trailing whitespace trimmed, blank runs collapsed, output over 200 lines keeps head and tail with an omitted-lines marker |
 | Wide characters | Soft-wrapped rows are re-joined into logical lines; CJK and emoji are handled (verified with 130 wide characters across several rows) |
 | Background tabs | Tabs are located through Termius' terminal pool, so tabs that are not on screen can be read and typed into (verified by simulation; see SECURITY.md) |
@@ -69,34 +70,44 @@ Not included: opening a new window, connecting to an address that is not a saved
 
 ## Tools
 
+Every tool also accepts an optional `session_tag` (see **Claims and session tags**). The
+signatures below omit it to keep the table readable; where it is required, the description
+says so.
+
 | Tool | Kind | Description |
 |---|---|---|
 | `list_hosts(query?)` | read | Saved hosts: label, `user@address:port`, group, auth type (`key`/`password`/`none`), jump-host count, and the OS Termius recorded if it has one. `query` filters by label, address or group |
 | `list_keychain()` | read | Identities (only whether a password exists), SSH key names, hardware key names, known-host key types |
-| `list_terminal_sessions()` | read | Open tabs: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner |
-| `read_terminal(session?, lines=40, scrollback=false, new_only=false)` | read | Last `lines` lines of the screen, the whole history (capped at 200 lines), or only what appeared since this session's previous read of that tab |
-| `shell_info(session?)` | read | Which shell this tab was identified as (kind, family/version, detection time, and the line the shell itself produced as evidence). Never consults the connection protocol |
-| `reset_shell(session?, detect=true)` | **execute** | Forget a tab's cached shell identification; `detect=true` probes it again now (the tab must be claimed), `detect=false` leaves the next command to probe it |
-| `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this session's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another session is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text. A new tab is auto-named `cc-<short>-<host>` / `dsh-<short>-<host>` / `agent-<short>-<host>`; a reused tab is never renamed |
-| `open_local_tab(new_tab=false)` | **execute** | Get a Local Terminal tab for this session. By default it **reuses this session's existing Local Terminal tab** when that tab is at a prompt; if the tab is running a foreground program it waits a short bounded time and then opens another, never interrupting it. `new_tab=true` always opens a separate tab. The user's own Local Terminal is never reused, claimed or touched. New tabs get an automatic title (`cc-<short>`, `dsh-<short>`, `agent-<short>`, with `-2`/`-3` for more tabs); reuse does not rewrite it. The returned session id works with `run_command`, `shell_info`, `rename_tab`, `close_tab` and `close_all` |
-| `rename_tab(session, name)` | **execute** | Rename one terminal tab that **this session opened**; the user's tab, another session's tab, and an own tab claimed by another live session are refused. The new title is remembered for later automatic numbering |
-| `claim_terminal(session)` | claim | Take exclusive input rights on a tab |
-| `release_terminal(session)` | claim | Give them up (only the owner can) |
-| `close_tab(session)` | **execute** | Close one terminal tab, but only if **this MCP session opened it**. A user tab or another session's tab is refused with an explicit error; so is a tab another live session has claimed. The tab's ownership/claim/shell/dirty state is removed, so a later `connect_host` opens a fresh tab instead of reusing a dead one. An already-closed tab is an explicit error |
-| `close_all()` | **execute** | Close every terminal tab this MCP session opened and return the count. Tabs the user or another session opened are never touched; an own tab claimed by another live session is reported as not closed |
-| `send_text(text, session)` | input | Type text without pressing Enter; rejects newlines |
-| `send_key(key, session)` | input | One control key from a fixed list |
-| `run_command(command, session, timeout=30, sudo=false)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. Works in PowerShell, cmd, POSIX and fish (the tab's shell is identified once, on first use); `sudo=true` runs it as root, with Termius typing its own saved password, on a POSIX shell only |
-| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs claimed. `close_after=true` closes the tab(s) this call newly opened after all rounds; a reused tab is never closed, and a tab that never connected is left open for diagnosis |
-| `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false)` | **execute** | Runs a multi-line script and returns its output and `exit=N`. On a POSIX host the script is uploaded to a temp file, run there and removed (a `#!` line is honoured, otherwise `sh`, or `interpreter` names one). On a **local PowerShell tab** the script is written to a file on this machine and run by a small wrapper, so its text never passes through PowerShell's parser (inline, PowerShell re-quotes it and a failing script reports exit 0); name the interpreter with `interpreter=` ("powershell", "bash", "python3") or give the script a `#!` line, otherwise the call is refused rather than run under a language nobody asked for |
-| `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false)` | **execute** | Streams a file to the host through the tab's existing SSH/SFTP connection. Nothing is typed into the terminal and there is no 256 KB keyboard cap; password-only hosts work because Termius already holds the credentials. The remote size is always checked, and md5 is read back and compared for files up to 64 MB. `mode` chmods it afterwards |
-| `get_file(remote_path, host \| session, max_bytes=256*1024*1024, timeout=60, inline=false, keep=false)` | **execute** | Streams a file from the host through SFTP to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. The remote size is checked against `max_bytes` before the download; the 256 MB default is an accidental-download guard, not an SFTP limit, and can be raised when a larger file is really wanted |
+| `list_terminal_sessions(session_tag?)` | read | Open tabs visible to the tag: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner. With a tag: this tag's agent tabs plus user tabs (marked `user tab`); other tags' and temporary tabs are hidden. Without a tag: only user tabs and a note that agent tabs cannot be identified |
+| `read_terminal(session?, lines=40, scrollback=false, new_only=false, session_tag?)` | read | Last `lines` lines of the screen, the whole history (capped at 200 lines), or only what appeared since this tag's previous read of that tab. The tag is required |
+| `shell_info(session?, session_tag?)` | read | Which shell this tab was identified as (kind, family/version, detection time, and the line the shell itself produced as evidence). Never consults the connection protocol; the tag is required |
+| `reset_shell(session?, detect=true, session_tag?)` | **execute** | Forget a tab's cached shell identification; `detect=true` probes it again now (the tab must be claimed by the tag), `detect=false` leaves the next command to probe it. The tag is required |
+| `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true, session_tag?)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this tag's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another tag is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text. A new tab is auto-named `<prefix>-<session_tag>-<host>`; a reused tab is never renamed. Without a tag, only `dry_run` is allowed |
+| `open_local_tab(new_tab=false, session_tag?)` | **execute** | Get a Local Terminal tab for this tag. By default it **reuses this tag's existing Local Terminal tab** when that tab is at a prompt; if the tab is running a foreground program it waits a short bounded time and then opens another, never interrupting it. `new_tab=true` always opens a separate tab. The user's own Local Terminal is never reused, claimed or touched. New tabs get an automatic title `<prefix>-<session_tag>`, with `-2`/`-3` for more tabs; reuse does not rewrite it. The tag is required. The returned session id works with `run_command`, `shell_info`, `rename_tab`, `close_tab` and `close_all` |
+| `rename_tab(session, name, session_tag?)` | **execute** | Rename one terminal tab that **this tag opened**; the user's tab, another tag's tab, and an own tab claimed by another live tag are refused. The new title is remembered for later automatic numbering. The tag is required |
+| `claim_terminal(session, session_tag?)` | claim | Take exclusive input rights on a tab under this tag; the tag is required |
+| `release_terminal(session, session_tag?)` | claim | Give them up (only the owning tag can); the tag is required |
+| `close_tab(session, session_tag?)` | **execute** | Close one terminal tab, but only if **this tag opened it**. A user tab or another tag's tab is refused with an explicit error; so is a tab another live tag has claimed. The tab's ownership/claim/shell/dirty state is removed, so a later `connect_host` opens a fresh tab instead of reusing a dead one. An already-closed tab is an explicit error. The tag is required |
+| `close_all(session_tag?)` | **execute** | Close every terminal tab this tag opened and return the count. Tabs the user or another tag opened are never touched; an own tab claimed by another live tag is reported as not closed. The tag is required |
+| `send_text(text, session, session_tag?)` | input | Type text without pressing Enter; rejects newlines. The tag must hold the claim |
+| `send_key(key, session, session_tag?)` | input | One control key from a fixed list. The tag must hold the claim |
+| `run_command(command, session?, timeout=30, sudo=false, session_tag?)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. Works in PowerShell, cmd, POSIX and fish (the tab's shell is identified once, on first use); `sudo=true` runs it as root, with Termius typing its own saved password, on a POSIX shell only. With a tag: reuse the tag's idle tab or open a tagged one. Without: open a temporary Local Terminal, run, and close it always (so `session=` needs a tag) |
+| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false, session_tag?)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tagged tabs claimed and needs a tag. `close_after=true` closes the tagged tab(s) this call newly opened after all rounds; a reused tab is never closed, and a tab that never connected is left open for diagnosis. Without a tag every host gets a temporary connection closed immediately after its command |
+| `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false, session_tag?)` | **execute** | Runs a multi-line script and returns its output and `exit=N`. On a POSIX host the script is uploaded to a temp file, run there and removed (a `#!` line is honoured, otherwise `sh`, or `interpreter` names one). On a **local PowerShell tab** the script is written to a file on this machine and run by a small wrapper, so its text never passes through PowerShell's parser (inline, PowerShell re-quotes it and a failing script reports exit 0); name the interpreter with `interpreter=` ("powershell", "bash", "python3") or give the script a `#!` line, otherwise the call is refused rather than run under a language nobody asked for. With a tag, reuse the tag's idle tab or open a tagged one; without one, a temporary remote/local tab is closed after the script. `session=` and `keep=true` need a tag |
+| `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false, session_tag?)` | **execute** | Streams a file to the host through the tab's existing SSH/SFTP connection. Nothing is typed into the terminal and there is no 256 KB keyboard cap; password-only hosts work because Termius already holds the credentials. The remote size is always checked, and md5 is read back and compared for files up to 64 MB. `mode` chmods it afterwards. Without a tag, `host=` uses a temporary connection closed after the transfer; `session=` needs a tag |
+| `get_file(remote_path, host \| session, max_bytes=256*1024*1024, timeout=60, inline=false, keep=false, session_tag?)` | **execute** | Streams a file from the host through SFTP to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. The remote size is checked against `max_bytes` before the download; the 256 MB default is an accidental-download guard, not an SFTP limit, and can be raised when a larger file is really wanted. Without a tag, `host=` uses a temporary connection closed after the read; `session=` needs a tag |
 
 `session` accepts an id prefix, a tab name (host label; `Local Terminal` for local tabs), an
 address, or the `#<local_id>` from `list_hosts`, case-insensitively. Several matches are rejected
 with the candidates listed. With exactly
 one open tab it may be omitted; with several, read tools fall back to the active tab but **input
 tools and claims always require it**.
+
+A `session` is resolved only inside the calling `session_tag`'s visible set: the tag's own tabs
+plus user-opened tabs. Another tag's tab is reported as `matches no session`, not operated on.
+When no `session` is passed, `run_command` / `run_script` reuse the tag's idle tab or open a
+tagged one; `open_local_tab` reuses the tag's idle Local Terminal. Omitting `session_tag`
+altogether selects the temporary, self-closing path described above.
 
 `run_command` reports the exit code as `exit=N`. When the command has not finished by `timeout`
 (`timeout`) or looks like it is waiting for input (`waiting-for-input`, e.g. a password prompt it
@@ -168,19 +179,31 @@ code is running at the moment the prompt is answered.
 - The command still runs through one `sh -c`, so the quoting rules are the same as without sudo.
   For anything longer than one line, use `run_script(sudo=true)`.
 
-### Claims
+### Claims and session tags
 
-A claim gives one agent session exclusive input rights on a tab. It exists because the per-call
-lock cannot stop agent B from slipping a command between two calls of agent A
-(`cd /srv/app`, then B's `cd /tmp`, then A's `rm -rf cache/`).
+A claim gives one agent identity (`session_tag`) exclusive input rights on a tab. It exists
+because the per-call lock cannot stop agent B from slipping a command between two calls of
+agent A (`cd /srv/app`, then B's `cd /tmp`, then A's `rm -rf cache/`).
 
-- The owner is the MCP server process. This assumes the client starts **one server process per
-  agent session**; if a client shares one process between sessions, they share its claims.
-- A claim ends when the owner calls `release_terminal`, when the owner process exits, or after 15
-  minutes without an input call (`TERMIUS_CLAIM_IDLE`, longer than the 600 s `run_command` limit).
-- Reads are never restricted. `list_terminal_sessions` shows who holds each tab.
-- Only the owner can release. There is deliberately no tool to take over someone else's claim;
-  a human can delete `<TERMIUS_LOCK_DIR>/<tab-id>.claim`.
+- The owner is the `session_tag` recorded in the claim. One MCP process may serve several
+  tags; they never share claims, tabs or automatic titles. A process restart does not lose
+  ownership as long as the caller keeps using the same tag.
+- A claim ends when the owning tag calls `release_terminal`, or after 15 minutes without an
+  input call (`TERMIUS_CLAIM_IDLE`, longer than the 600 s `run_command` limit).
+- Without a tag a caller may only use one-shot temporary tabs: `run_command` / `run_script`
+  open one, execute, and close it on success, failure or timeout; `run_on_host`,
+  `put_file` and `get_file` use a temporary connection for `host=` and close it afterwards.
+  Tools that need a persistent identity (`open_local_tab`, claim/release, read/send,
+  `shell_info`, `reset_shell`, `rename_tab`, `close_tab`, `close_all`) are refused.
+- `list_terminal_sessions(session_tag=...)` shows this tag's agent tabs plus the user's
+  tabs (marked `user tab`); another tag's tabs and temporary tabs are completely hidden.
+  Without a tag it lists only user tabs and says that agent tabs cannot be identified.
+- Reads are never restricted within the visible set. Only the owning tag can release.
+  There is deliberately no tool to take over someone else's claim; a human can delete
+  `<TERMIUS_LOCK_DIR>/<tab-id>.claim`.
+- A temporary tab that cannot be closed (for example a dirty terminal) is never forced;
+  the call returns `临时 tab <id> 未能关闭，原因 <reason>` and leaves it for inspection.
+  User-opened tabs are never closed by an agent.
 
 ### Multiple windows
 
@@ -260,10 +283,11 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    }
    ```
 
-   Several clients can share one Termius at the same time. Ownership is per **process**, keyed by
-   a random uuid minted at startup, so two clients never reuse or close each other's tabs — each
-   `close_tab` / `close_all` only reaches what its own process opened. The trade-off is that tabs
-   accumulate per client rather than being shared.
+   Several clients can share one Termius at the same time. Ownership is per **session_tag**,
+   persisted in the tab's `.opened` marker, so two tags never reuse or close each other's tabs;
+   each `close_tab` / `close_all` only reaches what its own tag opened. Without a tag, only the
+   temporary/one-shot path is available (see Claims and session tags). Tags also survive a
+   process restart, so a resumed client keeps its work tab.
 
    Auto-approve only the read tools. Leave `connect_host`, `open_local_tab`, `claim_terminal`,
    `release_terminal`, `rename_tab`, `close_tab`, `close_all`, `send_text`, `send_key`,

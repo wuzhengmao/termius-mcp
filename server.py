@@ -139,18 +139,29 @@ Reaching a host
   another main window are invisible to this server).
 
 Tabs and claims
-- A tab this session opened and nobody else holds is reused; a tab a human or another
-  session opened is never taken implicitly, and one claimed by another session is never
-  taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
-- A claim ends with release_terminal, when this process exits, or after 15 idle minutes.
-- open_local_tab reuses this session's idle Local Terminal tab; if that tab is busy it
-  waits a short bounded time and then opens another, never interrupting it. new_tab=true
-  forces a separate tab. The user's Local Terminal is never reused. New tabs are named
-  cc-<short> (Claude Code), dsh-<short> (DSH) or agent-<short>, with -2/-3 for more; a
-  reused tab is not renamed. rename_tab(session, name) renames an own tab only.
-- close_tab closes one tab only if THIS session opened it; close_all does the same for all
-  of them. A user's tab or another session's tab is refused, never closed silently.
-  run_on_host(close_after=true) closes only the tabs that call itself newly opened.
+- Pass `session_tag` on every tab tool: it is the caller's persistent identity. Tabs are
+  reused and isolated per tag; one tag never sees, claims, types into or closes another
+  tag's tab. The same tag's concurrent calls are serialised.
+- Without `session_tag`, `run_command` / `run_script` (no named tab) and `run_on_host` /
+  `put_file` / `get_file` (with a host) use a temporary tab/connection and close it
+  immediately, on success or failure; `open_local_tab`, `claim_terminal`,
+  `release_terminal`, `read_terminal`, `send_text`, `send_key`, `shell_info`,
+  `reset_shell`, `rename_tab`, `close_tab` and `close_all` are refused because no tag can
+  own the tab. `list_terminal_sessions` without a tag lists only user-opened tabs.
+- A tab this tag opened and nobody else holds is reused; a tab a human or another tag
+  opened is never taken implicitly, and one claimed by another tag is never taken at all.
+  Hosts are worked one at a time, so a command cannot land in the wrong tab.
+- A claim ends with release_terminal, when its owning tag releases it, or after 15 idle
+  minutes.
+- open_local_tab reuses this tag's idle Local Terminal tab; if that tab is busy it waits a
+  short bounded time and then opens another, never interrupting it. new_tab=true forces a
+  separate tab. The user's Local Terminal is never reused. New tabs are named
+  `<prefix>-<session_tag>` (`cc-` for Claude Code, `dsh-` for DSH, `agent-` otherwise),
+  with -2/-3 for more; a reused tab is not renamed. rename_tab(session, name) renames an
+  own tagged tab only.
+- close_tab closes one tab only if THIS session_tag opened it; close_all does the same for
+  all of them. A user's tab or another tag's tab is refused, never closed silently.
+  run_on_host(close_after=true) closes only the tags that call itself newly opened.
 - Tab ids change when Termius reconnects a host; list_terminal_sessions re-reads them.
 
 Credentials and host keys
@@ -294,7 +305,8 @@ def _window_warning(page: Page) -> str:
             "windows to type.")
 
 
-async def _resolve(page: Page, session: str | None, strict: bool = False) -> dict:
+async def _resolve(page: Page, session: str | None, strict: bool = False,
+                   tag: str | None = None) -> dict:
     # strict = the caller is about to type (or claim). Never type while part of the
     # tab list is invisible: a name that matches one tab here may exist twice.
     if strict and page.windows > 1:
@@ -302,6 +314,12 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
     sessions = await page.call("sessions")
     if not sessions:
         raise RuntimeError("No open Termius session. Open one in Termius first.")
+    # TAG SCOPE. A tag sees its own agent tabs and the tabs a human opened; another
+    # tag's tabs, temporary tabs, and pre-tag (legacy) agent tabs do not exist for it.
+    # With no tag we intentionally do not filter, because the only callers are internal
+    # paths working on a tab they just opened; every public tool checks the tag first.
+    if tag:
+        sessions = [s for s in sessions if _is_user_tab(s) or _owns_tab(s, tag)]
     if session:
         host_id = re.fullmatch(r"#(\d+)", session.strip())
         if host_id:
@@ -310,7 +328,7 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
             if len(hits) == 1:
                 return hits[0]
             what = "matches several" if hits else "matches no"
-            raise RuntimeError(f"{session!r} {what} session. Open: " + _tab_hint(sessions))
+            raise RuntimeError(f"{session!r} {what} session. Open: " + _tab_hint(sessions, tag))
         key = session.lower()
         exact = [s for s in sessions
                  if key in (s["id"].lower(), (s["name"] or "").lower(),
@@ -326,7 +344,7 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
         hint = (" Tab ids change whenever Termius reconnects a host, so one from earlier "
                 "in the conversation goes stale; use a host NAME, or re-read the ids with "
                 "list_terminal_sessions." if stale else "")
-        raise RuntimeError(f"{session!r} {what} session.{hint} Open: " + _tab_hint(sessions))
+        raise RuntimeError(f"{session!r} {what} session.{hint} Open: " + _tab_hint(sessions, tag))
     if len(sessions) == 1:
         return sessions[0]
     # Input tools must name the target: falling back to the active tab would send
@@ -451,6 +469,61 @@ async def _tab_lock(s: dict):
         os.close(fd)
 
 
+# A tag serialises tab selection/creation: two calls that both decide to "open a new
+# tab for tag X" must not create two tabs. The lock file is named from a hash, so a
+# caller-supplied tag can never become a path.
+@contextlib.asynccontextmanager
+async def _tag_lock(tag: str):
+    if not tag:
+        yield
+        return
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    digest = hashlib.sha256(tag.encode("utf-8")).hexdigest()[:16]
+    fd = os.open(LOCK_DIR / f"tag-{digest}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + LOCK_WAIT
+        while True:
+            if _try_lock(fd):
+                break
+            if loop.time() >= deadline:
+                raise RuntimeError(f"session_tag {tag!r} is busy with another call; "
+                                   "nothing was sent. Retry when it finishes.")
+            await asyncio.sleep(0.1)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+SESSION_TAG_MAX = 32
+# Everything outside this set would make a tag unsafe as a filename or as part of a
+# tab title. The allowed set is deliberately the same one the state files already use.
+SESSION_TAG_BAD = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _sanitize_session_tag(value: str | None) -> str | None:
+    """A caller's tag, or None when nothing usable was supplied.
+
+    `../../etc` becomes `etc`, `a b` becomes `a-b`, and a tag made only of Chinese (or
+    only of separators) becomes None. Truncation happens before the final trim so a
+    truncated trailing dash cannot survive."""
+    if value is None:
+        return None
+    cleaned = SESSION_TAG_BAD.sub("-", str(value)).strip("-.")[:SESSION_TAG_MAX]
+    return cleaned.strip("-.") or None
+
+
+def _require_tag(tag: str | None, tool: str) -> str:
+    if not tag:
+        raise RuntimeError(
+            f"{tool} 需要 session_tag：未传 session_tag 时无法保持或定位 tab。"
+            "请传 session_tag，或改用 run_command/run_script 的一次性临时 tab。")
+    return tag
+
+
 # ---------- tab claims ------------------------------------------------------
 # A call-level lock cannot stop session B from slipping a command between two of
 # session A's calls (A: `cd /srv/app`, B: `cd /tmp`, A: `rm -rf cache/`). So an
@@ -526,7 +599,14 @@ def _read_claim(tab_id: str) -> dict | None:
         c = json.loads(_claim_path(tab_id).read_text())
     except (FileNotFoundError, ValueError):
         return None
-    if not _alive(int(c.get("pid", 0))) or time.time() - c.get("last", 0) > CLAIM_IDLE:
+    if not isinstance(c, dict):
+        return None
+    try:
+        pid = int(c.get("pid", 0))
+        last = float(c.get("last", 0))
+    except (TypeError, ValueError):
+        return None
+    if not _alive(pid) or time.time() - last > CLAIM_IDLE:
         return None
     return c
 
@@ -546,9 +626,11 @@ def _write_json(path: Path, payload: dict, tmp_suffix: str) -> None:
     os.replace(tmp, path)
 
 
-def _write_claim(tab_id: str, since: float | None = None) -> None:
+def _write_claim(tab_id: str, since: float | None = None,
+                 tag: str | None = None, temp: str | None = None) -> None:
     now = time.time()
-    _write_json(_claim_path(tab_id), {**OWNER, "since": since or now, "last": now}, ".tmp")
+    payload = {**OWNER, "tag": tag, "temp": temp, "since": since or now, "last": now}
+    _write_json(_claim_path(tab_id), payload, ".tmp")
 
 
 def _opened_path(tab_id: str) -> Path:
@@ -556,17 +638,17 @@ def _opened_path(tab_id: str) -> Path:
 
 
 def _mark_opened(tab_id: str, target: dict | None = None,
-                 title: str | None = None) -> None:
-    """Record that this server opened this tab, so list_terminal_sessions can say whose
-    it is and reuse can tell it apart from a human's tab. Outlives the opener (reuse still
-    needs a token match), and is swept when the tab goes away.
+                 title: str | None = None, tag: str | None = None,
+                 temp: str | None = None) -> None:
+    """Record that a caller opened this tab.
 
-    `target` is the saved host it was opened for. It is written down because a label-less
-    host has no session label to match on later, and its address may be shared. `title` is
-    the automatic name given to a new tab; reused tabs keep whatever title they have."""
+    `tag` is the persistent identity allowed to reuse/close it. `temp` marks a one-shot
+    tab that no tag owns and that is closed before its call returns. The process token is
+    kept as metadata (diagnostics and old-state tolerance), never as an ownership test.
+    """
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {"session": OWNER["session"], "token": OWNER["token"],
-               "pid": OWNER["pid"], "at": time.time()}
+               "pid": OWNER["pid"], "at": time.time(), "tag": tag, "temp": temp}
     if target is not None:
         payload.update({"host_local_id": target.get("local_id"),
                         "label": target.get("label"),
@@ -578,16 +660,30 @@ def _mark_opened(tab_id: str, target: dict | None = None,
 
 def _read_opened(tab_id: str) -> dict | None:
     try:
-        return json.loads(_opened_path(tab_id).read_text())
+        opened = json.loads(_opened_path(tab_id).read_text())
     except (FileNotFoundError, ValueError):
         return None
+    return opened if isinstance(opened, dict) else None
 
 
-def _owns_tab(s: dict) -> bool:
-    """True only for a tab THIS process opened (the .opened token is ours). A tab the
-    user opened, or another MCP session opened, has no such record or a different token."""
-    opened = _read_opened(s["id"])
-    return bool(opened) and opened.get("token") == OWNER["token"]
+def _opened_tag(opened: dict | None) -> str | None:
+    return (opened or {}).get("tag") or None
+
+
+def _owns_tab(s: dict, tag: str | None = None) -> bool:
+    """True only for a tab opened under this exact session_tag.
+
+    The process token is deliberately not consulted: two callers in one process may use
+    two tags, and a restarted process with the same tag must still recognise its tabs.
+    """
+    if not tag:
+        return False
+    return _opened_tag(_read_opened(s["id"])) == tag
+
+
+def _is_user_tab(s: dict) -> bool:
+    """No .opened record at all: a tab a human opened. Never reused or closed by us."""
+    return _read_opened(s["id"]) is None
 
 
 def _forget_tab(tab_id: str) -> None:
@@ -619,32 +715,44 @@ def _session_short_id(raw: str) -> str:
 
 
 def _client_tag() -> tuple[str, str]:
-    """(prefix, short id) for this MCP process.
+    """(prefix, short id) for this MCP process's client environment.
 
-    TERMIUS_CLIENT names the client explicitly and wins. The host that launches this
-    server sets it, which is the only reliable signal when that host scrubs its own
-    session variables from the child - DSH drops every DSH_* variable, so DSH_SESSION_ID
-    never arrives. Without it: CLAUDECODE means a bare Claude Code launch (DSH starts
-    Claude Code as a child, which inherits both sets of variables, so it is checked
-    before DSH_*), and DSH_SESSION_ID is used when the harness does pass it through."""
+    TERMIUS_CLIENT names the client explicitly and wins. Without it: CLAUDECODE means a
+    bare Claude Code launch (DSH starts Claude Code as a child, so CC is checked before
+    DSH), and DSH_SESSION_ID is used when the harness passes it through. The session-id
+    variable is only trusted when its matching harness flag is present: an inherited
+    CLAUDE_CODE_SESSION_ID must not override an explicit DSH session, or a test process
+    that merely has both in its environment."""
     forced = re.sub(r"[^A-Za-z0-9._-]+", "-",
                     os.environ.get("TERMIUS_CLIENT") or "").strip("-.")
-    short = _session_short_id(
-        os.environ.get("CLAUDE_CODE_SESSION_ID")
-        or os.environ.get("DSH_SESSION_ID")
-        or OWNER["token"])
-    if forced:
-        return forced, short
     if os.environ.get("CLAUDECODE"):
-        return "cc", short
-    if os.environ.get("DSH_SESSION_ID"):
-        return "dsh", short
-    return "agent", short
+        default = "cc"
+        short = _session_short_id(os.environ.get("CLAUDE_CODE_SESSION_ID")
+                                  or OWNER["token"])
+    elif os.environ.get("DSH_SESSION_ID"):
+        default = "dsh"
+        short = _session_short_id(os.environ["DSH_SESSION_ID"])
+    else:
+        default = "agent"
+        short = _session_short_id(OWNER["token"])
+    return forced or default, short
 
 
-def _base_tab_title(host: str | None = None) -> str:
-    prefix, short = _client_tag()
-    title = f"{prefix}-{short}"
+def _client_prefix() -> str:
+    return _client_tag()[0]
+
+
+def _base_tab_title(host: str | None = None, tag: str | None = None) -> str:
+    """`<prefix>-<session_tag>`, plus a host slug for remote tabs.
+
+    With no tag this keeps the old process-identity title used by callers that have not
+    moved to tags yet; tagged tabs always use the caller's tag and never the process id.
+    """
+    if tag:
+        title = f"{_client_prefix()}-{tag}"
+    else:
+        prefix, short = _client_tag()
+        title = f"{prefix}-{short}"
     if host:
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(host)).strip("-")[:48]
         if slug:
@@ -652,19 +760,32 @@ def _base_tab_title(host: str | None = None) -> str:
     return title[:80]
 
 
-async def _next_tab_title(p: Page, host: str | None = None) -> str:
-    """A title for a NEW tab that is unique among the live tabs this session owns.
-    The first one is `cc-<short>` (or `dsh-`/`agent-`), the second `...-2`, and so on.
-    Stale .opened files for tabs Termius no longer has are ignored, so reopening after a
-    user closed an agent tab starts at the base name again."""
-    base = _base_tab_title(host)
+def _temp_tab_title(host: str | None = None) -> str:
+    """A visibly temporary title. It uses this process's short token and a per-call
+    nonce, not a caller tag, so it can never be mistaken for (or collide with) a tag's
+    work tab or another concurrent temporary call."""
+    title = f"{_client_prefix()}-tmp-{OWNER['token'][:8]}-{uuid.uuid4().hex[:4]}"
+    if host:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(host)).strip("-")[:48]
+        if slug:
+            title += f"-{slug}"
+    return title[:90]
+
+
+async def _next_tab_title(p: Page, host: str | None = None,
+                          tag: str | None = None) -> str:
+    """A title for a NEW tab, unique among live tabs' remembered titles.
+
+    The first one is `<prefix>-<tag>`, the second `...-2`, and so on. Stale .opened
+    files for tabs Termius no longer has are ignored, so reopening after a user closed an
+    agent tab starts at the base name again."""
+    base = _base_tab_title(host, tag)
     titles = set()
     for s in await p.call("sessions"):
         opened = _read_opened(s["id"]) or {}
-        if opened.get("title"):
-            titles.add(opened["title"])      # includes another process of the same client
-        elif _owns_tab(s):
-            titles.add(s.get("name") or "")
+        title = opened.get("title")
+        if isinstance(title, str) and title:
+            titles.add(title)
     title = base
     n = 2
     while title in titles:
@@ -777,16 +898,17 @@ def _unknown_shell_message(s: dict, reason: str, evidence: str = "") -> str:
             "to probe it again.")
 
 
-def _mine(c: dict | None) -> bool:
-    return bool(c) and c.get("token") == OWNER["token"]
+def _mine(c: dict | None, tag: str | None = None) -> bool:
+    """Whether a live claim belongs to this tag. No process-token comparison: one MCP
+    process may serve several tags, and a tag survives a process restart."""
+    return bool(tag and c and c.get("tag") == tag)
 
 
-def _tab_hint(sessions: list[dict]) -> str:
+def _tab_hint(sessions: list[dict], tag: str | None = None) -> str:
     """Name a few candidate tabs, not every one of them. A vault worked for a while has
     dozens of tabs open, and spelling them all out turns one wrong id into a wall of
-    text -- the cost this server exists to avoid. This session's own tabs come first:
-    they are the ones the caller almost certainly meant."""
-    ordered = sorted(sessions, key=lambda s: not _mine(_read_opened(s["id"])))
+    text -- the cost this server exists to avoid. This tag's own tabs come first."""
+    ordered = sorted(sessions, key=lambda s: not _owns_tab(s, tag))
     shown = ordered[:HINT_TABS]
     out = ", ".join(f"{s['name']} ({s['id'][:8]})" for s in shown)
     rest = len(ordered) - len(shown)
@@ -794,37 +916,40 @@ def _tab_hint(sessions: list[dict]) -> str:
 
 
 def _describe(c: dict) -> str:
-    return (f"session {c.get('session')} (pid {c.get('pid')}), "
+    tag = c.get("tag")
+    tag_bit = f"session_tag {tag!r}, " if tag else ""
+    return (f"session {c.get('session')} ({tag_bit}pid {c.get('pid')}), "
             f"idle {int(time.time() - c['last'])}s of {CLAIM_IDLE}s")
 
 
-async def _close_tab_now(p: Page, s: dict) -> None:
+async def _close_tab_now(p: Page, s: dict, tag: str | None = None) -> None:
     """Close one tab through Termius' own tab-bar callback, then forget its state.
-    The claim check refuses to pull a tab out from under another live session even when
-    this session owns it; ownership itself is checked by the callers."""
+    A claim by another tag refuses the close. `tag=None` is the temporary-tab path: any
+    claim at all refuses it, because a temporary tab belongs to no tag."""
     async with _tab_lock(s):
         claim = _read_claim(s["id"])
-        if claim and not _mine(claim):
+        if claim and not _mine(claim, tag):
             raise RuntimeError(f"tab {s['name']} is claimed by {_describe(claim)}; refusing "
                                "to close it")
         await p.call("closeTab", s["id"])
     _forget_tab(s["id"])
 
 
-async def _close_tabs(sessions: list[dict], p: Page | None = None) -> tuple[int, list[str]]:
-    """(closed count, errors) for tabs this process opened. Non-owned tabs are never
-    closed. A tab that is already gone or claimed by another session is an explicit
-    error, not a silent success."""
+async def _close_tabs(sessions: list[dict], p: Page | None = None,
+                      tag: str | None = None) -> tuple[int, list[str]]:
+    """(closed count, errors) for tabs owned by `tag`. Non-owned tabs are never closed.
+    A tab that is already gone or claimed by another tag is an explicit error."""
     if p is None:
         async with Page() as page:
-            return await _close_tabs(sessions, page)
+            return await _close_tabs(sessions, page, tag)
     closed, errors = 0, []
     for s in sessions:
-        if not _owns_tab(s):
-            errors.append(f"{s['name']} ({s['id'][:8]}): not opened by this session")
+        if not _owns_tab(s, tag):
+            errors.append(f"{s['name']} ({s['id'][:8]}): not opened by this session "
+                              f"(session_tag {tag!r})")
             continue
         try:
-            await _close_tab_now(p, s)
+            await _close_tab_now(p, s, tag)
         except Exception as e:
             errors.append(f"{s['name']} ({s['id'][:8]}): {e}")
         else:
@@ -832,23 +957,23 @@ async def _close_tabs(sessions: list[dict], p: Page | None = None) -> tuple[int,
     return closed, errors
 
 
-def _require_claim(s: dict) -> None:
-    """Refuse input unless this process holds the tab; refresh the idle timer."""
+def _require_claim(s: dict, tag: str | None = None) -> None:
+    """Refuse input unless this tag holds the tab; refresh the idle timer."""
     with _claims_mutex():
         c = _read_claim(s["id"])
-        if not _mine(c):
+        if not _mine(c, tag):
             who = f"claimed by {_describe(c)}" if c else "not claimed"
             raise RuntimeError(f"session {s['name']} is {who}; nothing was sent. "
                                "Call claim_terminal first"
                                + (" or wait for it to be released." if c else "."))
-        _write_claim(s["id"], c["since"])
+        _write_claim(s["id"], c["since"], tag)
 
 
-def _touch_claim(s: dict) -> None:
+def _touch_claim(s: dict, tag: str | None = None) -> None:
     with _claims_mutex():
         c = _read_claim(s["id"])
-        if _mine(c):
-            _write_claim(s["id"], c["since"])
+        if _mine(c, tag):
+            _write_claim(s["id"], c["since"], tag)
 
 
 # A per-tab marker is named after a Termius tab id (a uuid); claims.mutex and
@@ -856,7 +981,8 @@ def _touch_claim(s: dict) -> None:
 TAB_STEM = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}$")
 
 
-def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
+def _sweep_markers(sessions: list[dict], partial: bool = False,
+                   tag: str | None = None) -> None:
     """Delete markers for tabs Termius no longer has. Nothing expires these files on its
     own: a session that ends leaves its .opened and .lock behind, and they accumulate
     (63 files, some two days old, before this existed). Best effort -- a sweep must never
@@ -864,7 +990,11 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
 
     `partial` means the tab list is known to be incomplete (more than one Termius main
     window), and then nothing is swept: a tab that is alive in the window this server
-    cannot see looks exactly like a tab that is gone."""
+    cannot see looks exactly like a tab that is gone.
+
+    A live claim for a gone tab is left alone unless it carries this call's tag: it may
+    have been opened after the list was read, by a caller that is working in it now.
+    """
     if partial:
         return
     try:
@@ -887,11 +1017,11 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
                 # A live claim means the tab is not gone at all: it was opened after the
                 # tab list this sweep ran against was read, and a session is working in
                 # it right now. Taking its .claim would free a tab someone holds; taking
-                # its .opened would make _reuse_tab stop recognising the tab, so the next
+                # its .opened would make reuse stop recognising the tab, so the next
                 # connect_host opens a duplicate.
                 with _claims_mutex():
                     c = _read_claim(f.stem)     # None once dead or idled out
-                    if c is None or _mine(c):
+                    if c is None or _mine(c, tag):
                         f.unlink(missing_ok=True)
         except OSError:
             continue
@@ -900,11 +1030,13 @@ def _sweep_markers(sessions: list[dict], partial: bool = False) -> None:
 # ---------- tools -----------------------------------------------------------
 
 @mcp.tool(annotations=READ)
-async def list_hosts(query: str | None = None) -> str:
+async def list_hosts(query: str | None = None,
+                     session_tag: str | None = None) -> str:
     """List saved Termius hosts: label (or address when the label is empty), address,
     port, group, username, auth type. Every row ends with `#<local_id>` (e.g. `#84`),
     which connect_host and run_on_host accept as a unique reference. Passwords and keys
-    are never included. `query` filters by label/address/group."""
+    are never included. `query` filters by label/address/group. `session_tag` is
+    accepted for a uniform tool surface and does not change host visibility."""
     async with Page() as p:
         hosts = await p.call("hosts")
     if query:
@@ -1027,36 +1159,34 @@ async def _connect_lock():
 
 
 def _reuse_tab(sessions: list[dict], target: dict, label: str,
-               claim: bool) -> dict | None:
-    """(a connected tab of `target` this session opened and may use, whether THIS call
+               claim: bool, tag: str) -> dict | None:
+    """(a connected tab of `target` this TAG opened and may use, whether THIS call
     created its claim), claimed if `claim`. Own claim first, then an unclaimed one.
     (None, False) = no tab of that host at all (open one). Raises when tabs exist but
-    cannot be used safely, so the caller never opens a duplicate behind another session's
+    cannot be used safely, so the caller never opens a duplicate behind another tag's
     back. The second element decides who may release: a claim the caller already held is
     not this call's to give away."""
-    # Only tabs THIS session opened through connect_host. A tab a human opened, or one another
-    # session opened, is never taken implicitly (claim_terminal does that, explicitly).
-    # Match with _session_is_for, the same identity rule run_on_host uses: host_local_id
-    # first, then label, then address. Matching on the label alone never found the 74
-    # hosts whose label is empty, so every transfer opened a new tab.
+    # Only tabs this tag opened through connect_host. A tab a human opened, or one another
+    # tag opened, is never taken implicitly (claim_terminal does that, explicitly).
     want = (label or "").strip().lower()
     name = (label or "").strip() or str(target.get("address") or "") \
         or f"#{target.get('local_id')}"
     tabs = [s for s in sessions
             if s["connected"] and _session_is_for(s, target, want)
-            and (_read_opened(s["id"]) or {}).get("token") == OWNER["token"]]
+            and _owns_tab(s, tag)]
     if not tabs:
         return None, False
     with _claims_mutex():
         claims = {t["id"]: _read_claim(t["id"]) for t in tabs}
-        mine = [t for t in tabs if _mine(claims[t["id"]])]
+        mine = [t for t in tabs if _mine(claims[t["id"]], tag)]
         free = [t for t in tabs if not claims[t["id"]]]
         pick = mine or free
         if len(pick) == 1:
             t = pick[0]
             held = bool(claims[t["id"]])         # already ours before this call
             if claim:
-                _write_claim(t["id"], claims[t["id"]]["since"] if claims[t["id"]] else None)
+                _write_claim(t["id"], claims[t["id"]]["since"] if claims[t["id"]] else None,
+                             tag)
             return t, not held
         if len(pick) > 1:
             ids = ", ".join(t["id"][:8] for t in pick)
@@ -1088,36 +1218,37 @@ def _session_is_for(s: dict, target: dict, want: str) -> bool:
     return bool(address) and str(s.get("address") or "") == address
 
 
-def _claim_for_run(s: dict, claim: bool = True) -> bool | None:
-    """Claim the tab for this process; None when another live session holds it."""
+def _claim_for_run(s: dict, tag: str, claim: bool = True) -> bool | None:
+    """Claim the tab for this tag; None when another live tag holds it."""
     with _claims_mutex():
         c = _read_claim(s["id"])
-        if c and not _mine(c):
+        if c and not _mine(c, tag):
             return None
         held = bool(c)
         if claim:
-            _write_claim(s["id"], c["since"] if c else None)
+            _write_claim(s["id"], c["since"] if c else None, tag)
         return not held
 
 
 async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str | None,
-                        wait: float, claim: bool = True) -> tuple[dict | None, bool]:
-    """(one of this process's tabs for the host that is at a prompt, new_claim).
+                        wait: float, tag: str,
+                        claim: bool = True) -> tuple[dict | None, bool]:
+    """(one of this TAG's tabs for the host that is at a prompt, new_claim).
 
-    Only tabs carrying this process's own .opened marker are considered: a tab a human
-    or another session opened is never touched. Several own tabs are fine here: the
-    first usable one is taken instead of failing, so repeated run_on_host calls reuse
-    one tab. If an own tab exists but none is at a prompt, refuse after a short bounded
-    wait -- a running program is not interrupted."""
+    Only tabs carrying this tag's .opened marker are considered: a tab a human or another
+    tag opened is never touched. Several own tabs are fine here: the first usable one is
+    taken instead of failing, so repeated run_on_host calls reuse one tab. If an own tab
+    exists but none is at a prompt, refuse after a short bounded wait -- a running
+    program is not interrupted."""
     want = (label or "").strip().lower()
     own = [s for s in sessions
            if s.get("connected") and _session_is_for(s, target, want)
-           and (_read_opened(s["id"]) or {}).get("token") == OWNER["token"]]
+           and _owns_tab(s, tag)]
     if not own:
         return None, False
     with _claims_mutex():
         claims = {s["id"]: _read_claim(s["id"]) for s in own}
-    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]])]
+    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]], tag)]
     if not usable:
         return None, False           # every own tab is held elsewhere: open a new one
     usable.sort(key=lambda s: s["id"])
@@ -1127,14 +1258,14 @@ async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str 
         except Exception:
             continue
         if _at_prompt(data):
-            claimed = _claim_for_run(s, claim)
+            claimed = _claim_for_run(s, tag, claim)
             if claimed is not None:
                 return s, claimed
     # Nothing is at a prompt right now. A shell that has just started may still draw
     # one, so wait a moment; then refuse rather than type into a running program.
     s = usable[0]
-    if _claim_for_run(s, claim=False) is None:
-        return None, False           # lost it to another session while we looked
+    if _claim_for_run(s, tag, claim=False) is None:
+        return None, False           # lost it to another tag while we looked
     loop = asyncio.get_running_loop()
     deadline = loop.time() + min(wait, REUSED_PROMPT_WAIT)
     while loop.time() < deadline:
@@ -1144,7 +1275,7 @@ async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str 
         except Exception:
             break
         if _at_prompt(data):
-            claimed = _claim_for_run(s, claim)
+            claimed = _claim_for_run(s, tag, claim)
             if claimed is not None:
                 return s, claimed
     raise RuntimeError(f"tab {s['id'][:8]} is not at a shell prompt (a command is still "
@@ -1283,14 +1414,20 @@ def _said_nothing(s: dict) -> str:
 
 async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                        new_tab: bool = False, probe: bool = True,
-                       ready: bool = False) -> dict:
+                       ready: bool = False, tag: str | None = None,
+                       temp: bool = False) -> dict:
     """Get a CLAIMED tab for a saved host and return the parts (never a message):
     {kind: dry-reuse|dry-open|reused|opened, s, label, hostkey, facts, ...}.
     connect_host turns this into text; run_on_host uses the tab directly.
 
+    `tag` scopes reuse and ownership. `temp=True` always opens a fresh, unclaimed tab,
+    marked temporary, for one-shot work; the caller must close it.
+
     `ready=True` (run_on_host) additionally requires the tab to be at a shell prompt
     before it is used: own tabs are checked first and busy ones are skipped; a newly
     opened tab gets a bounded wait for its prompt."""
+    if not tag and not temp and not dry_run:
+        raise RuntimeError("connect_host 需要 session_tag；未传时无法保持 tab。")
     wait = max(1, min(int(wait), CONNECT_WAIT_MAX))
     async with Page() as p:
         # Several main windows: the new tab might land in one this server cannot see.
@@ -1298,7 +1435,8 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             raise RuntimeError(_window_warning(p) + " Nothing was opened.")
         async with _connect_lock():
             existing = await p.call("sessions")
-            _sweep_markers(existing)        # before this tab's own markers are written
+            if tag:
+                _sweep_markers(existing, tag=tag)   # before this tab's own markers are written
             before = {s["id"] for s in existing}
             # Resolve the reference first: TERMIUS_CONNECT_ALLOW is written in labels,
             # and a label-less host is judged by its address. Nothing is opened here.
@@ -1310,14 +1448,15 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                                    "nothing was opened.")
             res = await p.call("connectHost", host, True)
             want = (res["label"] or "").lower()
-            if not new_tab:
+            if not new_tab and not temp:
                 reuse, new_claim = None, False
                 if ready:
                     reuse, new_claim = await _pick_own_tab(
-                        p, existing, target, res["label"], wait, claim=not dry_run)
+                        p, existing, target, res["label"], wait, tag,
+                        claim=not dry_run)
                 elif reuse_ok:
                     reuse, new_claim = _reuse_tab(existing, target, res["label"],
-                                                  claim=not dry_run)
+                                                  claim=not dry_run, tag=tag)
                 if reuse:
                     return {"kind": "dry-reuse" if dry_run else "reused", "s": reuse,
                             "label": res["label"], "new_claim": new_claim}
@@ -1330,6 +1469,7 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             new: list[dict] = []
             hostkey = None          # what we pressed on a first-time host-key prompt
             hostkey_err = None
+            prompt_error = None
             mode = _hostkey_mode()
             while True:
                 await asyncio.sleep(0.5)
@@ -1353,14 +1493,30 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                 raise RuntimeError(f"{what} for {shown} within {wait}s; nothing was "
                                    "claimed. Check list_terminal_sessions.")
             s = new[0]
-            title = await _next_tab_title(p, target.get("label") or target.get("address"))
+            host_name = target.get("label") or target.get("address")
+            if temp:
+                title = _temp_tab_title(host_name)
+            else:
+                title = await _next_tab_title(p, host_name, tag)
             with _claims_mutex():
-                _mark_opened(s["id"], target, title=title)
+                _mark_opened(s["id"], target, title=title, tag=tag,
+                             temp=(OWNER["token"] if temp else None))
             # New tab, so this is the one naming dispatch allowed by the "do not rewrite
             # a reused tab's title" rule. A failure here must not lose a connected tab.
             with contextlib.suppress(Exception):
                 await _rename_tab(p, s, title)
-            if ready and s["connected"]:
+            if temp:
+                s["name"] = title
+                if ready and s["connected"]:
+                    limit = min(wait, NEW_PROMPT_WAIT_MAX)
+                    if not await _wait_for_prompt(p, s, loop.time() + limit):
+                        # Return the tab anyway so the caller can close it and report.
+                        s["_temp_prompt_error"] = (
+                            f"临时 tab {s['id'][:8]} opened but its shell did not reach a "
+                            f"prompt within {limit:g}s; nothing was run. read_terminal "
+                            "to see why.")
+                        prompt_error = s["_temp_prompt_error"]
+            elif ready and s["connected"]:
                 # A new tab reports connected before its shell has drawn a prompt. Wait
                 # for it here so the first run_on_host does not have to be retried.
                 limit = min(wait, NEW_PROMPT_WAIT_MAX)
@@ -1368,12 +1524,12 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                     raise RuntimeError(
                         f"tab {s['id'][:8]} opened but its shell did not reach a prompt "
                         f"within {limit:g}s; nothing was sent. read_terminal to see why.")
-                if _claim_for_run(s, claim=not dry_run) is None:
+                if _claim_for_run(s, tag, claim=not dry_run) is None:
                     raise RuntimeError(f"tab {s['id'][:8]} was claimed by another session "
                                        "while it was starting; nothing was sent.")
             else:
                 with _claims_mutex():
-                    _write_claim(s["id"])
+                    _write_claim(s["id"], tag=tag)
         # Outside the connect lock (another connect need not wait for this), inside the
         # claim: only a tab that reached a shell can answer.
         facts, facts_err, trouble = None, None, None
@@ -1384,23 +1540,34 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             trouble = await _connect_trouble(p, s)
     return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
             "hostkey_err": hostkey_err, "facts": facts, "facts_err": facts_err,
-            "trouble": trouble}
+            "trouble": trouble, "temp": temp, "prompt_error": prompt_error}
 
 
 @mcp.tool(annotations=EXEC)
 async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
-                       new_tab: bool = False, probe: bool = True) -> str:
+                       new_tab: bool = False, probe: bool = True,
+                       session_tag: str | None = None) -> str:
     """Get a tab for a SAVED Termius host AND CLAIM IT -- no separate claim_terminal
     call is needed. `host` is the host's exact label, its exact address, or the
     `#<local_id>` at the end of a list_hosts row (needed when the label is empty or
-    shared). A tab this session opened earlier and nobody else holds is reused;
-    `new_tab=true` always opens a new one. The new tab is probed and its OS / kernel /
-    arch / shell / iproute2 version reported, so commands can be written for the
-    userland that is really there (`probe=false` skips it).
-    `dry_run=true` resolves the host and opens nothing.
+    shared). `session_tag` is the caller's persistent identity: tabs are reused and
+    isolated per tag. A tab this tag opened earlier and nobody else holds is reused;
+    `new_tab=true` always opens a new one. Without a tag only `dry_run=true` is useful:
+    a persistent connection has nothing to execute and close, so a real untagged call is
+    refused -- use run_on_host for a temporary, self-closing connection.
+    The new tab is probed and its OS / kernel / arch / shell / iproute2 version
+    reported, so commands can be written for the userland that is really there
+    (`probe=false` skips it). `dry_run=true` resolves the host and opens nothing.
     Reuse, host-key and credential rules: see this server's instructions.
     To run one command on one or several hosts, prefer run_on_host."""
-    r = await _connect_tab(host, dry_run=dry_run, wait=wait, new_tab=new_tab, probe=probe)
+    tag = _sanitize_session_tag(session_tag)
+    if not tag and not dry_run:
+        raise RuntimeError(
+            "connect_host 需要 session_tag：未传时无法保持 tab。请传 session_tag；"
+            "一次性连接请改用 run_on_host，它会在执行后立即关闭临时 tab。")
+    async with _tag_lock(tag):
+        r = await _connect_tab(host, dry_run=dry_run, wait=wait, new_tab=new_tab,
+                               probe=probe, tag=tag)
     if r["kind"] == "dry-reuse":
         return (f"dry run ok: would reuse tab {r['s']['id'][:8]} "
                 f"({r['label']}); nothing was opened or claimed.")
@@ -1439,19 +1606,20 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
 HOSTS_MAX = 20
 
 
-async def _idle_own_local_tab(p: Page, sessions: list[dict],
-                              wait: float) -> dict | None:
-    """One of this session's Local Terminal tabs that is sitting at a prompt and is not
-    dirty or claimed by another session. Waits up to `wait` seconds for a busy tab to
-    return; never interrupts it. None means "open a new tab"."""
+async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
+                         protocol: str | None = None) -> dict | None:
+    """One of this tag's tabs at a prompt, not dirty and not held by another tag.
+    `protocol` optionally restricts to "local". Waits up to `wait` seconds for a busy
+    tab; never interrupts it. None means "open a new tab"."""
     own = [s for s in sessions
-           if s.get("connected") and (s.get("protocol") or "").lower() == "local"
-           and _owns_tab(s) and not _dirty_reason(s["id"])]
+           if s.get("connected") and _owns_tab(s, tag)
+           and (protocol is None or (s.get("protocol") or "").lower() == protocol)
+           and not _dirty_reason(s["id"])]
     if not own:
         return None
     with _claims_mutex():
         claims = {s["id"]: _read_claim(s["id"]) for s in own}
-    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]])]
+    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]], tag)]
     if not usable:
         return None
     usable.sort(key=lambda s: ((_read_opened(s["id"]) or {}).get("at", 0), s["id"]))
@@ -1460,7 +1628,7 @@ async def _idle_own_local_tab(p: Page, sessions: list[dict],
         for s in usable:
             if _dirty_reason(s["id"]):
                 continue
-            if _claim_for_run(s, claim=False) is None:
+            if _claim_for_run(s, tag, claim=False) is None:
                 continue
             try:
                 data = await p.call("read", s["id"])
@@ -1468,7 +1636,7 @@ async def _idle_own_local_tab(p: Page, sessions: list[dict],
                 continue
             if not _at_prompt(data):
                 continue
-            if _claim_for_run(s, True) is None:
+            if _claim_for_run(s, tag, True) is None:
                 continue
             return s
         return None
@@ -1486,99 +1654,174 @@ async def _idle_own_local_tab(p: Page, sessions: list[dict],
     return None
 
 
+async def _idle_own_local_tab(p: Page, sessions: list[dict], wait: float,
+                              tag: str) -> dict | None:
+    return await _pick_idle_own(p, sessions, wait, tag, protocol="local")
+
+
+async def _idle_own_tab(p: Page, sessions: list[dict], wait: float,
+                        tag: str) -> dict | None:
+    return await _pick_idle_own(p, sessions, wait, tag)
+
+
+async def _wait_connected(p: Page, s: dict) -> dict:
+    """The local connection flag can lag its first prompt; get the fresh record."""
+    for _ in range(50):
+        live = next((x for x in await p.call("sessions") if x["id"] == s["id"]), None)
+        if live and live.get("connected"):
+            return live
+        await asyncio.sleep(0.2)
+    return s
+
+
+async def _open_tagged_local(p: Page, tag: str) -> dict:
+    """Open a new Local Terminal owned by `tag`, claim it, name it, and wait for a prompt.
+    A tab that never reaches a prompt is left open and owned so it can be diagnosed."""
+    res = await p.call("openLocalTab")
+    new_id = res.get("id") if isinstance(res, dict) else None
+    if not new_id:
+        raise RuntimeError("Termius did not return a new local tab id; nothing was claimed")
+    sessions = []
+    for _ in range(10):
+        sessions = await p.call("sessions")
+        if any(s["id"] == new_id for s in sessions):
+            break
+        await asyncio.sleep(0.15)
+    s = next((x for x in sessions if x["id"] == new_id), None)
+    if s is None:
+        with contextlib.suppress(Exception):
+            await p.call("closeTab", new_id)
+        raise RuntimeError(f"Termius opened tab {new_id[:8]} but it is not in the "
+                           "session list; nothing was claimed")
+    title = await _next_tab_title(p, tag=tag)
+    _mark_opened(s["id"], title=title, tag=tag)
+    if _claim_for_run(s, tag, True) is None:
+        raise RuntimeError(f"the new tab {s['id'][:8]} was claimed by another tag "
+                           "before this call could claim it")
+    loop = asyncio.get_running_loop()
+    if not await _wait_for_prompt(p, s, loop.time() + NEW_PROMPT_WAIT_MAX):
+        raise RuntimeError(f"Local Terminal tab {s['id'][:8]} opened but did not reach "
+                           f"a prompt within {NEW_PROMPT_WAIT_MAX:g}s; it is left open "
+                           f"and owned by session_tag {tag!r}. read_terminal to see why, "
+                           f"or close_tab(session='{s['id'][:8]}', "
+                           f"session_tag={tag!r}).")
+    _touch_claim(s, tag)
+    s = await _wait_connected(p, s)
+    s["name"] = title
+    with contextlib.suppress(Exception):
+        await _rename_tab(p, s, title)
+    with contextlib.suppress(Exception):
+        await _ensure_shell(p, s)
+    return s
+
+
+async def _open_temp_local(p: Page) -> dict:
+    """Open a visibly temporary Local Terminal. No tag owns it and no claim is written;
+    the caller must close it before returning."""
+    if p.windows > 1:
+        raise RuntimeError(_window_warning(p) + " Nothing was run.")
+    res = await p.call("openLocalTab")
+    new_id = res.get("id") if isinstance(res, dict) else None
+    if not new_id:
+        raise RuntimeError("Termius did not return a new local tab id; nothing was run")
+    sessions = []
+    for _ in range(10):
+        sessions = await p.call("sessions")
+        if any(s["id"] == new_id for s in sessions):
+            break
+        await asyncio.sleep(0.15)
+    s = next((x for x in sessions if x["id"] == new_id), None)
+    if s is None:
+        with contextlib.suppress(Exception):
+            await p.call("closeTab", new_id)
+        raise RuntimeError(f"Termius opened tab {new_id[:8]} but it is not in the "
+                           "session list; nothing was run")
+    title = _temp_tab_title()
+    _mark_opened(s["id"], title=title, temp=OWNER["token"])
+    with contextlib.suppress(Exception):
+        await _rename_tab(p, s, title)
+    s["name"] = title
+    loop = asyncio.get_running_loop()
+    if not await _wait_for_prompt(p, s, loop.time() + NEW_PROMPT_WAIT_MAX):
+        note = await _close_temp(p, s)
+        raise RuntimeError(f"临时 tab {s['id'][:8]} opened but did not reach a prompt "
+                           f"within {NEW_PROMPT_WAIT_MAX:g}s; nothing was run. {note}")
+    return await _wait_connected(p, s)
+
+
+async def _close_temp(p: Page, s: dict) -> str:
+    """Close a temporary tab. Never forces: a dirty/uninterruptible tab is reported."""
+    try:
+        await _close_tab_now(p, s, tag=None)
+    except Exception as e:
+        note = f"临时 tab {s['id'][:8]} 未能关闭，原因 {e}"
+        s["_temp_close_error"] = note
+        return note
+    s.pop("_temp_close_error", None)
+    return f"临时 tab {s['id'][:8]} 已关闭"
+
+
+def _temp_note(s: dict, temp: bool) -> str:
+    if not temp:
+        return ""
+    return s.get("_temp_close_error") or ""
+
+
 @mcp.tool(annotations=EXEC)
-async def open_local_tab(new_tab: bool = False) -> str:
-    """Get a Local Terminal tab for this session. By default it REUSES this session's
+async def open_local_tab(new_tab: bool = False,
+                         session_tag: str | None = None) -> str:
+    """Get a Local Terminal tab for this session_tag. By default it REUSES this tag's
     existing Local Terminal tab when that tab is at a prompt (if it is busy, waits a
     short bounded time and then opens another, never interrupting the running program).
     `new_tab=true` forces a separate tab. The user's own Local Terminal is never reused,
     claimed or touched.
 
-    A new tab gets an automatic name (`cc-<short>`, `dsh-<short>` or `agent-<short>`,
-    +2/+3 for further tabs); reuse does not rewrite a title. Reusing a shell keeps its
-    working directory and variables -- that is what makes it one continuous work tab.
-    Pass `new_tab=true` for a clean shell. The returned session id works with
-    run_command / shell_info / rename_tab / close_tab."""
-    async with Page() as p:
-        if p.windows > 1:
-            raise RuntimeError(_window_warning(p) + " Nothing was opened.")
-        sessions = await p.call("sessions")
-        _sweep_markers(sessions)
-        if not new_tab:
-            s = await _idle_own_local_tab(p, sessions, REUSED_PROMPT_WAIT)
-            if s is not None:
-                _touch_claim(s)
-                opened = _read_opened(s["id"]) or {}
-                if not opened.get("title") and \
-                        (s.get("name") or "").startswith("Local Terminal"):
-                    title = await _next_tab_title(p)
-                    try:
-                        await _rename_tab(p, s, title)
-                    except Exception:
-                        pass
-                    else:
-                        s["name"] = title
-                with contextlib.suppress(Exception):
-                    await _ensure_shell(p, s)
-                return (f"[{s['name']}] reused existing tab {s['id'][:8]} — connected. "
-                        f"Claimed by this session; use session='{s['id'][:8]}'.")
-
-        res = await p.call("openLocalTab")
-        new_id = res.get("id") if isinstance(res, dict) else None
-        if not new_id:
-            raise RuntimeError("Termius did not return a new local tab id; nothing was "
-                               "claimed")
-        sessions = []
-        for _ in range(10):                       # the tab is added synchronously, but be
-            sessions = await p.call("sessions")   # tolerant of a render tick
-            if any(s["id"] == new_id for s in sessions):
-                break
-            await asyncio.sleep(0.15)
-        s = next((x for x in sessions if x["id"] == new_id), None)
-        if s is None:
-            raise RuntimeError(f"Termius opened tab {new_id[:8]} but it is not in the "
-                               "session list; nothing was claimed")
-        title = await _next_tab_title(p)
-        _mark_opened(s["id"], title=title)
-        if _claim_for_run(s, True) is None:
-            raise RuntimeError(f"the new tab {s['id'][:8]} was claimed by another session "
-                               "before this call could claim it")
-        loop = asyncio.get_running_loop()
-        if not await _wait_for_prompt(p, s, loop.time() + NEW_PROMPT_WAIT_MAX):
-            raise RuntimeError(f"Local Terminal tab {s['id'][:8]} opened but did not reach "
-                               f"a prompt within {NEW_PROMPT_WAIT_MAX:g}s; it is left open "
-                               f"and owned by this session. read_terminal to see why, or "
-                               f"close_tab(session='{s['id'][:8]}').")
-        _touch_claim(s)
-        # The local shell's connection flag can lag behind its first prompt. The shell
-        # probe refuses a session that is not connected yet, so wait for the flag before
-        # asking what shell it is.
-        for _ in range(50):
-            live = next((x for x in await p.call("sessions")
-                         if x["id"] == s["id"]), None)
-            if live and live.get("connected"):
-                s = live            # the fresh record, not the one from before the wait
-                break
-            await asyncio.sleep(0.2)
-        try:
-            await _rename_tab(p, s, title)
-        except Exception:
-            pass                        # the tab is usable even if naming failed
-        else:
-            s["name"] = title
-        # Populate the per-tab shell cache now, so shell_info reports powershell (or
-        # whatever the local shell really is) before the first caller command. A failed
-        # probe must not turn a successfully opened tab into a failed call.
-        with contextlib.suppress(Exception):
-            await _ensure_shell(p, s)
-    return (f"[{s['name']}] opened as tab {s['id'][:8]} — connected. Claimed by this "
-            f"session; use session='{s['id'][:8]}'.")
+    `session_tag` is required: without one there is no identity under which a tab could
+    be kept, so the call is refused rather than leaving an orphan. A new tab gets an
+    automatic name `<client>-<session_tag>` (+2/+3 for further tabs); reuse does not
+    rewrite a title. Reusing a shell keeps its working directory and variables -- that
+    is what makes it one continuous work tab. Pass `new_tab=true` for a clean shell.
+    The returned session id works with run_command / shell_info / rename_tab / close_tab."""
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        raise RuntimeError(
+            "未传 session_tag 时无法保持 tab，请传 session_tag 或改用 "
+            "run_command/run_script（它们会开一次性临时 tab 并在结束时关闭）。")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            if p.windows > 1:
+                raise RuntimeError(_window_warning(p) + " Nothing was opened.")
+            sessions = await p.call("sessions")
+            _sweep_markers(sessions, tag=tag)
+            if not new_tab:
+                s = await _idle_own_local_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
+                if s is not None:
+                    _touch_claim(s, tag)
+                    opened = _read_opened(s["id"]) or {}
+                    if not opened.get("title") and \
+                            (s.get("name") or "").startswith("Local Terminal"):
+                        title = await _next_tab_title(p, tag=tag)
+                        try:
+                            await _rename_tab(p, s, title)
+                        except Exception:
+                            pass
+                        else:
+                            s["name"] = title
+                    with contextlib.suppress(Exception):
+                        await _ensure_shell(p, s)
+                    return (f"[{s['name']}] reused existing tab {s['id'][:8]} — "
+                            f"connected. Claimed by session_tag {tag!r}; use "
+                            f"session='{s['id'][:8]}'.")
+            s = await _open_tagged_local(p, tag)
+    return (f"[{s['name']}] opened as tab {s['id'][:8]} — connected. Claimed by "
+            f"session_tag {tag!r}; use session='{s['id'][:8]}'.")
 
 
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
-                        claimed: dict, opened: list[dict] | None = None) -> tuple[dict, dict]:
+                        claimed: dict, opened: list[dict] | None = None,
+                        tag: str | None = None) -> tuple[dict, dict]:
     r = await _connect_tab(name, probe=False, ready=True,
-                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag)
     s = r["s"]
     # Only a claim THIS call created may be released at the end. Releasing one the caller
     # already held (connect_host, then run_on_host on the same host) would take the tab
@@ -1596,18 +1839,68 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
     if opened is not None and r.get("kind") == "opened":
         opened.append(s)
     async with Page() as p:
-        live = await _resolve(p, s["id"][:8], strict=True)
+        live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
         async with _tab_lock(live):
-            _require_claim(live)
+            _require_claim(live, tag)
             out = await _exec(p, live, command, timeout, sudo=sudo)
-            _touch_claim(live)
+            _touch_claim(live, tag)
     return out, s
+
+
+async def _live_temp_tab(p: Page, s: dict) -> dict:
+    """The current session record for a temporary tab, by exact id. Deliberately does not
+    go through _resolve: an untagged caller must not inspect any tag's .opened state."""
+    live = next((x for x in await p.call("sessions") if x["id"] == s["id"]), None)
+    if live is None:
+        raise RuntimeError(f"临时 tab {s['id'][:8]} disappeared before it could be used")
+    return live
+
+
+async def _run_one_temp_host(name: str, command: str, timeout: int,
+                             sudo: bool) -> tuple[dict, dict, str]:
+    """Connect temporarily, run one command, and close the tab even on failure."""
+    r = await _connect_tab(name, probe=False, ready=True, temp=True,
+                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+    s = r["s"]
+    out, err, note = None, None, ""
+    async with Page() as p:
+        try:
+            if not s["connected"]:
+                raise RuntimeError(f"临时 tab {s['id'][:8]} opened but never connected. "
+                                   + (r.get("trouble") or "read_terminal to see why"))
+            if r.get("prompt_error"):
+                raise RuntimeError(r["prompt_error"])
+            live = await _live_temp_tab(p, s)
+            async with _tab_lock(live):
+                out = await _exec(p, live, command, timeout, sudo=sudo)
+        except Exception as e:
+            err = e
+        finally:
+            note = await _close_temp(p, s)
+    if err is not None:
+        if "未能关闭" in note:
+            if isinstance(err, SudoRefused):
+                raise SudoRefused(f"{err}; {note}") from err
+            raise RuntimeError(f"{err}; {note}") from err
+        raise err
+    return out, s, note
+
+
+def _host_names(hosts: list[str] | str) -> list[str]:
+    names = [hosts] if isinstance(hosts, str) else list(hosts)
+    names = [n for n in (str(x).strip() for x in names) if n]
+    if not names:
+        raise ValueError("hosts is empty")
+    if len(names) > HOSTS_MAX:
+        raise ValueError(f"at most {HOSTS_MAX} hosts per call ({len(names)} given)")
+    return names
 
 
 @mcp.tool(annotations=EXEC)
 async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                       sudo: bool = False, repeat: int = 1, interval: int = 0,
-                      keep: bool = False, close_after: bool = False) -> str:
+                      keep: bool = False, close_after: bool = False,
+                      session_tag: str | None = None) -> str:
     """Run ONE command on one or SEVERAL saved hosts in a SINGLE call: it connects (or
     reuses a tab), claims, runs and releases by itself, so no connect_host /
     claim_terminal / run_command / release_terminal round trips are needed.
@@ -1618,23 +1911,72 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     on the remote side (grep / awk / sort | uniq -c) rather than returning everything.
     `repeat` / `interval`: take N samples of the same command, round 1 across every host,
     then wait `interval` seconds and do round 2.
-    `sudo=true` as in run_command. `keep=true` leaves the tabs claimed for follow-up.
-    `close_after=true` closes the tab(s) THIS call newly opened after every round; a tab
-    that was reused is never closed, and a tab that never connected is left open for
-    diagnosis."""
-    names = [hosts] if isinstance(hosts, str) else list(hosts)
-    names = [n for n in (str(x).strip() for x in names) if n]
-    if not names:
-        raise ValueError("hosts is empty")
-    if len(names) > HOSTS_MAX:
-        raise ValueError(f"at most {HOSTS_MAX} hosts per call ({len(names)} given)")
+    `session_tag` scopes tabs: with it, this tag's tabs are reused and kept isolated;
+    without it, every host gets a temporary tab that is closed immediately after the
+    command, whether it succeeded, failed or timed out. `keep=true` therefore needs a
+    session_tag (a temporary tab cannot be kept).
+    `sudo=true` as in run_command. `keep=true` leaves tagged tabs claimed for follow-up.
+    `close_after=true` closes the tagged tab(s) THIS call newly opened after every round;
+    a tab that was reused is never closed, and a tab that never connected is left open
+    for diagnosis."""
+    names = _host_names(hosts)
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
     timeout = max(1, min(int(timeout), 600))
     repeat = max(1, min(int(repeat), 10))
     interval = max(0, min(int(interval), 300))
     cap = max(20, MAX_LINES // (len(names) * repeat))
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        if keep:
+            raise RuntimeError("keep=true 需要 session_tag；未传时临时 tab 会在执行后关闭。")
+        return await _run_on_host_temp(names, command, timeout, sudo, repeat, interval, cap)
 
+    async with _tag_lock(tag):
+        return await _run_on_host_tagged(names, command, timeout, sudo, repeat, interval,
+                                         keep, close_after, cap, tag)
+
+
+async def _run_on_host_temp(names: list[str], command: str, timeout: int, sudo: bool,
+                            repeat: int, interval: int, cap: int) -> str:
+    blocks, ok, failed = [], 0, 0
+    sudo_dead: dict[str, str] = {}
+    for rnd in range(1, repeat + 1):
+        if rnd > 1 and interval:
+            await asyncio.sleep(interval)
+        for name in names:
+            label = name if repeat == 1 else f"{name} round {rnd}/{repeat}"
+            key = name.strip().lower()
+            if key in sudo_dead:
+                failed += 1
+                blocks.append(f"=== {label} SKIPPED: {sudo_dead[key]}")
+                continue
+            try:
+                out, s, note = await _run_one_temp_host(name, command, timeout, sudo)
+            except SudoRefused as e:
+                failed += 1
+                blocks.append(f"=== {label} FAILED: {e}")
+                sudo_dead[key] = (f"sudo was refused on this host in round {rnd}; the "
+                                  "password was not typed again")
+                continue
+            except Exception as e:
+                failed += 1
+                blocks.append(f"=== {label} FAILED: {e}")
+                continue
+            ok += 1
+            body = _cap(out["body"], cap) if out["body"] else "(no output)"
+            blocks.append(f"=== {label} [{s['id'][:8]}]" + _rc_bit(out) + f"; {note}\n"
+                          + body)
+    head = f"{len(names)} host(s), {ok} ok, {failed} failed"
+    if repeat > 1:
+        head += f", {repeat} rounds {interval}s apart"
+    head += "; 临时 tab 在每次执行后关闭"
+    return head + "\n" + "\n".join(blocks)
+
+
+async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo: bool,
+                              repeat: int, interval: int, keep: bool, close_after: bool,
+                              cap: int, tag: str) -> str:
     blocks, ok, failed, claimed = [], 0, 0, {}
     opened_tabs: list[dict] = []
     # A host that refused sudo is not asked again in a later round or a repeated name:
@@ -1645,41 +1987,38 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
             if rnd > 1 and interval:
                 await asyncio.sleep(interval)
             for name in names:
-                tag = name if repeat == 1 else f"{name} round {rnd}/{repeat}"
-                # Keyed on the label as the host resolver reads it, so "web-1" and
-                # "WEB-1" in one call are the same host and not two tries at the same
-                # account's password.
+                label = name if repeat == 1 else f"{name} round {rnd}/{repeat}"
                 key = name.strip().lower()
                 if key in sudo_dead:
                     failed += 1
-                    blocks.append(f"=== {tag} SKIPPED: {sudo_dead[key]}")
+                    blocks.append(f"=== {label} SKIPPED: {sudo_dead[key]}")
                     continue
                 try:
                     out, s = await _run_one_host(name, command, timeout, sudo, claimed,
-                                                 opened_tabs)
+                                                 opened_tabs, tag)
                 except SudoRefused as e:
                     failed += 1
-                    blocks.append(f"=== {tag} FAILED: {e}")
+                    blocks.append(f"=== {label} FAILED: {e}")
                     sudo_dead[key] = (f"sudo was refused on this host in round {rnd}; the "
                                       "password was not typed again")
                     continue
                 except Exception as e:          # one host must not take the others down
                     failed += 1
-                    blocks.append(f"=== {tag} FAILED: {e}")
+                    blocks.append(f"=== {label} FAILED: {e}")
                     continue
                 ok += 1
-                blocks.append(f"=== {tag} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
+                blocks.append(f"=== {label} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
                               + (_cap(out["body"], cap) if out["body"] else "(no output)"))
     finally:
         if not keep:
             for tid in claimed:
                 with _claims_mutex():
-                    if _mine(_read_claim(tid)):
+                    if _mine(_read_claim(tid), tag):
                         _claim_path(tid).unlink(missing_ok=True)
     close_note = ""
     if close_after:
         if opened_tabs:
-            closed, close_errors = await _close_tabs(opened_tabs)
+            closed, close_errors = await _close_tabs(opened_tabs, tag=tag)
             close_note = f"; closed {closed} tab(s) newly opened by this call"
             if close_errors:
                 close_note += "; close failed: " + " / ".join(close_errors)
@@ -1724,17 +2063,64 @@ def _one_line(value: str | None, what: str) -> str | None:
 
 
 @contextlib.asynccontextmanager
-async def _target(host: str | None, session: str | None, timeout: int, keep: bool = False):
-    """Yield (page, tab) for EITHER a saved host (connect or reuse, claim, release when
-    done) OR a tab already claimed by this session. The tab lock is held throughout, so
-    a multi-step transfer cannot be interleaved with another caller's command."""
+async def _target(host: str | None, session: str | None, timeout: int, keep: bool = False,
+                  tag: str | None = None, temp: bool = False,
+                  create_local: bool = False, ready: bool = False):
+    """Yield (page, tab) for a saved host, a tab this tag claimed, or a tag's own idle
+    tab when neither is named.
+
+    `temp=True` opens a one-shot tab (host required, or local when create_local) and
+    closes it in this context's finally, even on failure. `tag` scopes every lookup and
+    claim. The tab lock is held throughout, so a multi-step transfer cannot be
+    interleaved with another caller's command."""
     if (host is None) == (session is None):
-        raise ValueError("pass exactly one of host= (a saved Termius host, connected for "
-                         "you) or session= (a tab this session already claimed)")
+        if not (create_local and host is None and session is None):
+            raise ValueError("pass exactly one of host= (a saved Termius host, connected "
+                             "for you) or session= (a tab this session already claimed)")
+    if not tag and not temp:
+        raise RuntimeError("_target needs session_tag, or temp=True")
     tid = None
     try:
+        if temp:
+            if host is not None:
+                r = await _connect_tab(host, probe=False, temp=True, ready=ready,
+                                       wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+                s = r["s"]
+                if not s["connected"] or r.get("prompt_error"):
+                    reason = (r.get("trouble") if not s["connected"] else None) \
+                        or r.get("prompt_error") or "read_terminal to see why"
+                    async with Page() as p:
+                        note = await _close_temp(p, s)
+                    raise RuntimeError(f"{reason}; {note}")
+                async with Page() as p:
+                    try:
+                        live = await _live_temp_tab(p, s)
+                        async with _tab_lock(live):
+                            yield p, live
+                    except BaseException as e:
+                        note = await _close_temp(p, s)
+                        if "未能关闭" in note:
+                            raise RuntimeError(f"{e}; {note}") from e
+                        raise
+                    else:
+                        await _close_temp(p, s)
+            else:
+                async with Page() as p:
+                    s = await _open_temp_local(p)
+                    try:
+                        async with _tab_lock(s):
+                            yield p, s
+                    except BaseException as e:
+                        note = await _close_temp(p, s)
+                        if "未能关闭" in note:
+                            raise RuntimeError(f"{e}; {note}") from e
+                        raise
+                    else:
+                        await _close_temp(p, s)
+            return
+
         if host is not None:
-            r = await _connect_tab(host, probe=False,
+            r = await _connect_tab(host, probe=False, tag=tag,
                                    wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
             # Same rule as run_on_host: release only a claim this call created. Set
             # before the connected check, so a tab that never comes up does not leave
@@ -1746,15 +2132,23 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                                    "(host-key or password prompt? read_terminal)")
             session = r["s"]["id"][:8]
         async with Page() as p:
-            s = await _resolve(p, tid[:8] if tid else session, strict=True)
+            if session is None:
+                sessions = await p.call("sessions")
+                _sweep_markers(sessions, tag=tag)
+                s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
+                if s is None:
+                    s = await _open_tagged_local(p, tag)
+                    tid = s["id"]
+            else:
+                s = await _resolve(p, tid[:8] if tid else session, strict=True, tag=tag)
             async with _tab_lock(s):
-                _require_claim(s)
+                _require_claim(s, tag)
                 yield p, s
-                _touch_claim(s)
+                _touch_claim(s, tag)
     finally:
-        if tid and not keep:
+        if not temp and tid and not keep:
             with _claims_mutex():
-                if _mine(_read_claim(tid)):
+                if _mine(_read_claim(tid), tag):
                     _claim_path(tid).unlink(missing_ok=True)
 
 
@@ -1850,7 +2244,8 @@ async def _sftp_call(p: Page, s: dict, method: str, args: tuple,
 @mcp.tool(annotations=EXEC)
 async def put_file(remote_path: str, content: str | None = None, local_path: str | None = None,
                    host: str | None = None, session: str | None = None,
-                   mode: str | None = None, timeout: int = 60, keep: bool = False) -> str:
+                   mode: str | None = None, timeout: int = 60, keep: bool = False,
+                   session_tag: str | None = None) -> str:
     """Write a file onto a host through Termius' own SFTP channel: `content` (or
     `local_path` read on this machine) is handed to the renderer as a local staging path,
     so nothing is typed into the terminal and there is no 256 KB keyboard cap. The file is
@@ -1858,12 +2253,25 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
     too. The remote size is always checked; md5 is read back and compared for files up to
     64 MB. `mode` (e.g. "755") is applied after the write.
     Target: `host=` a saved Termius host (connected and released for you) or `session=`
-    a tab you hold."""
+    a tab you hold. With `session_tag`, tabs are reused and kept isolated per tag.
+    Without it, `host=` uses a temporary connection that is closed immediately after the
+    transfer; `session=` needs a tag because a temporary call may not close someone
+    else's tab. `keep=true` needs a tag."""
     if (content is None) == (local_path is None):
         raise ValueError("pass exactly one of content= or local_path=")
     _one_line(remote_path, "remote_path")
     _one_line(mode, "mode")
     mode_int = _mode_value(mode)
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        if session is not None:
+            raise RuntimeError("put_file 的 session= 需要 session_tag；未传时无法关闭一个"
+                               "不属于临时调用的 tab。请传 session_tag，或改用 host=。")
+        if keep:
+            raise RuntimeError("keep=true 需要 session_tag；临时连接会在传完后关闭。")
+        if host is None:
+            raise ValueError("pass host= (temporary, closed after the transfer) when no "
+                             "session_tag is supplied")
     if local_path is not None:
         src = Path(local_path)
         if not src.is_file():
@@ -1881,7 +2289,8 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
         local_md5 = hashlib.md5(data).hexdigest()
         stage = _stage_content(data)
     try:
-        async with _target(host, session, timeout, keep) as (p, s):
+        async with _target(host, session, timeout, keep, tag=tag,
+                           temp=not tag) as (p, s):
             remote = await _sftp_call(
                 p, s, "sftpPut",
                 (str((stage or src).resolve()), remote_path, mode_int, size, timeout),
@@ -1897,27 +2306,44 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
             stage.unlink(missing_ok=True)
     check = (f"md5 {local_md5} verified on both sides" if remote.get("md5") is not None
              else f"md5 {local_md5}, remote size {size} verified (md5 read-back skipped)")
+    note = _temp_note(s, not tag)
     return (f"[{s['name']}] wrote {size} bytes to {remote_path}"
-            + (f" (mode {mode})" if mode else "") + ", " + check)
+            + (f" (mode {mode})" if mode else "") + ", " + check
+            + (f"; {note}" if note else ""))
 
 
 @mcp.tool(annotations=EXEC)
 async def get_file(remote_path: str, host: str | None = None, session: str | None = None,
                    max_bytes: int = 256 * 1024 * 1024, timeout: int = 60,
-                   inline: bool = False, keep: bool = False) -> str:
+                   inline: bool = False, keep: bool = False,
+                   session_tag: str | None = None) -> str:
     """Copy a file off a host through Termius' own SFTP channel and return its local path,
     size and md5 -- not its contents, so a big file cannot flood the conversation.
     `inline=true` also returns the text when it is small. `max_bytes` (default 256 MB) is
     an accidental-download guard, checked against the remote size with SFTP stat before
     anything is transferred; it is not an SFTP limit. Ordinary files need no override;
     raise it if you really need a larger file, and for a very large file reducing it on
-    the host first (grep / tail / sort | uniq -c) is usually cheaper."""
+    the host first (grep / tail / sort | uniq -c) is usually cheaper.
+    With `session_tag`, tabs are reused and isolated per tag. Without it, `host=` uses a
+    temporary connection closed immediately after the read; `session=` needs a tag
+    because a temporary call may not close someone else's tab."""
     _one_line(remote_path, "remote_path")
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        if session is not None:
+            raise RuntimeError("get_file 的 session= 需要 session_tag；未传时无法关闭一个"
+                               "不属于临时调用的 tab。请传 session_tag，或改用 host=。")
+        if keep:
+            raise RuntimeError("keep=true 需要 session_tag；临时连接会在读完后关闭。")
+        if host is None:
+            raise ValueError("pass host= (temporary, closed after the read) when no "
+                             "session_tag is supplied")
     XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     local = XFER_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
     part = XFER_DIR / f".kcget-{uuid.uuid4().hex[:8]}.part"
     try:
-        async with _target(host, session, timeout, keep) as (p, s):
+        async with _target(host, session, timeout, keep, tag=tag,
+                           temp=not tag) as (p, s):
             try:
                 att = await _sftp_call(p, s, "sftpStat", (remote_path, timeout),
                                        timeout, f"sizing {remote_path}")
@@ -1953,6 +2379,9 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
         part.unlink(missing_ok=True)
     head = (f"[{s['name']}] {remote_path} -> {local} ({len(data)} bytes, "
             f"md5 {md5})")
+    note = _temp_note(s, not tag)
+    if note:
+        head += f"; {note}"
     if inline and len(data) <= 4096:
         try:
             return head + "\n" + data.decode()
@@ -2164,7 +2593,8 @@ async def _run_script_local(p: Page, s: dict, text: str, args: str,
 async def run_script(script: str | None = None, local_path: str | None = None,
                      host: str | None = None, session: str | None = None,
                      args: str = "", interpreter: str | None = None, timeout: int = 120,
-                     sudo: bool = False, keep: bool = False) -> str:
+                     sudo: bool = False, keep: bool = False,
+                     session_tag: str | None = None) -> str:
     """Run a MULTI-LINE script and get its output and `exit=N` back.
 
     On a POSIX shell (a remote host, or a POSIX tab) the script is uploaded to a temp file
@@ -2181,11 +2611,24 @@ async def run_script(script: str | None = None, local_path: str | None = None,
 
     `script` is the text (or `local_path` to read it here). `args` is appended to the
     command on a POSIX tab and passed to the script on a local PowerShell tab.
-    `sudo=true` runs the script as root on a POSIX host."""
+    `sudo=true` runs the script as root on a POSIX host.
+
+    `session_tag` is the caller's persistent identity. With it, the tag's idle tab is
+    reused (or a tagged Local Terminal is opened), and `host=`/`session=` work as before.
+    Without it, a temporary tab is opened (remote when `host=` is given, local otherwise)
+    and closed immediately after the script finishes or fails. `session=` and `keep=true`
+    need a tag because an untagged call may not keep or close a tab it did not create."""
     if (script is None) == (local_path is None):
         raise ValueError("pass exactly one of script= or local_path=")
     _one_line(args, "args")
     _one_line(interpreter, "interpreter")
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        if session is not None:
+            raise RuntimeError("run_script 的 session= 需要 session_tag；未传时临时 tab "
+                               "不属于调用方。请传 session_tag，或改用 host=。")
+        if keep:
+            raise RuntimeError("keep=true 需要 session_tag；未传时临时 tab 会在脚本结束后关闭。")
     text = (Path(local_path).read_text(encoding="utf-8")
             if local_path is not None else script)
     if not text.strip():
@@ -2202,51 +2645,56 @@ async def run_script(script: str | None = None, local_path: str | None = None,
         if not words:
             raise ValueError("interpreter is empty")
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
-    async with _target(host, session, timeout, keep) as (p, s):
-        shell = await _ensure_shell(p, s)
-        kind = shell.get("kind")
-        if kind == "posix":
-            try:
-                await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
-                if shebang and not interpreter:
-                    await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
-                out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
-                                  timeout, sudo=sudo)
-            finally:
-                # Covers a failed upload too: the script is the caller's text, and leaving
-                # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
-                # tab must not turn the original "marker never came back" error into a
-                # second, less useful one.
-                with contextlib.suppress(Exception):
-                    await _exec(p, s, f"rm -f {q}", min(timeout, 30))
-        elif kind == "powershell" and (s.get("protocol") or "").lower() == "local" \
-                and (interpreter or shebang):
-            if sudo:
-                raise ValueError("sudo=true is only supported on a POSIX shell; this tab "
-                                 "is powershell")
-            out = await _run_script_local(p, s, text, args, interpreter, timeout)
-        elif kind == "powershell" and (s.get("protocol") or "").lower() == "local":
-            raise ValueError(
-                "run_script needs a POSIX shell, or an explicit interpreter= to run a "
-                "script on this local PowerShell tab (interpreter=\"powershell\", "
-                "\"bash\", \"python3\", ...). A script with a #! line names its own "
-                "interpreter and needs no interpreter=. Nothing is guessed here: a "
-                "script run under the wrong language would answer something else.")
-        elif kind == "powershell":
-            raise ValueError("run_script cannot run on a REMOTE PowerShell tab: the "
-                             "script would have to be uploaded to that host first. Use "
-                             "put_file for the file and run_command to run it.")
-        else:
-            raise ValueError(f"run_script runs POSIX scripts on a POSIX shell and "
-                             f"PowerShell scripts on a local PowerShell tab; this tab is "
-                             f"{_shell_name(shell)}")
-    return _fmt_result(s["name"], out, MAX_LINES)
+    async with _tag_lock(tag):
+        async with _target(host, session, timeout, keep, tag=tag, temp=not tag,
+                           create_local=True, ready=True) as (p, s):
+            shell = await _ensure_shell(p, s)
+            kind = shell.get("kind")
+            if kind == "posix":
+                try:
+                    await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
+                    if shebang and not interpreter:
+                        await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
+                    out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
+                                      timeout, sudo=sudo)
+                finally:
+                    # Covers a failed upload too: the script is the caller's text, and leaving
+                    # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
+                    # tab must not turn the original "marker never came back" error into a
+                    # second, less useful one.
+                    with contextlib.suppress(Exception):
+                        await _exec(p, s, f"rm -f {q}", min(timeout, 30))
+            elif kind == "powershell" and (s.get("protocol") or "").lower() == "local" \
+                    and (interpreter or shebang):
+                if sudo:
+                    raise ValueError("sudo=true is only supported on a POSIX shell; this tab "
+                                     "is powershell")
+                out = await _run_script_local(p, s, text, args, interpreter, timeout)
+            elif kind == "powershell" and (s.get("protocol") or "").lower() == "local":
+                raise ValueError(
+                    "run_script needs a POSIX shell, or an explicit interpreter= to run a "
+                    "script on this local PowerShell tab (interpreter=\"powershell\", "
+                    "\"bash\", \"python3\", ...). A script with a #! line names its own "
+                    "interpreter and needs no interpreter=. Nothing is guessed here: a "
+                    "script run under the wrong language would answer something else.")
+            elif kind == "powershell":
+                raise ValueError("run_script cannot run on a REMOTE PowerShell tab: the "
+                                 "script would have to be uploaded to that host first. Use "
+                                 "put_file for the file and run_command to run it.")
+            else:
+                raise ValueError(f"run_script runs POSIX scripts on a POSIX shell and "
+                                 f"PowerShell scripts on a local PowerShell tab; this tab is "
+                                 f"{_shell_name(shell)}")
+    note = _temp_note(s, not tag)
+    return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
 
 
 @mcp.tool(annotations=READ)
-async def list_keychain() -> str:
+async def list_keychain(session_tag: str | None = None) -> str:
     """List Termius keychain entries by name only: identities (with whether a password
-    is stored), SSH keys, hardware keys, known hosts. No secret material is returned."""
+    is stored), SSH keys, hardware keys, known hosts. No secret material is returned.
+    `session_tag` is accepted for a uniform tool surface and does not change keychain
+    scope."""
     async with Page() as p:
         k = await p.call("keychain")
     out = ["identities:"]
@@ -2263,19 +2711,33 @@ async def list_keychain() -> str:
 
 
 @mcp.tool(annotations=READ)
-async def list_terminal_sessions() -> str:
+async def list_terminal_sessions(session_tag: str | None = None) -> str:
     """List terminal sessions open in Termius (SSH and local tabs): id prefix, name,
     protocol, address, connection state. Any of id prefix / name / address can be
-    passed as `session` to the other tools."""
+    passed as `session` to the other tools.
+
+    With `session_tag`, only this tag's agent tabs and the tabs a human opened are
+    listed (user tabs are marked as such); other tags' tabs and temporary tabs are
+    hidden. Without a tag only user tabs can be identified, and nothing else is listed."""
+    tag = _sanitize_session_tag(session_tag)
     async with Page() as p:
         ss = await p.call("sessions")
         warn = _window_warning(p)
         partial = p.windows > 1
-    _sweep_markers(ss, partial=partial)
-    if not ss:
-        return "(no open sessions — open one in Termius)"
+    if tag:
+        _sweep_markers(ss, partial=partial, tag=tag)
+    visible = [s for s in ss
+               if (_is_user_tab(s) if not tag else
+                   (_is_user_tab(s) or _owns_tab(s, tag)))]
+    if not visible:
+        if not tag:
+            return ("(no user-opened sessions visible; 未传 session_tag，无法识别 agent tab。"
+                    " 请传 session_tag 查看本 tag 的 tab。)"
+                    + (f"\n{warn}" if warn else ""))
+        return f"(no sessions visible for session_tag {tag!r})" + (
+            f"\n{warn}" if warn else "")
     rows = []
-    for s in ss:
+    for s in visible:
         cols = [s["id"][:8], s["name"], s["protocol"] or "-", s["address"] or "-",
                 "connected" if s["connected"] else "DISCONNECTED"]
         if s["active"]:
@@ -2286,99 +2748,123 @@ async def list_terminal_sessions() -> str:
             cols.append("background")
         with _claims_mutex():
             c = _read_claim(s["id"])
-        o = _read_opened(s["id"])
-        if o:
-            cols.append("opened by agent: THIS session" if o.get("token") == OWNER["token"]
-                        else f"opened by agent: session {o.get('session')}")
+        if _is_user_tab(s):
+            cols.append("user tab")
+        else:
+            cols.append(f"opened by agent: THIS session (session_tag={tag})")
         if c:
-            cols.append("claimed by THIS session" if _mine(c) else f"claimed by {_describe(c)}")
+            cols.append("claimed by THIS session" if _mine(c, tag)
+                        else f"claimed by {_describe(c)}")
         rows.append("\t".join(cols))
-    return "\n".join(rows + ([warn] if warn else []))
+    if not tag:
+        rows.append("未传 session_tag，无法识别 agent tab；这里只列出用户手动打开的 tab。")
+    if warn:
+        rows.append(warn)
+    return "\n".join(rows)
 
 
 @mcp.tool(annotations=CLAIM)
-async def claim_terminal(session: str) -> str:
-    """Claim a Termius tab for this session. run_command / send_key / send_text refuse
-    any tab this session has not claimed, so another agent cannot slip commands in
-    between yours. Refused while another live session holds it. A claim ends with
-    release_terminal, when this session's MCP process exits, or after 15 min with no
-    input call. Prefer a tab of your own over one a human or another agent is using."""
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-    with _claims_mutex():
-        c = _read_claim(s["id"])
-        if c and not _mine(c):
-            raise RuntimeError(f"session {s['name']} is already claimed by {_describe(c)}")
-        _write_claim(s["id"], c["since"] if c else None)
-    return f"[{s['name']}] claimed by this session ({OWNER['session']}, pid {OWNER['pid']})"
+async def claim_terminal(session: str, session_tag: str | None = None) -> str:
+    """Claim a Termius tab for this session_tag. run_command / send_key / send_text
+    refuse any tab this tag has not claimed, so another agent cannot slip commands in
+    between yours. Refused while another live tag holds it. A claim ends with
+    release_terminal, when this tag releases it, or after 15 min with no input call.
+    `session_tag` is required: without it there is no identity to hold the claim under.
+    Prefer a tab of your own over one a human or another tag is using."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "claim_terminal")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+        with _claims_mutex():
+            c = _read_claim(s["id"])
+            if c and not _mine(c, tag):
+                raise RuntimeError(f"session {s['name']} is already claimed by "
+                                   f"{_describe(c)}")
+            _write_claim(s["id"], c["since"] if c else None, tag)
+    return (f"[{s['name']}] claimed by session_tag {tag!r} "
+            f"({OWNER['session']}, pid {OWNER['pid']})")
 
 
 @mcp.tool(annotations=CLAIM)
-async def release_terminal(session: str) -> str:
-    """Release a tab this session claimed. Release when your work on the tab is done."""
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-    with _claims_mutex():
-        c = _read_claim(s["id"])
-        if c and not _mine(c):
-            raise RuntimeError(f"session {s['name']} is claimed by {_describe(c)}, not by "
-                               "this session; only its owner can release it")
-        _claim_path(s["id"]).unlink(missing_ok=True)
+async def release_terminal(session: str, session_tag: str | None = None) -> str:
+    """Release a tab this session_tag claimed. Release when your work on the tab is
+    done. `session_tag` is required."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "release_terminal")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+        with _claims_mutex():
+            c = _read_claim(s["id"])
+            if c and not _mine(c, tag):
+                raise RuntimeError(f"session {s['name']} is claimed by {_describe(c)}, not "
+                                   f"by session_tag {tag!r}; only its owner can release it")
+            _claim_path(s["id"]).unlink(missing_ok=True)
     return f"[{s['name']}] released" if c else f"[{s['name']}] was not claimed"
 
 
 @mcp.tool(annotations=EXEC)
-async def rename_tab(session: str, name: str) -> str:
-    """Rename one terminal tab that THIS session opened. The user's tab, another
-    session's tab, and an own tab another live session has claimed are refused. The new
-    title is also remembered in the ownership record, so later auto-numbering does not
-    reuse it."""
+async def rename_tab(session: str, name: str,
+                     session_tag: str | None = None) -> str:
+    """Rename one terminal tab that this session_tag opened. The user's tab, another
+    tag's tab, and an own tab another live tag has claimed are refused. The new title is
+    also remembered in the ownership record, so later auto-numbering does not reuse it.
+    `session_tag` is required."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "rename_tab")
     _one_line(name, "name")
     title = name.strip()
     if not title:
         raise ValueError("name is empty")
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-        if not _owns_tab(s):
-            raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this "
-                               "session; refusing to rename it")
-        claim = _read_claim(s["id"])
-        if claim and not _mine(claim):
-            raise RuntimeError(f"tab {s['name']} is claimed by {_describe(claim)}; refusing "
-                               "to rename it")
-        await _rename_tab(p, s, title)
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+            if not _owns_tab(s, tag):
+                raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this session "
+                                   f"(session_tag {tag!r}); refusing to rename it")
+            claim = _read_claim(s["id"])
+            if claim and not _mine(claim, tag):
+                raise RuntimeError(f"tab {s['name']} is claimed by {_describe(claim)}; "
+                                   "refusing to rename it")
+            await _rename_tab(p, s, title)
     return f"[{s['name']}] renamed to {title}"
 
 
 @mcp.tool(annotations=EXEC)
-async def close_tab(session: str) -> str:
-    """Close one terminal tab that THIS session opened. Tabs opened by the user or by
-    another MCP session are refused with an explicit error; so is a tab another live
-    session has claimed. Closing also forgets this session's ownership/claim/shell state
-    for the tab, so a later connect_host starts a clean new tab instead of reusing a dead
-    one. A tab that is already gone is an explicit error, never a silent success."""
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-        if not _owns_tab(s):
-            raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this "
-                               "session; refusing to close it")
-        await _close_tab_now(p, s)
+async def close_tab(session: str, session_tag: str | None = None) -> str:
+    """Close one terminal tab that this session_tag opened. Tabs opened by the user or by
+    another tag are refused with an explicit error; so is a tab another live tag has
+    claimed. Closing also forgets this tag's ownership/claim/shell state for the tab.
+    `session_tag` is required."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "close_tab")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+            if not _owns_tab(s, tag):
+                raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this session "
+                                   f"(session_tag {tag!r}); refusing to close it")
+            await _close_tab_now(p, s, tag)
     return f"[{s['name']}] closed tab {s['id'][:8]}"
 
 
 @mcp.tool(annotations=EXEC)
-async def close_all() -> str:
-    """Close every terminal tab THIS session opened, and return how many were closed.
-    Tabs the user opened, tabs another MCP session opened, and own tabs another live
-    session has claimed are never touched; the latter are reported as not closed."""
-    async with Page() as p:
-        if p.windows > 1:
-            raise RuntimeError(_window_warning(p) + " Nothing was closed.")
-        sessions = await p.call("sessions")
-        owned = [s for s in sessions if _owns_tab(s)]
-        if not owned:
-            return "closed 0 tab(s): this session has no open tabs"
-        closed, errors = await _close_tabs(owned, p)
+async def close_all(session_tag: str | None = None) -> str:
+    """Close every terminal tab this session_tag opened, and return how many were closed.
+    Tabs the user opened, tabs another tag opened, and own tabs another live tag has
+    claimed are never touched; the latter are reported as not closed. `session_tag` is
+    required: without it there is no way to know which tabs are yours."""
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        raise RuntimeError(
+            "未传 session_tag 时无法确定哪些 tab 属于你，close_all 需要 session_tag；"
+            "请传 session_tag 后重试。")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            if p.windows > 1:
+                raise RuntimeError(_window_warning(p) + " Nothing was closed.")
+            sessions = await p.call("sessions")
+            owned = [s for s in sessions if _owns_tab(s, tag)]
+            if not owned:
+                return (f"closed 0 tab(s): session_tag {tag!r} has no open tabs")
+            closed, errors = await _close_tabs(owned, p, tag)
     out = f"closed {closed} tab(s)"
     if errors:
         out += f"; {len(errors)} not closed: " + " / ".join(errors)
@@ -2394,14 +2880,17 @@ _LAST_ROW: dict[str, tuple[int, str]] = {}
 
 @mcp.tool(annotations=READ)
 async def read_terminal(session: str | None = None, lines: int = 40,
-                        scrollback: bool = False, new_only: bool = False) -> str:
+                        scrollback: bool = False, new_only: bool = False,
+                        session_tag: str | None = None) -> str:
     """Read terminal text (ANSI stripped, blank runs collapsed). Default: last `lines`
     lines of the screen. `scrollback=true` reads the whole history (capped).
-    `new_only=true` returns only what appeared since this session's previous read of
+    `new_only=true` returns only what appeared since this tag's previous read of
     this tab -- use it when polling a long-running command, so each poll costs the new
-    output instead of the whole screen again."""
+    output instead of the whole screen again. `session_tag` is required so another
+    tag's tabs cannot be read."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "read_terminal")
     async with Page() as p:
-        s = await _resolve(p, session)
+        s = await _resolve(p, session, tag=tag)
         seen = _LAST_ROW.get(s["id"]) if new_only else None
         if scrollback:
             data = await p.call("scrollback", s["id"])
@@ -2425,53 +2914,61 @@ async def read_terminal(session: str | None = None, lines: int = 40,
 
 
 @mcp.tool(annotations=TYPE)
-async def send_text(text: str, session: str | None = None) -> str:
+async def send_text(text: str, session: str | None = None,
+                    session_tag: str | None = None) -> str:
     """Type literal text at the cursor WITHOUT pressing Enter (nothing runs).
-    Use send_key('enter') to submit, or run_command to execute and collect output."""
+    Use send_key('enter') to submit, or run_command to execute and collect output.
+    `session_tag` is required and the tab must be claimed by that tag."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "send_text")
     if "\r" in text or "\n" in text:
         raise ValueError("send_text must not contain newlines; use run_command to execute.")
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-        async with _tab_lock(s):
-            _require_claim(s)
-            _raise_if_dirty(s)
-            await p.call("input", s["id"], text)
-            await asyncio.sleep(0.3)
-            data = await p.call("read", s["id"])
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+            async with _tab_lock(s):
+                _require_claim(s, tag)
+                _raise_if_dirty(s)
+                await p.call("input", s["id"], text)
+                await asyncio.sleep(0.3)
+                data = await p.call("read", s["id"])
     return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-3:])
 
 
 @mcp.tool(annotations=TYPE)
-async def send_key(key: str, session: str | None = None) -> str:
+async def send_key(key: str, session: str | None = None,
+                   session_tag: str | None = None) -> str:
     """Send one control key: enter, tab, esc, backspace, ctrl-c, ctrl-d, ctrl-u, ctrl-l,
     ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
+    `session_tag` is required and the tab must be claimed by that tag.
 
     A blocked tab accepts only ctrl-c, and only stays unblocked if the interrupt really
     brought back a clean prompt."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "send_key")
     key = key.lower()
     seq = KEYS.get(key)
     if seq is None:
         raise ValueError(f"unknown key {key!r}; one of: {', '.join(KEYS)}")
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-        async with _tab_lock(s):
-            _require_claim(s)
-            reason = _dirty_reason(s["id"])
-            if reason and key != "ctrl-c":
-                raise RuntimeError(_dirty_message(s, reason))
-            await p.call("input", s["id"], seq)
-            await asyncio.sleep(0.4)
-            data = await p.call("read", s["id"])
-            note = ""
-            if reason and key == "ctrl-c":
-                await asyncio.sleep(SETTLE)
-                again = await p.call("read", s["id"])
-                if _at_prompt(again) and again["lines"] == data["lines"] \
-                        and again["cursor_row"] == data["cursor_row"]:
-                    _clear_dirty(s["id"])
-                    note = "\n(tab unblocked: back at a clean prompt)"
-                else:
-                    note = "\n(tab still blocked: not back at a clean prompt)"
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+            async with _tab_lock(s):
+                _require_claim(s, tag)
+                reason = _dirty_reason(s["id"])
+                if reason and key != "ctrl-c":
+                    raise RuntimeError(_dirty_message(s, reason))
+                await p.call("input", s["id"], seq)
+                await asyncio.sleep(0.4)
+                data = await p.call("read", s["id"])
+                note = ""
+                if reason and key == "ctrl-c":
+                    await asyncio.sleep(SETTLE)
+                    again = await p.call("read", s["id"])
+                    if _at_prompt(again) and again["lines"] == data["lines"] \
+                            and again["cursor_row"] == data["cursor_row"]:
+                        _clear_dirty(s["id"])
+                        note = "\n(tab unblocked: back at a clean prompt)"
+                    else:
+                        note = "\n(tab still blocked: not back at a clean prompt)"
     return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-5:]) + note
 
 
@@ -3083,35 +3580,80 @@ def _fmt_result(name: str, out: dict, cap: int) -> str:
 
 @mcp.tool(annotations=EXEC)
 async def run_command(command: str, session: str | None = None, timeout: int = 30,
-                      sudo: bool = False) -> str:
-    """EXECUTE one shell command line in an open Termius tab and return its OUTPUT and
-    its EXIT CODE (`exit=N`). The command text is not echoed back, so there is no need
-    to add `; echo RC=$?` or a success marker yourself.
+                      sudo: bool = False, session_tag: str | None = None) -> str:
+    """EXECUTE one shell command line and return its OUTPUT and its EXIT CODE
+    (`exit=N`). The command text is not echoed back, so there is no need to add
+    `; echo RC=$?` or a success marker yourself.
+
+    With `session_tag`, the tag's idle tab is reused (or a tagged Local Terminal is
+    opened), and `session=` may name a tab that tag has claimed. Without it, a temporary
+    Local Terminal is opened, the command runs there, and the tab is closed immediately
+    -- whether it succeeded, failed or timed out. `session=` needs a tag, because an
+    untagged call must not keep or close a tab it did not create.
+
     `sudo=true` runs it as root: Termius types its own saved password for the host, which
     is never read by this server and never returned. A prompt it cannot answer is
     interrupted rather than left hanging.
     Still running or waiting for input at `timeout`: returns what it has with a status.
-    The tab must be claimed by this session first (claim_terminal / connect_host).
     For a whole script or a file, use run_script / put_file instead of pasting one line."""
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
     timeout = max(1, min(timeout, 600))
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-        async with _tab_lock(s):
-            _require_claim(s)
-            out = await _exec(p, s, command, timeout, sudo=sudo)
-            _touch_claim(s)        # a long command must not leave the claim looking idle
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        if session is not None:
+            raise RuntimeError("run_command 的 session= 需要 session_tag；未传时临时 tab "
+                               "不属于调用方。请传 session_tag 后重试。")
+        async with Page() as p:
+            if p.windows > 1:
+                raise RuntimeError(_window_warning(p) + " Nothing was run.")
+            s = await _open_temp_local(p)
+            out, close_note, err = None, "", None
+            try:
+                async with _tab_lock(s):
+                    out = await _exec(p, s, command, timeout, sudo=sudo)
+            except Exception as e:
+                err = e
+            finally:
+                close_note = await _close_temp(p, s)
+            if err is not None:
+                if "未能关闭" in close_note:
+                    raise RuntimeError(f"{err}; {close_note}") from err
+                raise err
+            return _fmt_result(s["name"], out, MAX_LINES) + (
+                f"\n{_temp_note(s, True)}" if _temp_note(s, True) else "")
+
+    async with _tag_lock(tag):
+        async with Page() as p:
+            if session is not None:
+                s = await _resolve(p, session, strict=True, tag=tag)
+                async with _tab_lock(s):
+                    _require_claim(s, tag)
+                    out = await _exec(p, s, command, timeout, sudo=sudo)
+                    _touch_claim(s, tag)
+            else:
+                sessions = await p.call("sessions")
+                _sweep_markers(sessions, tag=tag)
+                s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
+                if s is None:
+                    s = await _open_tagged_local(p, tag)
+                async with _tab_lock(s):
+                    _require_claim(s, tag)
+                    out = await _exec(p, s, command, timeout, sudo=sudo)
+                    _touch_claim(s, tag)
     return _fmt_result(s["name"], out, MAX_LINES)
 
 
 @mcp.tool(annotations=READ)
-async def shell_info(session: str | None = None) -> str:
+async def shell_info(session: str | None = None,
+                     session_tag: str | None = None) -> str:
     """Show which shell this tab was identified as (posix/bash/zsh/sh, powershell, cmd or
     fish), when it was detected, and the line the shell itself produced as evidence. The
-    identification is cached per tab; use reset_shell to forget and probe again."""
+    identification is cached per tab; use reset_shell to forget and probe again.
+    `session_tag` is required so another tag's tabs cannot be inspected."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "shell_info")
     async with Page() as p:
-        s = await _resolve(p, session)
+        s = await _resolve(p, session, tag=tag)
     info = _read_shell(s["id"])
     if info is None:
         return (f"[{s['name']}] shell not identified yet. The first command typed into this "
@@ -3126,23 +3668,26 @@ async def shell_info(session: str | None = None) -> str:
 
 
 @mcp.tool(annotations=EXEC)
-async def reset_shell(session: str | None = None, detect: bool = True) -> str:
+async def reset_shell(session: str | None = None, detect: bool = True,
+                      session_tag: str | None = None) -> str:
     """Forget a tab's cached shell identification and (default) probe it again now.
-    detect=true types the probe, so the tab must be claimed by this session; detect=false
-    only forgets the answer, and the next command probes it."""
-    async with Page() as p:
-        s = await _resolve(p, session, strict=True)
-        if not detect:
-            _clear_shell(s["id"])
-            return (f"[{s['name']}] shell identification forgotten; it will be probed "
-                    "again by the next command.")
-        async with _tab_lock(s):
-            _require_claim(s)
-            _raise_if_dirty(s)
-            _clear_shell(s["id"])
-            info = await _detect_shell(p, s)
-            _write_shell(s["id"], info)
-            _touch_claim(s)
+    detect=true types the probe, so the tab must be claimed by this tag; detect=false
+    only forgets the answer, and the next command probes it. `session_tag` is required."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "reset_shell")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+            if not detect:
+                _clear_shell(s["id"])
+                return (f"[{s['name']}] shell identification forgotten; it will be probed "
+                        "again by the next command.")
+            async with _tab_lock(s):
+                _require_claim(s, tag)
+                _raise_if_dirty(s)
+                _clear_shell(s["id"])
+                info = await _detect_shell(p, s)
+                _write_shell(s["id"], info)
+                _touch_claim(s, tag)
     if info.get("kind") == "unknown":
         return (f"[{s['name']}] shell NOT identified: {info.get('reason')}. "
                 f"Evidence: {info.get('evidence') or '(none)'}")

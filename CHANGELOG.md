@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.11.0 - 2026-12-06
+
+### Added
+- `session_tag` on every tool. A tag is a caller's persistent identity: its tabs are
+  reused and fully isolated, another tag's tabs are hidden/refused, and same-tag calls
+  are serialised by a tag lock. The tag is recorded in `.opened`/`.claim`; ownership is
+  no longer decided by the MCP process token.
+- Untagged callers get a deliberate temporary path: `run_command` / `run_script` (and
+  `run_on_host` / `put_file` / `get_file` with a host) open a temporary tab/connection,
+  execute, and close it on success, failure or timeout. A close failure is reported as
+  `临时 tab <id> 未能关闭，原因 <reason>` and never forced.
+- Untagged `open_local_tab`, `claim_terminal`, `release_terminal`, `read_terminal`,
+  `send_text`, `send_key`, `shell_info`, `reset_shell`, `rename_tab`, `close_tab` and
+  `close_all` are refused with an error naming `session_tag`; untagged
+  `list_terminal_sessions` lists only user-opened tabs and says agent tabs cannot be
+  identified.
+- Tab titles are now `<prefix>-<session_tag>` (host suffix on remote tabs, `-2`/`-3` for
+  more); temporary tabs are visibly `*-tmp-<short token>` and never use a tag's namespace.
+- Tags are sanitised (`[A-Za-z0-9._-]`, trimmed, 32 chars) before use; an unsafe tag such
+  as `../../etc` cannot escape a path, and an empty/Chinese-only tag is treated as absent.
+
+### Changed
+- Existing token-based ownership tests were converted to tag ownership: a foreign tab is
+  now written with `tag="other"` and is completely hidden from this tag (previously it was
+  listed as another session's tab). The old `OWNER` token remains metadata in the state
+  files so old records do not crash, but it is never an ownership test.
+- `list_terminal_sessions` marks user tabs, hides other tags/temporary tabs, and explains
+  why an untagged listing cannot show agent tabs.
+
+### Tests
+- Added `tests/test_session_tag.py`: two tags get different tabs, cannot see/close/read/
+  claim each other's tabs; `close_all` is scoped; untagged `run_command` leaves the tab
+  count unchanged; untagged restricted tools mention `session_tag`; temporary close
+  failure is reported; illegal tags are sanitised; same-tag calls serialise; untagged
+  `run_on_host` / `put_file` close temporary connections.
+
 ## 0.10.0 - 2026-12-06
 
 ### Added
