@@ -187,6 +187,7 @@ class FakeBridge:
         self.sftp_put_md5 = None       # override for corruption tests
         self.sftp_get_md5 = None
         self.sftp_disabled = False
+        self.closed = []               # tab ids closeTab() removed
         # The existing end-to-end tests describe a tab whose shell was already identified
         # (what a reused tab looks like). Seeding the cache keeps their `sent` / `ran`
         # assertions about the caller's command only; test_shell_detection.py clears it
@@ -305,6 +306,17 @@ class FakeBridge:
         self.sftp_calls.append(("unlink", remote_path))
         Path(remote_path).unlink(missing_ok=True)
         return True
+
+    def _closeTab(self, tid):
+        """Termius removed the tab from state.terminal.all/tabs; the fake removes it from
+        the live session map, which is what sessions() reads."""
+        if tid not in self.terms:
+            raise RuntimeError(f"tab {str(tid)[:8]} is not open in Termius")
+        del self.terms[tid]
+        if self.active == tid:
+            self.active = next(iter(self.terms), None)
+        self.closed.append(tid)
+        return {"id": tid, "path": f"/tabs/terminals/{tid}"}
 
     def _typeHostPassword(self, tid):
         """Stands in for the bridge: types the vault password inside the renderer and

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.0 - 2026-12-06
+
+### Added
+- `close_tab(session)`: closes one terminal tab, but only a tab this MCP session opened.
+  A tab the user opened, a tab another MCP session opened, and an own tab claimed by
+  another live session are all refused with an explicit error. The tab's ownership,
+  claim, dirty and shell state files are removed, so a later `connect_host` opens a
+  fresh tab rather than reusing a dead one.
+- `close_all()`: closes every tab this MCP session opened and returns the number closed.
+  Non-owned tabs are never touched.
+- `run_on_host(..., close_after=false)`: when true, closes the tab(s) that this call newly
+  opened after all rounds. A reused tab is left open, and a tab that never connected is
+  left open for diagnosis.
+- `session` arguments now also accept `#<local_id>` (the saved host id from `list_hosts`),
+  matching the host-reference rules of `connect_host` / `run_on_host`. Several tabs of the
+  same host are reported as ambiguous.
+- `bridge.js` finds the tab-bar React callback (`onCloseTab` + `onActiveTabChange`), maps
+  the MCP session uuid to `state.terminal.tabs[].id` (`/tabs/terminals/<uuid>`), calls the
+  path through `onCloseTab`, and verifies the tab really disappeared. Passing the session
+  uuid to the callback is silently ineffective; passing the tab path works.
+
 ## 0.6.0 - 2026-12-06
 
 ### Added

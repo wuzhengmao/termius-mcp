@@ -142,6 +142,9 @@ Tabs and claims
   session opened is never taken implicitly, and one claimed by another session is never
   taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
 - A claim ends with release_terminal, when this process exits, or after 15 idle minutes.
+- close_tab closes one tab only if THIS session opened it; close_all does the same for all
+  of them. A user's tab or another session's tab is refused, never closed silently.
+  run_on_host(close_after=true) closes only the tabs that call itself newly opened.
 - Tab ids change when Termius reconnects a host; list_terminal_sessions re-reads them.
 
 Credentials and host keys
@@ -291,6 +294,14 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
     if not sessions:
         raise RuntimeError("No open Termius session. Open one in Termius first.")
     if session:
+        host_id = re.fullmatch(r"#(\d+)", session.strip())
+        if host_id:
+            hits = [s for s in sessions
+                    if str(s.get("host_local_id")) == host_id.group(1)]
+            if len(hits) == 1:
+                return hits[0]
+            what = "matches several" if hits else "matches no"
+            raise RuntimeError(f"{session!r} {what} session. Open: " + _tab_hint(sessions))
         key = session.lower()
         exact = [s for s in sessions
                  if key in (s["id"].lower(), (s["name"] or "").lower(),
@@ -559,6 +570,26 @@ def _read_opened(tab_id: str) -> dict | None:
         return None
 
 
+def _owns_tab(s: dict) -> bool:
+    """True only for a tab THIS process opened (the .opened token is ours). A tab the
+    user opened, or another MCP session opened, has no such record or a different token."""
+    opened = _read_opened(s["id"])
+    return bool(opened) and opened.get("token") == OWNER["token"]
+
+
+def _forget_tab(tab_id: str) -> None:
+    """Remove the per-tab state files after a successful close, so a later connect_host
+    cannot reuse a dead tab or inherit its claim/shell/dirty state."""
+    for path in (_opened_path(tab_id), _claim_path(tab_id), _dirty_path(tab_id),
+                 _shell_path(tab_id)):
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", tab_id)
+        _unlink_if_unlocked(LOCK_DIR / f"{safe}.lock")
+    _LAST_ROW.pop(tab_id, None)
+
+
 # ---------- dirty tabs ------------------------------------------------------
 # A command that did not come back to a marker leaves the tab in an unknown state: the
 # shell may be at a continuation prompt, a program may still own the foreground, or the
@@ -675,6 +706,40 @@ def _tab_hint(sessions: list[dict]) -> str:
 def _describe(c: dict) -> str:
     return (f"session {c.get('session')} (pid {c.get('pid')}), "
             f"idle {int(time.time() - c['last'])}s of {CLAIM_IDLE}s")
+
+
+async def _close_tab_now(p: Page, s: dict) -> None:
+    """Close one tab through Termius' own tab-bar callback, then forget its state.
+    The claim check refuses to pull a tab out from under another live session even when
+    this session owns it; ownership itself is checked by the callers."""
+    async with _tab_lock(s):
+        claim = _read_claim(s["id"])
+        if claim and not _mine(claim):
+            raise RuntimeError(f"tab {s['name']} is claimed by {_describe(claim)}; refusing "
+                               "to close it")
+        await p.call("closeTab", s["id"])
+    _forget_tab(s["id"])
+
+
+async def _close_tabs(sessions: list[dict], p: Page | None = None) -> tuple[int, list[str]]:
+    """(closed count, errors) for tabs this process opened. Non-owned tabs are never
+    closed. A tab that is already gone or claimed by another session is an explicit
+    error, not a silent success."""
+    if p is None:
+        async with Page() as page:
+            return await _close_tabs(sessions, page)
+    closed, errors = 0, []
+    for s in sessions:
+        if not _owns_tab(s):
+            errors.append(f"{s['name']} ({s['id'][:8]}): not opened by this session")
+            continue
+        try:
+            await _close_tab_now(p, s)
+        except Exception as e:
+            errors.append(f"{s['name']} ({s['id'][:8]}): {e}")
+        else:
+            closed += 1
+    return closed, errors
 
 
 def _require_claim(s: dict) -> None:
@@ -1280,7 +1345,7 @@ HOSTS_MAX = 20
 
 
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
-                        claimed: dict) -> tuple[dict, dict]:
+                        claimed: dict, opened: list[dict] | None = None) -> tuple[dict, dict]:
     r = await _connect_tab(name, probe=False, ready=True,
                            wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
     s = r["s"]
@@ -1295,6 +1360,10 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                            + "; the tab stays open so you can read it"
                            + ("" if r.get("new_claim")
                               else ", and your existing claim on it is untouched"))
+    # A tab that never connected is deliberately left open for diagnosis. Once it did
+    # connect, this call may close it afterwards if close_after=true.
+    if opened is not None and r.get("kind") == "opened":
+        opened.append(s)
     async with Page() as p:
         live = await _resolve(p, s["id"][:8], strict=True)
         async with _tab_lock(live):
@@ -1307,7 +1376,7 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
 @mcp.tool(annotations=EXEC)
 async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                       sudo: bool = False, repeat: int = 1, interval: int = 0,
-                      keep: bool = False) -> str:
+                      keep: bool = False, close_after: bool = False) -> str:
     """Run ONE command on one or SEVERAL saved hosts in a SINGLE call: it connects (or
     reuses a tab), claims, runs and releases by itself, so no connect_host /
     claim_terminal / run_command / release_terminal round trips are needed.
@@ -1318,7 +1387,10 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     on the remote side (grep / awk / sort | uniq -c) rather than returning everything.
     `repeat` / `interval`: take N samples of the same command, round 1 across every host,
     then wait `interval` seconds and do round 2.
-    `sudo=true` as in run_command. `keep=true` leaves the tabs claimed for follow-up."""
+    `sudo=true` as in run_command. `keep=true` leaves the tabs claimed for follow-up.
+    `close_after=true` closes the tab(s) THIS call newly opened after every round; a tab
+    that was reused is never closed, and a tab that never connected is left open for
+    diagnosis."""
     names = [hosts] if isinstance(hosts, str) else list(hosts)
     names = [n for n in (str(x).strip() for x in names) if n]
     if not names:
@@ -1333,6 +1405,7 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     cap = max(20, MAX_LINES // (len(names) * repeat))
 
     blocks, ok, failed, claimed = [], 0, 0, {}
+    opened_tabs: list[dict] = []
     # A host that refused sudo is not asked again in a later round or a repeated name:
     # the password is already known to be wrong, and three tries lock the account.
     sudo_dead: dict[str, str] = {}
@@ -1351,7 +1424,8 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                     blocks.append(f"=== {tag} SKIPPED: {sudo_dead[key]}")
                     continue
                 try:
-                    out, s = await _run_one_host(name, command, timeout, sudo, claimed)
+                    out, s = await _run_one_host(name, command, timeout, sudo, claimed,
+                                                 opened_tabs)
                 except SudoRefused as e:
                     failed += 1
                     blocks.append(f"=== {tag} FAILED: {e}")
@@ -1371,11 +1445,25 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                 with _claims_mutex():
                     if _mine(_read_claim(tid)):
                         _claim_path(tid).unlink(missing_ok=True)
+    close_note = ""
+    if close_after:
+        if opened_tabs:
+            closed, close_errors = await _close_tabs(opened_tabs)
+            close_note = f"; closed {closed} tab(s) newly opened by this call"
+            if close_errors:
+                close_note += "; close failed: " + " / ".join(close_errors)
+        else:
+            close_note = "; close_after: no tab was newly opened, reused tab left open"
     head = f"{len(names)} host(s), {ok} ok, {failed} failed"
     if repeat > 1:
         head += f", {repeat} rounds {interval}s apart"
-    head += "; tabs left claimed" if keep else "; tabs released (they stay open for reuse)"
-    return head + "\n" + "\n".join(blocks)
+    if keep:
+        head += "; tabs left claimed"
+    elif close_after:
+        head += "; tabs released"
+    else:
+        head += "; tabs released (they stay open for reuse)"
+    return head + close_note + "\n" + "\n".join(blocks)
 
 
 # ---------- file transfer ---------------------------------------------------
@@ -1786,6 +1874,41 @@ async def release_terminal(session: str) -> str:
                                "this session; only its owner can release it")
         _claim_path(s["id"]).unlink(missing_ok=True)
     return f"[{s['name']}] released" if c else f"[{s['name']}] was not claimed"
+
+
+@mcp.tool(annotations=EXEC)
+async def close_tab(session: str) -> str:
+    """Close one terminal tab that THIS session opened. Tabs opened by the user or by
+    another MCP session are refused with an explicit error; so is a tab another live
+    session has claimed. Closing also forgets this session's ownership/claim/shell state
+    for the tab, so a later connect_host starts a clean new tab instead of reusing a dead
+    one. A tab that is already gone is an explicit error, never a silent success."""
+    async with Page() as p:
+        s = await _resolve(p, session, strict=True)
+        if not _owns_tab(s):
+            raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this "
+                               "session; refusing to close it")
+        await _close_tab_now(p, s)
+    return f"[{s['name']}] closed tab {s['id'][:8]}"
+
+
+@mcp.tool(annotations=EXEC)
+async def close_all() -> str:
+    """Close every terminal tab THIS session opened, and return how many were closed.
+    Tabs the user opened, tabs another MCP session opened, and own tabs another live
+    session has claimed are never touched; the latter are reported as not closed."""
+    async with Page() as p:
+        if p.windows > 1:
+            raise RuntimeError(_window_warning(p) + " Nothing was closed.")
+        sessions = await p.call("sessions")
+        owned = [s for s in sessions if _owns_tab(s)]
+        if not owned:
+            return "closed 0 tab(s): this session has no open tabs"
+        closed, errors = await _close_tabs(owned, p)
+    out = f"closed {closed} tab(s)"
+    if errors:
+        out += f"; {len(errors)} not closed: " + " / ".join(errors)
+    return out
 
 
 # Where this session's last read of each tab ended: the row, and the text that was on

@@ -110,6 +110,32 @@
     return null;
   };
 
+  // Termius' tab bar is the component that owns the close action; the Redux action needs
+  // the tab PATH ("/tabs/terminals/<uuid>"), not the terminal/session uuid. The props are
+  // the stable public surface here (onCloseTab + onActiveTabChange), so find every fiber
+  // that carries them and try the path on each until the tab really disappears.
+  const findCloseHandlers = () => {
+    const root = document.getElementById('root');
+    const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
+    if (!key) return [];
+    const queue = [root[key]];
+    const seen = new WeakSet();
+    const out = [];
+    for (let visited = 0; queue.length && visited < 60000; visited++) {
+      const f = queue[visited];
+      if (!f || typeof f !== 'object' || seen.has(f)) continue;
+      seen.add(f);
+      try {
+        const p = f.memoizedProps;
+        if (p && typeof p.onCloseTab === 'function'
+            && typeof p.onActiveTabChange === 'function') out.push(f);
+      } catch (e) {}
+      if (f.child) queue.push(f.child);
+      if (f.sibling) queue.push(f.sibling);
+    }
+    return out;
+  };
+
   // ---- SFTP over the tab's EXISTING ssh2 connection ------------------------
   // Opening the subsystem on the same client keeps the tab itself untouched (we close
   // only the SFTP channel, never the client). c.end would close the whole SSH session.
@@ -681,6 +707,54 @@
         await runWithTimeout(c.unlink(remotePath), ms, () => sftpClose(c));
         return true;
       } finally { sftpClose(c); }
+    },
+
+    async closeTab(id) {
+      const st = state();
+      const all = st.terminal && st.terminal.all ? st.terminal.all : {};
+      if (!all[id]) {
+        throw new Error('tab ' + String(id).slice(0, 8) + ' is not open in Termius');
+      }
+      const rawTabs = st.terminal.tabs;
+      const tabs = Array.isArray(rawTabs) ? rawTabs
+        : (rawTabs && typeof rawTabs === 'object' ? Object.values(rawTabs) : []);
+      const matches = tabs.filter(t => t && t.terminalId === id
+        && (t.tabType === undefined || t.tabType === null || t.tabType === 'terminalTab'));
+      if (matches.length === 0) {
+        throw new Error('tab ' + String(id).slice(0, 8) + ' has no tab path in '
+          + 'state.terminal.tabs; Termius may be mid-update');
+      }
+      if (matches.length > 1) {
+        throw new Error('tab ' + String(id).slice(0, 8) + ' has ' + matches.length
+          + ' tab paths; refusing to guess');
+      }
+      const path = matches[0].id;
+      if (!path) throw new Error('the tab path for ' + String(id).slice(0, 8) + ' is empty');
+
+      const handlers = findCloseHandlers();
+      if (!handlers.length) {
+        throw new Error('the Termius tab-bar close callback was not found; nothing was '
+          + 'closed');
+      }
+      let lastErr = null;
+      for (const f of handlers) {
+        try {
+          f.memoizedProps.onCloseTab(path);
+        } catch (e) {
+          lastErr = e;
+          continue;
+        }
+        await new Promise(r => setTimeout(r, 200));
+        const after = state();
+        const stillOpen = !!(after.terminal && after.terminal.all
+          && after.terminal.all[id]);
+        const stillListed = !!(after.terminal && Array.isArray(after.terminal.tabs)
+          && after.terminal.tabs.some(t => t && t.id === path));
+        if (!stillOpen && !stillListed) return { id: id, path: path };
+      }
+      throw new Error('Termius did not close tab ' + String(id).slice(0, 8)
+        + (lastErr ? ': ' + (lastErr.message || lastErr)
+          : ' (onCloseTab returned without removing it)'));
     },
 
     input(id, data) {

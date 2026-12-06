@@ -57,12 +57,13 @@ What that means in practice:
 | Connect | `connect_host` gives the calling session a tab for a **saved** host: it reuses a tab of that host that **this session's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another session opened are never reused implicitly. The tab is claimed for the session, and a new one is probed for its OS, kernel, arch, shell and iproute2 version |
 | Diagnosing a failed connect | The tab's own text is classified: nothing answered, refused port, rejected credentials, host-key prompt waiting, name does not resolve. A tab that printed nothing is reported as packets dropped on the way out |
 | Multi-agent safety | `claim_terminal` / `release_terminal`; one input call per tab at a time; input refused when the tab list is incomplete (multiple windows) |
+| Tab cleanup | `close_tab` closes one tab, `close_all` closes every tab this MCP session opened, and `run_on_host(close_after=true)` closes only the tabs that call itself newly opened. A user's tab or another session's tab is always refused |
 | Output filtering | ANSI stripped, trailing whitespace trimmed, blank runs collapsed, output over 200 lines keeps head and tail with an omitted-lines marker |
 | Wide characters | Soft-wrapped rows are re-joined into logical lines; CJK and emoji are handled (verified with 130 wide characters across several rows) |
 | Background tabs | Tabs are located through Termius' terminal pool, so tabs that are not on screen can be read and typed into (verified by simulation; see SECURITY.md) |
 | Tool annotations | Read tools are marked read-only, `run_command` destructive, so a client can auto-approve only the safe ones |
 
-Not included: opening a local terminal or a new window, connecting to an address that is not a saved host, closing tabs, resizing.
+Not included: opening a local terminal or a new window, connecting to an address that is not a saved host, resizing.
 
 ## Tools
 
@@ -77,16 +78,19 @@ Not included: opening a local terminal or a new window, connecting to an address
 | `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true)` | **execute** | For the saved host whose label equals `host` (case-insensitive): reuse a connected tab of that host that this session's previous `connect_host` opened and that is unclaimed or already yours, and claim it; otherwise open a new tab, wait up to `wait` s (max 120) for the connection and claim it. A tab held by another session is never taken and no duplicate is opened behind it (the call fails and names the holder). Several free tabs are ambiguous and fail. `new_tab=true` always opens a separate tab. `dry_run` opens and claims nothing and reports whether it would reuse or open. A new tab is probed for `os`, `kernel`, `arch`, `shell` and iproute2 version unless `probe=false`; a tab that never connects is classified from its own text |
 | `claim_terminal(session)` | claim | Take exclusive input rights on a tab |
 | `release_terminal(session)` | claim | Give them up (only the owner can) |
+| `close_tab(session)` | **execute** | Close one terminal tab, but only if **this MCP session opened it**. A user tab or another session's tab is refused with an explicit error; so is a tab another live session has claimed. The tab's ownership/claim/shell/dirty state is removed, so a later `connect_host` opens a fresh tab instead of reusing a dead one. An already-closed tab is an explicit error |
+| `close_all()` | **execute** | Close every terminal tab this MCP session opened and return the count. Tabs the user or another session opened are never touched; an own tab claimed by another live session is reported as not closed |
 | `send_text(text, session)` | input | Type text without pressing Enter; rejects newlines |
 | `send_key(key, session)` | input | One control key from a fixed list |
 | `run_command(command, session, timeout=30, sudo=false)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. Works in PowerShell, cmd, POSIX and fish (the tab's shell is identified once, on first use); `sudo=true` runs it as root, with Termius typing its own saved password, on a POSIX shell only |
-| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs claimed |
+| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs claimed. `close_after=true` closes the tab(s) this call newly opened after all rounds; a reused tab is never closed, and a tab that never connected is left open for diagnosis |
 | `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false)` | **execute** | Uploads a multi-line script to a temp file, runs it, removes it, returns output and `exit=N`. A `#!` line is honoured, otherwise `sh`, or `interpreter` names one |
 | `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false)` | **execute** | Streams a file to the host through the tab's existing SSH/SFTP connection. Nothing is typed into the terminal and there is no 256 KB keyboard cap; password-only hosts work because Termius already holds the credentials. The remote size is always checked, and md5 is read back and compared for files up to 64 MB. `mode` chmods it afterwards |
 | `get_file(remote_path, host \| session, max_bytes=256*1024*1024, timeout=60, inline=false, keep=false)` | **execute** | Streams a file from the host through SFTP to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. The remote size is checked against `max_bytes` before the download; the 256 MB default is an accidental-download guard, not an SFTP limit, and can be raised when a larger file is really wanted |
 
-`session` accepts an id prefix, a tab name (host label; `Local Terminal` for local tabs) or an
-address, case-insensitively. Several matches are rejected with the candidates listed. With exactly
+`session` accepts an id prefix, a tab name (host label; `Local Terminal` for local tabs), an
+address, or the `#<local_id>` from `list_hosts`, case-insensitively. Several matches are rejected
+with the candidates listed. With exactly
 one open tab it may be omitted; with several, read tools fall back to the active tab but **input
 tools and claims always require it**.
 
@@ -226,8 +230,9 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    ```
 
    Auto-approve only the read tools. Leave `connect_host`, `claim_terminal`, `release_terminal`,
-   `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`, `put_file`, `get_file`
-   and `reset_shell` on manual approval so a human sees each command before it runs.
+   `close_tab`, `close_all`, `send_text`, `send_key`, `run_command`, `run_on_host`, `run_script`,
+   `put_file`, `get_file` and `reset_shell` on manual approval so a human sees each command before
+   it runs.
 
 3. Open the tabs you want the agent to use in Termius. Prefer a tab of its own over one you are typing in.
 
