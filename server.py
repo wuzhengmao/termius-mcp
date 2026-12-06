@@ -619,15 +619,27 @@ def _session_short_id(raw: str) -> str:
 
 
 def _client_tag() -> tuple[str, str]:
-    """(prefix, short id) for this MCP process. CLAUDECODE wins over DSH_* because DSH
-    launches Claude Code as a child, which inherits both sets of variables."""
+    """(prefix, short id) for this MCP process.
+
+    TERMIUS_CLIENT names the client explicitly and wins. The host that launches this
+    server sets it, which is the only reliable signal when that host scrubs its own
+    session variables from the child - DSH drops every DSH_* variable, so DSH_SESSION_ID
+    never arrives. Without it: CLAUDECODE means a bare Claude Code launch (DSH starts
+    Claude Code as a child, which inherits both sets of variables, so it is checked
+    before DSH_*), and DSH_SESSION_ID is used when the harness does pass it through."""
+    forced = re.sub(r"[^A-Za-z0-9._-]+", "-",
+                    os.environ.get("TERMIUS_CLIENT") or "").strip("-.")
+    short = _session_short_id(
+        os.environ.get("CLAUDE_CODE_SESSION_ID")
+        or os.environ.get("DSH_SESSION_ID")
+        or OWNER["token"])
+    if forced:
+        return forced, short
     if os.environ.get("CLAUDECODE"):
-        return "cc", _session_short_id(
-            os.environ.get("CLAUDE_CODE_SESSION_ID") or OWNER["token"])
-    dsh = os.environ.get("DSH_SESSION_ID")
-    if dsh:
-        return "dsh", _session_short_id(dsh)
-    return "agent", _session_short_id(OWNER["token"])
+        return "cc", short
+    if os.environ.get("DSH_SESSION_ID"):
+        return "dsh", short
+    return "agent", short
 
 
 def _base_tab_title(host: str | None = None) -> str:

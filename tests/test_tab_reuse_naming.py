@@ -41,6 +41,33 @@ def test_client_tag_falls_back_to_agent(monkeypatch):
     assert server._client_tag() == ("agent", server.OWNER["token"][:8])
 
 
+def test_client_tag_honours_an_explicit_client_prefix(monkeypatch):
+    monkeypatch.setenv("TERMIUS_CLIENT", "dsh")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "a53f305c-88c8-4a11-8a8b-9318fdd8511a")
+    assert server._client_tag() == ("dsh", "a53f305c")
+
+
+def test_explicit_client_survives_a_scrubbed_session_environment(monkeypatch):
+    """DSH drops every DSH_* variable from the MCP child, and a bare DSH session exports
+    neither DSH_SESSION_ID nor CLAUDECODE - yet the prefix must still name the tab, so
+    the short id falls back to this process's own token."""
+    monkeypatch.setenv("TERMIUS_CLIENT", "dsh")
+    for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "DSH_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    assert server._client_tag() == ("dsh", server.OWNER["token"][:8])
+    assert server._base_tab_title() == f"dsh-{server.OWNER['token'][:8]}"
+
+
+def test_explicit_client_is_sanitised_and_a_blank_one_is_ignored(monkeypatch):
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("DSH_SESSION_ID", raising=False)
+    monkeypatch.setenv("TERMIUS_CLIENT", " my client!/x ")
+    assert server._client_tag()[0] == "my-client-x"
+    monkeypatch.setenv("TERMIUS_CLIENT", "   ")
+    assert server._client_tag()[0] == "agent"
+
+
 def test_a_host_is_part_of_the_remote_title(monkeypatch):
     monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "a53f305c-88c8-4a11-8a8b-9318fdd8511a")

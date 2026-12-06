@@ -12,6 +12,11 @@
   checked before `DSH_*` because DSH launches Claude Code as a child and both sets are
   present there. Remote tabs include the host: `cc-<short>-192.0.2.10`. Reused tabs are
   never renamed.
+- `TERMIUS_CLIENT` names the client explicitly and takes precedence over every automatic
+  signal, sanitised to `[A-Za-z0-9._-]`. DSH scrubs *every* `DSH_*` variable from the MCP
+  child, so `DSH_SESSION_ID` never reaches the server and tabs were labelled `agent-`
+  instead of `dsh-`; setting `TERMIUS_CLIENT: dsh` in the plugin config fixes that without
+  the harness having to leak its own variables.
 - `rename_tab(session, name)` explicitly renames a tab this session opened; the user's
   tab, another session's tab and an own tab claimed by another live session are refused.
 - `close_tab` / `close_all` remain the end-of-work cleanup; they are no longer needed

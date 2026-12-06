@@ -285,6 +285,25 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 | `TERMIUS_CLAIM_IDLE` | `900` | Seconds without an input call before a claim expires |
 | `TERMIUS_HOSTKEY` | `add` | `connect_host` and a first-time host-key prompt: `add` presses "Add and continue", `once` presses "Continue", `ask` presses nothing. A changed key is never accepted |
 | `TERMIUS_CONNECT_ALLOW` | unset | Comma-separated host labels `connect_host` may open; unset allows every saved host |
+| `TERMIUS_CLIENT` | unset | Prefix this server stamps on the tabs it opens, overriding the automatic one (see [Tab titles](#tab-titles)) |
+
+#### Tab titles
+
+A tab this server opens is named `<prefix>-<short id>`, so the user can tell at a glance
+which agent is typing. The prefix comes from the environment of the MCP process:
+
+1. `TERMIUS_CLIENT`, when the host that launches the server sets it. This is the only
+   dependable signal, because some hosts scrub their own variables from the child: DSH
+   drops **every** `DSH_*` variable, so `DSH_SESSION_ID` never arrives and tabs would
+   otherwise fall back to `agent-`. Its `cordis.patch.yml` sets `TERMIUS_CLIENT: dsh`.
+2. `CLAUDECODE`, meaning a bare Claude Code launch (checked first because DSH starts
+   Claude Code as a child, which inherits both sets of variables).
+3. `DSH_SESSION_ID`, when the harness does pass it through.
+4. Otherwise `agent-`.
+
+The short id is the first eight alphanumerics of the client session id - `session-` is
+stripped first - or of this process's own token when no session id is visible. A remote
+tab appends the host: `dsh-a8e82b1e-192.0.2.10`. A reused tab is never renamed.
 
 ## Tests
 
