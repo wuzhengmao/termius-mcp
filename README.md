@@ -52,7 +52,7 @@ What that means in practice:
 | Shells | The interactive shell is identified per tab at runtime -- POSIX (bash/zsh/sh), PowerShell, cmd or fish -- never from the connection protocol, and the answer is cached. The exit code is read in that shell's own way: `$?` on POSIX, `$LASTEXITCODE`/`$?` on PowerShell, `ERRORLEVEL` on cmd, `$status` on fish. `shell_info` shows the identification; `reset_shell` forgets it and probes again |
 | Several hosts at once | `run_on_host` connects, claims, runs and releases by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
 | Root | `sudo=true` on `run_command`, `run_on_host` and `run_script`: Termius types its own saved password for the host; this server neither reads nor returns it |
-| Files | `put_file` and `get_file` move a file without pasting it into a command line (base64 in chunks, md5 compared on both sides); `run_script` runs a multi-line script with no quoting to escape |
+| Files | `put_file` and `get_file` stream through Termius' own SFTP channel: no terminal output, no 256 KB keyboard cap, and works for password-only hosts because it reuses the SSH connection Termius already holds. `run_script` still uploads its multi-line script through the terminal |
 | Low-level input | `send_text` (no Enter), `send_key` (enter, ctrl-c, ctrl-u, arrows, ...) |
 | Connect | `connect_host` gives the calling session a tab for a **saved** host: it reuses a tab of that host that **this session's** earlier `connect_host` opened (and nobody else has claimed), and opens a new tab of the current window otherwise. Tabs a human or another session opened are never reused implicitly. The tab is claimed for the session, and a new one is probed for its OS, kernel, arch, shell and iproute2 version |
 | Diagnosing a failed connect | The tab's own text is classified: nothing answered, refused port, rejected credentials, host-key prompt waiting, name does not resolve. A tab that printed nothing is reported as packets dropped on the way out |
@@ -82,8 +82,8 @@ Not included: opening a local terminal or a new window, connecting to an address
 | `run_command(command, session, timeout=30, sudo=false)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. Works in PowerShell, cmd, POSIX and fish (the tab's shell is identified once, on first use); `sudo=true` runs it as root, with Termius typing its own saved password, on a POSIX shell only |
 | `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tabs claimed |
 | `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false)` | **execute** | Uploads a multi-line script to a temp file, runs it, removes it, returns output and `exit=N`. A `#!` line is honoured, otherwise `sh`, or `interpreter` names one |
-| `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false)` | **execute** | Writes a file on the host: base64'd here, typed in 1024-character chunks, decoded there, md5 compared on both sides. `mode` chmods it afterwards |
-| `get_file(remote_path, host \| session, max_bytes=65536, timeout=60, inline=false, keep=false)` | **execute** | Copies a file to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. Anything over `max_bytes` is refused |
+| `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false)` | **execute** | Streams a file to the host through the tab's existing SSH/SFTP connection. Nothing is typed into the terminal and there is no 256 KB keyboard cap; password-only hosts work because Termius already holds the credentials. The remote size is always checked, and md5 is read back and compared for files up to 64 MB. `mode` chmods it afterwards |
+| `get_file(remote_path, host \| session, max_bytes=65536, timeout=60, inline=false, keep=false)` | **execute** | Streams a file from the host through SFTP to this machine (`TERMIUS_FILE_DIR`, 0600) and returns its path, size and md5; `inline=true` also returns small text. The size is checked against `max_bytes` before the download |
 
 `session` accepts an id prefix, a tab name (host label; `Local Terminal` for local tabs) or an
 address, case-insensitively. Several matches are rejected with the candidates listed. With exactly
@@ -282,3 +282,25 @@ the app's Redux store and finds each terminal through Termius' mediator pool
 (`singletons.mediatorPool.mediatorMap`, keyed by session id, present whether or not the tab is on
 screen), falling back to scanning mounted `.xterm` elements. It reads with `buffer.active.getLine()`
 and types with `terminal.input()`; neither needs the tab to be visible.
+
+### Why file transfer opens no second connection
+
+`put_file` and `get_file` do not start their own SSH client and do not go through the terminal.
+Termius' connection object exposes `sftp()` and `shell()` as siblings on the same `ssh2` client, so
+the SFTP subsystem is opened as a new channel on the connection the tab is already holding. Three
+things follow from that, and they are the reason the implementation looks the way it does:
+
+- **Credentials are never touched.** The session is already authenticated; the SFTP channel inherits
+  it. That is what makes `put_file` work on the 59 saved hosts that only have a password — a local
+  `scp` cannot use those, and this server never reads or returns a password.
+- **The terminal stays silent.** A separate channel means no bytes pass through the shell, so a
+  5 MB upload produces exactly the same screen as a 5-byte one. `run_script` is the exception: its
+  script still goes in through the terminal and keeps the 256 KB cap.
+- **The connection has to be alive.** The channel lives on the tab's connection, so the tab must
+  still be connected; the bridge checks that the connection is in the SSH client pool and refuses a
+  local terminal rather than failing obscurely.
+
+The bridge closes only the SFTP channel (`c.fs.close()`) and never the client (`c.end()` would drop
+the tab's SSH session). File bytes do not travel over CDP either: `content` is written to a
+`0600` staging file and the renderer is given a path, so the DevTools channel only carries paths,
+sizes and md5s.

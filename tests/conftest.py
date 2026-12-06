@@ -1,6 +1,7 @@
 """Shared fixtures: an isolated lock directory, and a fake Termius that stands in for
 the CDP bridge so the tools can be exercised without Termius running."""
 import asyncio
+import hashlib
 import os
 import re
 import shlex
@@ -180,6 +181,12 @@ class FakeBridge:
         self.windows = windows
         self.active = terms[0].id
         self.password = self.PASSWORD
+        # SFTP is a separate channel from the terminal: these tests call it through the
+        # bridge and assert that nothing was typed into the tab.
+        self.sftp_calls = []
+        self.sftp_put_md5 = None       # override for corruption tests
+        self.sftp_get_md5 = None
+        self.sftp_disabled = False
         # The existing end-to-end tests describe a tab whose shell was already identified
         # (what a reused tab looks like). Seeding the cache keeps their `sent` / `ran`
         # assertions about the caller's command only; test_shell_detection.py clears it
@@ -233,6 +240,70 @@ class FakeBridge:
 
     def _input(self, tid, data):
         self.terms[tid].input(data)
+        return True
+
+    # ---- SFTP ---------------------------------------------------------------
+    # The fake "remote host" is this machine's filesystem, so a test can use a tmp_path
+    # as the remote path. Nothing here goes through the terminal.
+    def _sftp_check(self, tid):
+        if self.sftp_disabled:
+            raise RuntimeError("SFTP subsystem is not available")
+        t = self.terms[tid]
+        if t.protocol != "ssh":
+            raise RuntimeError(f"SFTP needs an SSH tab; this tab is {t.protocol}")
+
+    def _sftpStat(self, tid, remote_path, timeout):
+        self._sftp_check(tid)
+        self.sftp_calls.append(("stat", remote_path))
+        p = Path(remote_path)
+        if not p.exists():
+            raise RuntimeError(f"no such file: {remote_path}")
+        st = p.stat()
+        return {"size": st.st_size, "mode": st.st_mode & 0o777}
+
+    def _sftpPut(self, tid, local_path, remote_path, mode, expected_size, timeout):
+        self._sftp_check(tid)
+        self.sftp_calls.append(("put", remote_path))
+        data = Path(local_path).read_bytes()
+        if expected_size is not None and len(data) != expected_size:
+            raise RuntimeError(f"local file is {len(data)} bytes, expected {expected_size}")
+        dst = Path(remote_path)
+        existed = dst.exists()
+        try:
+            dst.write_bytes(data)
+        except OSError as e:
+            raise RuntimeError(str(e)) from None
+        if mode is not None:
+            os.chmod(dst, mode)
+        elif not existed:
+            # The real SFTP write stream opens a new file 0600; a pre-existing file keeps
+            # its mode (the same rule the old umask-077 terminal path had).
+            os.chmod(dst, 0o600)
+        md5 = self.sftp_put_md5 or hashlib.md5(data).hexdigest()
+        return {"size": len(data), "md5": md5}
+
+    def _sftpGet(self, tid, remote_path, local_path, expected_size, max_bytes, timeout):
+        self._sftp_check(tid)
+        self.sftp_calls.append(("get", remote_path))
+        src = Path(remote_path)
+        if not src.exists():
+            raise RuntimeError(f"no such file: {remote_path}")
+        full = src.read_bytes()
+        if max_bytes is not None and len(full) > max_bytes:
+            raise RuntimeError(f"remote file is {len(full)} bytes, over max_bytes={max_bytes}")
+        want = len(full) if expected_size is None else expected_size
+        if len(full) < want:
+            raise RuntimeError(f"remote file shrank from {want} to {len(full)} bytes")
+        data = full[:want]                  # first-n semantics for a growing log
+        Path(local_path).write_bytes(data)
+        os.chmod(local_path, 0o600)
+        md5 = self.sftp_get_md5 or hashlib.md5(data).hexdigest()
+        return {"size": len(data), "md5": md5, "remote_size": len(full)}
+
+    def _sftpUnlink(self, tid, remote_path, timeout):
+        self._sftp_check(tid)
+        self.sftp_calls.append(("unlink", remote_path))
+        Path(remote_path).unlink(missing_ok=True)
         return True
 
     def _typeHostPassword(self, tid):

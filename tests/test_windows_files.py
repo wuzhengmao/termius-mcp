@@ -92,13 +92,16 @@ def test_put_file_round_trips_quotes_and_non_ascii(sh, tmp_path):
 
 
 @needs_sh
-def test_put_file_chunks_a_payload_larger_than_one_typed_line(sh, tmp_path):
+def test_put_file_streams_a_payload_larger_than_one_typed_line(sh, tmp_path):
+    """The old terminal path was capped at 256 KB and typed the payload in chunks. SFTP
+    has neither property: the bytes go through the tab's SSH connection, so nothing is
+    typed and a payload over the old cap still arrives intact."""
     dst = tmp_path / "big.txt"
-    body = "x" * (server.XFER_CHUNK * 3)
+    body = "x" * (server.XFER_MAX + 1)
     run(server.put_file(str(dst), content=body, session=TAB, timeout=30))
     assert dst.read_text(encoding="utf-8") == body
-    typed = [c for c in term(sh).ran if "printf '%s'" in c]
-    assert len(typed) >= 4
+    assert term(sh).sent == []                  # no terminal input at all
+    assert ("put", str(dst)) in sh.sftp_calls
 
 
 # ---- get_file ---------------------------------------------------------------

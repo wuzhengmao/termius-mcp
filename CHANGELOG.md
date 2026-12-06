@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.6.0 - 2026-12-06
+
+### Added
+- `put_file` and `get_file` now stream through Termius' own SFTP subsystem, on the SSH
+  connection the tab already holds. Nothing is typed into the terminal, so a large transfer
+  produces no terminal output; the old 256 KB keyboard cap is gone. Password-only hosts work
+  because Termius has the credentials (verified with #86 as `daoshu`), and no second SSH
+  connection or local `scp` is involved. The remote size is always checked; md5 is read back
+  and compared for files up to 64 MB. `get_file` still checks `max_bytes` before downloading.
+  The bridge exposes `sftpStat` / `sftpPut` / `sftpGet` / `sftpUnlink`; the SFTP channel is
+  closed without closing the terminal's SSH client.
+- `get_file` keeps the first-N-bytes behaviour for a log that grows between the size check
+  and the read, and the tests now cover a growing file through SFTP.
+
+### Fixed
+- `put_file` / `get_file` / `run_script` opened a new tab on every call for the 74 saved
+  hosts whose label is empty. `_resolve_ref` now treats a saved host's `local_id` as a
+  reusable identity, and `_reuse_tab` uses the same `_session_is_for` rule as `run_on_host`
+  (local_id first, then label, then address).
+- A failed `run_script` upload no longer masks the original "marker never came back" error
+  with the dirty-tab error from its best-effort cleanup.
+
+`run_script` still uploads its script through the terminal and keeps the 256 KB cap; only
+`put_file`/`get_file` use SFTP.
+
 ## 0.5.0 - 2026-12-06
 
 ### Added

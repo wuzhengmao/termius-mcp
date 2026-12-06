@@ -1,9 +1,6 @@
-"""put_file / get_file / run_script, against a tab whose commands really run in /bin/sh.
-
-The "remote host" here is this machine, so these exercise the actual command strings
-the server types -- base64 spellings, the md5 fallback, wc -c, the marker framing --
-not a model of a shell that could agree with a bug.
-"""
+"""put_file / get_file go through the bridge's SFTP channel; run_script still uploads
+through the terminal with /bin/sh. The fake "remote host" for SFTP is this machine's
+filesystem, and every transfer test checks that nothing was typed into the tab."""
 import hashlib
 import os
 import re
@@ -13,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import server
-from conftest import FakeBridge, ShellTerm, run
+from conftest import FakeBridge, FakeTerm, ShellTerm, run
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32",
@@ -47,6 +44,8 @@ def test_put_file_writes_the_bytes_and_verifies_md5_on_both_sides(sh, tmp_path):
     assert dst.read_text() == body
     assert hashlib.md5(body.encode()).hexdigest() in out and "verified" in out
     assert f"{len(body.encode())} bytes" in out
+    assert term(sh).sent == []                  # SFTP, not the terminal
+    assert ("put", str(dst)) in sh.sftp_calls
 
 
 def test_put_file_handles_the_quoting_that_breaks_hand_written_heredocs(sh, tmp_path):
@@ -57,15 +56,16 @@ def test_put_file_handles_the_quoting_that_breaks_hand_written_heredocs(sh, tmp_
             "# 中文註解與 emoji 🙂\n")
     run(server.put_file(str(dst), content=body, session=TAB, timeout=10))
     assert dst.read_text() == body              # byte for byte, no escaping by the caller
+    assert term(sh).sent == []
 
 
-def test_put_file_chunks_a_payload_larger_than_one_typed_line(sh, tmp_path):
+def test_put_file_streams_a_payload_over_the_old_256kb_cap(sh, tmp_path):
     dst = tmp_path / "big.txt"
-    body = "x" * (server.XFER_CHUNK * 3)
-    run(server.put_file(str(dst), content=body, session=TAB, timeout=20))
+    body = "x" * (server.XFER_MAX + 1)
+    out = run(server.put_file(str(dst), content=body, session=TAB, timeout=20))
     assert dst.read_text() == body
-    typed = [c for c in term(sh).ran if "printf '%s'" in c]
-    assert len(typed) >= 4 and sum(c.count(">>") for c in typed) == len(typed) - 1
+    assert "bytes" in out and "md5" in out
+    assert term(sh).sent == []                  # the old path typed 256 chunks; this types none
 
 
 def test_put_file_can_read_from_a_local_file_and_set_a_mode(sh, tmp_path):
@@ -76,21 +76,12 @@ def test_put_file_can_read_from_a_local_file_and_set_a_mode(sh, tmp_path):
                               mode="755", timeout=10))
     assert dst.read_text() == src.read_text() and "mode 755" in out
     assert oct(os.stat(dst).st_mode)[-3:] == "755"
+    assert term(sh).sent == []
 
 
-def test_put_file_removes_its_staging_file(sh, tmp_path):
+def test_put_file_removes_its_local_staging_file(sh, tmp_path):
     run(server.put_file(str(tmp_path / "f"), content="x", session=TAB, timeout=10))
-    staged = [c for c in term(sh).ran if c.startswith("rm -f")]
-    assert len(staged) == 1
-    path = staged[0].split()[-1].strip("'")
-    assert not os.path.exists(path)
-
-
-def test_put_file_refuses_a_payload_over_the_cap_before_typing_anything(sh, tmp_path):
-    with pytest.raises(ValueError, match="over the"):
-        run(server.put_file(str(tmp_path / "f"), content="x" * (server.XFER_MAX + 1),
-                            session=TAB, timeout=10))
-    assert term(sh).ran == []
+    assert not list((tmp_path / "down").glob(".kcstage-*"))
 
 
 def test_put_file_wants_exactly_one_source(sh, tmp_path):
@@ -101,11 +92,34 @@ def test_put_file_wants_exactly_one_source(sh, tmp_path):
                             session=TAB))
 
 
-def test_a_corrupted_arrival_is_reported_not_called_verified(sh, tmp_path, monkeypatch):
-    """Mutation-style: if the host's md5 does not match, say so instead of 'verified'."""
-    monkeypatch.setattr(server, "MD5", "printf '%s\\n' deadbeef")
+def test_a_corrupted_arrival_is_reported_not_called_verified(sh, tmp_path):
+    """The renderer's read-back md5 is compared with the local one; a mismatch must
+    fail, not say 'verified'."""
+    sh.sftp_put_md5 = "deadbeef"
     with pytest.raises(RuntimeError, match="arrived corrupted"):
         run(server.put_file(str(tmp_path / "f"), content="x", session=TAB, timeout=10))
+
+
+def test_a_remote_size_mismatch_is_reported(sh, tmp_path, monkeypatch):
+    real = sh._sftpPut
+
+    def short(tid, local, remote, mode, expected, timeout):
+        got = real(tid, local, remote, mode, expected, timeout)
+        return {**got, "size": got["size"] - 1}
+    monkeypatch.setattr(sh, "_sftpPut", short)
+    with pytest.raises(RuntimeError, match="bytes on the host"):
+        run(server.put_file(str(tmp_path / "f"), content="payload", session=TAB, timeout=10))
+
+
+def test_sftp_is_refused_on_a_local_tab(monkeypatch, lockdir, tmp_path):
+    term = FakeTerm(TAB, name="Local Terminal", protocol="local")
+    b = FakeBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: b)
+    monkeypatch.setattr(server, "XFER_DIR", tmp_path / "down")
+    server._write_claim(TAB)
+    with pytest.raises(RuntimeError, match="SFTP needs an SSH tab"):
+        run(server.put_file(str(tmp_path / "f"), content="x", session=TAB, timeout=10))
+    assert term.sent == []
 
 
 # ---- get_file ---------------------------------------------------------------
@@ -120,6 +134,8 @@ def test_get_file_returns_a_local_path_not_the_contents(sh, tmp_path):
     assert "line 399" not in out                    # the file did not land in the output
     assert hashlib.md5(body.encode()).hexdigest() in out
     assert oct(os.stat(local).st_mode)[-3:] == "600"
+    assert term(sh).sent == []                      # SFTP, not the terminal
+    assert ("get", str(src)) in sh.sftp_calls
 
 
 def test_get_file_can_inline_a_small_text_file(sh, tmp_path):
@@ -127,6 +143,7 @@ def test_get_file_can_inline_a_small_text_file(sh, tmp_path):
     src.write_text("just this\n")
     out = run(server.get_file(str(src), session=TAB, inline=True, timeout=10))
     assert "just this" in out
+    assert term(sh).sent == []
 
 
 def test_get_file_round_trips_bytes_that_are_not_text(sh, tmp_path):
@@ -144,81 +161,65 @@ def test_get_file_refuses_a_file_over_max_bytes_without_reading_it(sh, tmp_path)
     src.write_text("y" * 5000)
     with pytest.raises(ValueError, match="over max_bytes"):
         run(server.get_file(str(src), session=TAB, max_bytes=1000, timeout=10))
-    assert not any(c.startswith("printf 'kcb64") for c in term(sh).ran)
+    assert ("get", str(src)) not in sh.sftp_calls    # only the stat happened
 
 
 def test_get_file_rejects_a_truncated_read_instead_of_returning_part(sh, tmp_path,
                                                                     monkeypatch):
-    """A payload that scrolled out of the terminal buffer would decode cleanly and be
-    short -- silently half a file is worse than an error."""
     src = tmp_path / "log"
     src.write_text("\n".join(f"line {i}" for i in range(300)))
-    # truncate the FILE, not the base64: GNU base64 wraps at 76 columns and BSD does not,
-    # so cutting the encoded stream would mean something different on each platform
-    monkeypatch.setattr(server, "B64_READ",
-                        "printf '{start}\\n'; {read} | head -c 40; printf '\\n{end}\\n'")
+
+    def truncate(tid, remote, local, expected, max_bytes, timeout):
+        data = Path(remote).read_bytes()[:3]
+        Path(local).write_bytes(data)
+        os.chmod(local, 0o600)
+        return {"size": len(data), "md5": hashlib.md5(data).hexdigest(),
+                "remote_size": len(data)}
+    monkeypatch.setattr(sh, "_sftpGet", truncate)
     with pytest.raises(RuntimeError, match="came back; treat this as a failed read"):
         run(server.get_file(str(src), session=TAB, max_bytes=100_000, timeout=20))
 
 
-def test_get_file_compares_md5_not_just_the_length(sh, tmp_path, monkeypatch):
-    """base64 is decoded with validate=False, so a character the terminal mangled is
-    dropped silently. A corruption that keeps the length has to be caught by a checksum,
-    which is what put_file already does."""
+def test_get_file_compares_md5_not_just_the_length(sh, tmp_path):
     src = tmp_path / "same-length"
     src.write_bytes(b"A" * 64)
-    monkeypatch.setattr(server, "B64_READ",                    # 64 B's instead of 64 A's
-                        "printf '{start}\\n'; printf 'B%.0s' $(seq 64) | base64; "
-                        "printf '{end}\\n'")
-    with pytest.raises(RuntimeError, match="does not match the host"):
+    sh.sftp_get_md5 = "deadbeef"
+    with pytest.raises(RuntimeError, match="does not match the renderer"):
         run(server.get_file(str(src), session=TAB, max_bytes=1000, timeout=20))
 
 
-def test_get_file_checksums_the_first_n_bytes_so_a_growing_log_still_works(sh, tmp_path):
-    """A log is appended to between the size and the read. Only the first n bytes are
-    ever read or checksummed, so the bytes that arrived later cannot fail the transfer."""
+def test_get_file_reads_the_first_n_bytes_so_a_growing_log_still_works(sh, tmp_path):
+    """A log can be appended to between the stat and the read. The download is limited to
+    the size that was stat'ed, so the later bytes cannot fail the transfer."""
     src = tmp_path / "live.log"
     src.write_text("first\n")
-    t = term(sh)
-    orig = t._submit
+    real = sh._sftpStat
 
-    def grow(typed):
-        if "wc -c" in typed:
-            orig(typed)
-            with src.open("a") as f:
-                f.write("appended after the size was taken\n")
-            return
-        orig(typed)
-    t._submit = grow
+    def grow(tid, path, timeout):
+        got = real(tid, path, timeout)
+        with open(path, "a") as f:
+            f.write("appended after the size was taken\n")
+        return got
+    sh._sftpStat = grow
     out = run(server.get_file(str(src), session=TAB, max_bytes=1000, timeout=20))
-    assert "6 bytes" in out                                    # only "first\n" came back
+    assert "6 bytes" in out
+    local = out.split(" -> ")[1].split(" (")[0]
+    assert Path(local).read_text() == "first\n"
+
+
+def test_get_file_reports_a_missing_file_clearly(sh, tmp_path):
+    with pytest.raises(RuntimeError, match="could not read the size"):
+        run(server.get_file(str(tmp_path / "nope"), session=TAB, timeout=10))
 
 
 # ---- modes and leftovers ----------------------------------------------------
 
 def test_a_file_is_created_unreadable_to_other_accounts(sh, tmp_path):
-    """The payload may be a key or a config. The host's default umask is usually 022, so
-    the write has to narrow it; a `mode` the caller asked for is applied after."""
+    """The payload may be a key or a config. The SFTP write opens it 0600 by default; a
+    `mode` the caller asked for is applied afterwards."""
     dst = tmp_path / "secret.conf"
     run(server.put_file(str(dst), content="token=abc\n", session=TAB, timeout=10))
     assert oct(dst.stat().st_mode & 0o777) == oct(0o600)
-
-
-def test_the_staging_file_is_not_readable_by_other_accounts_either(sh, tmp_path):
-    """The base64 staging file in /tmp holds the whole payload while the transfer runs."""
-    t = term(sh)
-    modes = []
-    orig = t._submit
-
-    def watch(typed):
-        orig(typed)
-        for m in re.findall(r"/tmp/\.kc-[0-9a-f]+\.b64", typed):
-            if Path(m).exists():
-                modes.append(oct(Path(m).stat().st_mode & 0o777))
-    t._submit = watch
-    run(server.put_file(str(tmp_path / "x"), content="payload here", session=TAB,
-                        timeout=10))
-    assert modes and set(modes) == {oct(0o600)}
 
 
 def test_an_explicit_mode_still_wins(sh, tmp_path):
@@ -245,19 +246,19 @@ def test_a_tab_that_never_connects_does_not_keep_this_calls_claim(sh, tmp_path,
     assert server._read_claim(tab["id"]) is None
 
 
-def _staged(b, suffix):
-    """The temp paths this call actually used, read back out of the commands it typed --
-    globbing /tmp would also find what an earlier run left there."""
-    return {m for c in b.terms[TAB].ran
-            for m in re.findall(r"/tmp/\.kc-[0-9a-f]+" + re.escape(suffix), c)}
-
-
-def test_a_failed_decode_leaves_no_payload_behind_on_the_host(sh, tmp_path, monkeypatch):
+def test_a_failed_decode_leaves_no_payload_behind_on_the_host(sh, monkeypatch):
     monkeypatch.setattr(server, "B64_DEC", "false")
     with pytest.raises(RuntimeError, match="decoding on the host failed"):
-        run(server.put_file(str(tmp_path / "x"), content="payload", session=TAB, timeout=10))
-    staged = _staged(sh, ".b64")
+        run(server.run_script(script="#!/bin/sh\necho hi\n", session=TAB, timeout=10))
+    staged = _staged(sh, ".sh")
     assert staged and not [f for f in staged if Path(f).exists()]
+
+
+def _staged(b, suffix):
+    """The temp paths this run_script call actually used, read back out of the commands
+    it typed -- globbing /tmp would also find what an earlier run left there."""
+    return {m for c in b.terms[TAB].ran
+            for m in re.findall(r"/tmp/\.kc-[0-9a-f]+" + re.escape(suffix), c)}
 
 
 def test_a_script_that_could_not_be_uploaded_is_not_left_on_the_host(sh, monkeypatch):
@@ -268,13 +269,12 @@ def test_a_script_that_could_not_be_uploaded_is_not_left_on_the_host(sh, monkeyp
     assert scripts and not [f for f in scripts if Path(f).exists()]
 
 
-def test_a_step_whose_marker_never_came_back_is_a_failure_not_a_pass(sh, tmp_path,
-                                                                     monkeypatch):
+def test_a_step_whose_marker_never_came_back_is_a_failure_not_a_pass(sh, monkeypatch):
     """Without a code there is no evidence the step worked, and "md5 verified on both
     sides" would be a claim about nothing."""
-    monkeypatch.setattr(server, "_rc_suffix", lambda mark: "")   # no marker is ever asked for
+    monkeypatch.setattr(server, "_rc_suffix", lambda mark: "")
     with pytest.raises(RuntimeError, match="none came back"):
-        run(server.put_file(str(tmp_path / "f"), content="x", session=TAB, timeout=10))
+        run(server.run_script(script="#!/bin/sh\necho hi\n", session=TAB, timeout=10))
 
 
 def test_a_step_that_is_done_but_carries_no_code_is_a_failure(sh, monkeypatch):
@@ -345,26 +345,21 @@ def test_the_md5_branch_is_really_chosen_by_what_the_host_has(tmp_path):
 
 def test_the_base64_decode_falls_back_to_the_bsd_spelling(sh, tmp_path, monkeypatch):
     """GNU decodes with -d, BSD with -D. The `||` fallback is the only thing that makes
-    the same command work on both, and nothing exercised it on a host that has -d."""
+    the same command work on both, and nothing exercised it on a host that has -d.
+    run_script still uses this terminal upload path."""
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     real = "/usr/bin/base64"
     (fake_bin / "base64").write_text(
         '#!/bin/sh\n'
         'if [ "$1" = "-d" ]; then echo "base64: illegal option -- d" >&2; exit 1; fi\n'
+        'if [ "$1" = "-D" ]; then shift; exec /usr/bin/base64 -d "$@"; fi\n'
         f'exec {real} "$@"\n')
     os.chmod(fake_bin / "base64", 0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
-    dst = tmp_path / "viaD.txt"
-    body = "decoded by the BSD spelling\n"
-    run(server.put_file(str(dst), content=body, session=TAB, timeout=20))
-    assert dst.read_text() == body
+    out = run(server.run_script(script="#!/bin/sh\necho hi\n", session=TAB, timeout=20))
+    assert "hi" in out
     assert any("-D" in c for c in term(sh).ran)
-
-
-def test_get_file_reports_a_missing_file_clearly(sh, tmp_path):
-    with pytest.raises(RuntimeError, match="could not read the size|sizing"):
-        run(server.get_file(str(tmp_path / "nope"), session=TAB, timeout=10))
 
 
 # ---- run_script -------------------------------------------------------------
@@ -422,10 +417,9 @@ def sh2(monkeypatch, lockdir, tmp_path):
     return b
 
 
-def test_a_two_line_prompt_does_not_reach_the_transfer_as_data(sh2, tmp_path):
-    """The row above the cursor is still prompt. Read back as data it became the host's
-    md5 in put_file and the file size in get_file, so both reported failure on a file
-    that was perfectly fine."""
+def test_a_two_line_prompt_does_not_reach_sftp_data(sh2, tmp_path):
+    """SFTP never reads the screen, so a framed prompt cannot become file data (the old
+    terminal reader had to strip the prompt row by hand)."""
     dst = tmp_path / "framed.txt"
     body = "written under a framed prompt\n"
     out = run(server.put_file(str(dst), content=body, session=TAB, timeout=20))

@@ -313,10 +313,10 @@ def test_the_shell_cache_is_swept_with_a_gone_tab(monkeypatch, lockdir, fast):
     assert server._read_shell(term.id) is None
 
 
-def test_sudo_and_file_transfer_refuse_a_non_posix_shell(monkeypatch, lockdir, fast):
+def test_sudo_and_run_script_refuse_a_non_posix_shell(monkeypatch, lockdir, fast):
     term = make("powershell", monkeypatch, lockdir, fast)
     with pytest.raises(ValueError, match="only supported on a POSIX shell"):
         run(server.run_command("Get-Location", TAB, timeout=5, sudo=True))
-    with pytest.raises(ValueError, match="need a POSIX shell"):
-        run(server.put_file("C:\\x", content="x", session=TAB, timeout=5))
+    with pytest.raises(ValueError, match="needs a POSIX shell"):
+        run(server.run_script(script="echo hi\n", session=TAB, timeout=5))
     assert term.probes == 1                 # identified once, then refused before typing

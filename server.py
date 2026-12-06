@@ -23,10 +23,10 @@ import json
 import math
 import os
 import base64
-import binascii
 import re
 import shlex
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -162,6 +162,12 @@ Output costs
   when polling.
 - run_script and put_file take multi-line text as-is: do not fold a script into one
   command line or base64 it yourself.
+
+Files
+- put_file and get_file stream over the tab's existing SSH/SFTP connection: nothing is
+  typed into the terminal and there is no 256 KB cap. Password-only hosts work because
+  Termius already holds the credentials. run_script still uploads its script through the
+  terminal.
 
 Shells
 - Each tab's interactive shell is identified at runtime, once, and cached: PowerShell,
@@ -778,8 +784,10 @@ async def _resolve_ref(p: Page, ref: str) -> tuple[dict, bool]:
     """(saved host, may_reuse) for a label, an address, or '#<local_id>'.
 
     The order is fixed: id, then an exact case-insensitive label that is unique, then an
-    exact address. may_reuse is true only for a non-empty, unique label: that is the only
-    case where a tab can be recognised by the name Termius gives its session."""
+    exact address. may_reuse is true whenever the resolved saved host has its own
+    local_id -- that is the exact identity `_session_is_for` matches on, and it works for
+    the many hosts whose label is empty. Only a record without a local_id falls back to a
+    unique non-empty label."""
     want_id = _host_id(ref)
     hosts = await p.call("hosts")
     if want_id is not None:
@@ -812,8 +820,12 @@ async def _resolve_ref(p: Page, ref: str) -> tuple[dict, bool]:
                                    f"{cands}; pass the #<local_id> of the one you mean")
             target = by_addr[0]
     label = str(target.get("label") or "").strip()
-    unique = bool(label) and sum(
-        1 for h in hosts if str(h.get("label") or "").strip().lower() == label.lower()) == 1
+    # local_id is the exact saved-host identity. It is present for every real vault entry,
+    # including the label-less ones that used to open a new tab on every transfer.
+    unique = target.get("local_id") is not None or (
+        bool(label) and sum(
+            1 for h in hosts
+            if str(h.get("label") or "").strip().lower() == label.lower()) == 1)
     return target, unique
 
 
@@ -859,8 +871,9 @@ async def _connect_lock():
         os.close(fd)
 
 
-def _reuse_tab(sessions: list[dict], want: str, label: str, claim: bool) -> dict | None:
-    """(a connected tab of host `want` this session opened and may use, whether THIS call
+def _reuse_tab(sessions: list[dict], target: dict, label: str,
+               claim: bool) -> dict | None:
+    """(a connected tab of `target` this session opened and may use, whether THIS call
     created its claim), claimed if `claim`. Own claim first, then an unclaimed one.
     (None, False) = no tab of that host at all (open one). Raises when tabs exist but
     cannot be used safely, so the caller never opens a duplicate behind another session's
@@ -868,7 +881,14 @@ def _reuse_tab(sessions: list[dict], want: str, label: str, claim: bool) -> dict
     not this call's to give away."""
     # Only tabs THIS session opened through connect_host. A tab a human opened, or one another
     # session opened, is never taken implicitly (claim_terminal does that, explicitly).
-    tabs = [s for s in sessions if (s["host"] or "").lower() == want and s["connected"]
+    # Match with _session_is_for, the same identity rule run_on_host uses: host_local_id
+    # first, then label, then address. Matching on the label alone never found the 74
+    # hosts whose label is empty, so every transfer opened a new tab.
+    want = (label or "").strip().lower()
+    name = (label or "").strip() or str(target.get("address") or "") \
+        or f"#{target.get('local_id')}"
+    tabs = [s for s in sessions
+            if s["connected"] and _session_is_for(s, target, want)
             and (_read_opened(s["id"]) or {}).get("token") == OWNER["token"]]
     if not tabs:
         return None, False
@@ -885,11 +905,11 @@ def _reuse_tab(sessions: list[dict], want: str, label: str, claim: bool) -> dict
             return t, not held
         if len(pick) > 1:
             ids = ", ".join(t["id"][:8] for t in pick)
-            raise RuntimeError(f"{len(pick)} tabs of {label} are available ({ids}); nothing was "
-                               "opened or claimed. Pick one with claim_terminal, or pass "
-                               "new_tab=true.")
+            raise RuntimeError(f"{len(pick)} tabs of {name} are available ({ids}); nothing "
+                               "was opened or claimed. Pick one with claim_terminal, or "
+                               "pass new_tab=true.")
         held = "; ".join(f"{t['id'][:8]} by {_describe(claims[t['id']])}" for t in tabs)
-        raise RuntimeError(f"every connected tab of {label} is claimed by another session "
+        raise RuntimeError(f"every connected tab of {name} is claimed by another session "
                            f"({held}); nothing was opened. Wait for release, or pass "
                            "new_tab=true to open a separate tab.")
 
@@ -1141,7 +1161,7 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                     reuse, new_claim = await _pick_own_tab(
                         p, existing, target, res["label"], wait, claim=not dry_run)
                 elif reuse_ok:
-                    reuse, new_claim = _reuse_tab(existing, want, res["label"],
+                    reuse, new_claim = _reuse_tab(existing, target, res["label"],
                                                   claim=not dry_run)
                 if reuse:
                     return {"kind": "dry-reuse" if dry_run else "reused", "s": reuse,
@@ -1359,14 +1379,11 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
 
 
 # ---------- file transfer ---------------------------------------------------
-# There is no transport here, only a keyboard: bytes are base64'd on this side, typed
-# in chunks, and decoded on the far side. That removes the two things that actually go
-# wrong when a caller does it by hand -- quoting a heredoc through nested shells, and
-# base64'ing the payload itself into the conversation -- but it is still typing, so the
-# size is capped and every transfer is checked with md5 rather than assumed.
+# run_script still uploads its script through the terminal (it then runs it with the
+# shell's own interpreter), so that path keeps the keyboard-sized cap. put_file/get_file
+# go through Termius' SFTP channel and are not capped by this.
 XFER_MAX = 256 * 1024
 XFER_CHUNK = 1024
-B64_START, B64_END = "kcb64-start", "kcb64-end"
 XFER_DIR = Path(os.environ.get("TERMIUS_FILE_DIR", _DEFAULT_FILE_DIR))
 # BSD base64 has no positional file argument and spells decode -D; GNU uses -d. Reading
 # from stdin and trying both spellings covers Linux, macOS and the old userlands.
@@ -1376,11 +1393,6 @@ B64_DEC = "base64 -d < {src} > {dst} 2>/dev/null || base64 -D < {src} > {dst}"
 # never run -- a verified-looking transfer with no checksum behind it.
 MD5 = ("if command -v md5sum >/dev/null 2>&1; then md5sum < {src} | cut -d' ' -f1; "
        "else md5 -q {src}; fi")
-# The same, reading stdin: both tools digest stdin when given no file, which is how the
-# first N bytes of a file that is still being appended to can be checksummed.
-MD5_STDIN = ("if command -v md5sum >/dev/null 2>&1; then md5sum | cut -d' ' -f1; "
-             "else md5 -q; fi")
-B64_READ = "printf '{start}\\n'; {read}; printf '{end}\\n'"
 
 
 def _one_line(value: str | None, what: str) -> str | None:
@@ -1428,11 +1440,12 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
 
 
 async def _require_posix(p: Page, s: dict) -> dict:
-    """File transfer and run_script are built from POSIX tools (base64, wc, md5sum, sh).
-    Refusing early on anything else is clearer than a chain of "command not recognized"."""
+    """run_script still uploads through the terminal and runs the file with the host's
+    shell, so it is built on POSIX tools (base64, md5sum, sh). Refusing early on anything
+    else is clearer than a chain of "command not recognized"."""
     shell = await _ensure_shell(p, s)
     if shell.get("kind") != "posix":
-        raise ValueError(f"file transfer and run_script need a POSIX shell; this tab is "
+        raise ValueError(f"run_script needs a POSIX shell; this tab is "
                          f"{_shell_name(shell)}. Use run_command for one command line, or "
                          "connect to a POSIX host.")
     return shell
@@ -1489,98 +1502,146 @@ async def _put_bytes(p: Page, s: dict, data: bytes, remote: str, timeout: int) -
     return local_md5
 
 
-async def _get_bytes(p: Page, s: dict, remote: str, max_bytes: int, timeout: int) -> bytes:
-    q = shlex.quote(remote)
-    size = await _step(p, s, f"wc -c < {q}", timeout, f"sizing {remote}")
+def _mode_value(mode: str | None) -> int | None:
+    """The `mode` tool argument is a string like "755"; SFTP wants the numeric mode."""
+    if mode is None or mode == "":
+        return None
     try:
-        n = int((size["body"][-1] if size["body"] else "").strip())
+        return int(mode, 8)
     except ValueError:
-        raise RuntimeError(f"could not read the size of {remote}: "
-                           f"{' '.join(size['body'][-2:])}") from None
-    if n > max_bytes:
-        raise ValueError(f"{remote} is {n} bytes, over max_bytes={max_bytes}. Raise it, or "
-                         "reduce on the host first (tail / grep / sort | uniq -c), which is "
-                         "cheaper than moving the whole file")
-    # Every read is of the FIRST n bytes, so a file being appended to (any log) still
-    # checksums: the bytes past n are nobody's business here, and without `head` the md5
-    # of a growing file would never match what came back.
-    head = f"head -c {n} < {q}"
-    out = await _step(p, s, B64_READ.format(start=B64_START, read=f"{head} | base64",
-                                            end=B64_END),
-                      timeout, f"reading {remote}")
-    body = out["body"]
+        raise ValueError("mode must be an octal string such as '755'") from None
+
+
+def _stage_content(data: bytes) -> Path:
+    """A 0600 file the Termius renderer can read on this same machine. This is the only
+    place a `content=` payload touches disk; no bytes cross the CDP wire."""
+    XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=XFER_DIR, prefix=".kcstage-", suffix=".bin")
     try:
-        a = body.index(B64_START) + 1
-        b = body.index(B64_END)
-    except ValueError:
-        raise RuntimeError(f"the base64 markers did not come back for {remote}; the output "
-                           "may have scrolled out of the terminal buffer") from None
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(name, 0o600)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    return Path(name)
+
+
+async def _sftp_call(p: Page, s: dict, method: str, args: tuple,
+                     timeout: int, what: str):
+    """Call a bridge SFTP method and keep a dead CDP connection from hanging the tool.
+    The renderer enforces the same timeout and closes its SFTP channel; this outer guard
+    only covers a renderer that stopped answering."""
     try:
-        data = base64.b64decode("".join(x.strip() for x in body[a:b]), validate=False)
-    except binascii.Error as e:
-        raise RuntimeError(f"what came back for {remote} is not valid base64 ({e}); the "
-                           "terminal may have wrapped or dropped part of it") from None
-    if len(data) != n:
-        raise RuntimeError(f"{remote} is {n} bytes on the host but {len(data)} came back; "
-                           "treat this as a failed read")
-    # The length alone is not a checksum: base64 is decoded with validate=False, so a
-    # character the terminal mangled is dropped silently and a same-length corruption
-    # reads as a clean transfer. put_file compares md5; so does this.
-    sums = await _step(p, s, f"{head} | ( {MD5_STDIN} )", timeout,
-                       f"checksumming {remote}")
-    remote_md5 = (sums["body"][-1].split()[0] if sums["body"] else "")
-    local_md5 = hashlib.md5(data).hexdigest()
-    if remote_md5 != local_md5:
-        raise RuntimeError(f"what came back for {remote} does not match the host: md5 "
-                           f"{local_md5} here, {remote_md5 or '(none)'} there; treat this "
-                           "as a failed read")
-    return data
+        return await asyncio.wait_for(p.call(method, s["id"], *args), timeout + 15)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"{what} did not finish within {timeout}s") from None
+    except RuntimeError as e:
+        raise RuntimeError(f"{what} failed: {e}") from None
 
 
 @mcp.tool(annotations=EXEC)
 async def put_file(remote_path: str, content: str | None = None, local_path: str | None = None,
                    host: str | None = None, session: str | None = None,
                    mode: str | None = None, timeout: int = 60, keep: bool = False) -> str:
-    """Write a file onto a host WITHOUT pasting it into a command line: give `content`
-    (or `local_path` to read it from this machine) and it is base64'd here, typed in
-    chunks and decoded there, then checked with md5 both sides. No heredoc, no nested
-    quoting, no escaping the payload yourself.
+    """Write a file onto a host through Termius' own SFTP channel: `content` (or
+    `local_path` read on this machine) is handed to the renderer as a local staging path,
+    so nothing is typed into the terminal and there is no 256 KB keyboard cap. The file is
+    streamed over the SSH connection Termius already holds, so password-only hosts work
+    too. The remote size is always checked; md5 is read back and compared for files up to
+    64 MB. `mode` (e.g. "755") is applied after the write.
     Target: `host=` a saved Termius host (connected and released for you) or `session=`
-    a tab you hold. `mode` chmods it afterwards (e.g. "755")."""
+    a tab you hold."""
     if (content is None) == (local_path is None):
         raise ValueError("pass exactly one of content= or local_path=")
     _one_line(remote_path, "remote_path")
     _one_line(mode, "mode")
-    data = (Path(local_path).read_bytes() if local_path is not None
-            else content.encode())
-    async with _target(host, session, timeout, keep) as (p, s):
-        await _require_posix(p, s)
-        md5 = await _put_bytes(p, s, data, remote_path, timeout)
-        if mode:
-            await _step(p, s, f"chmod {shlex.quote(mode)} {shlex.quote(remote_path)}",
-                        timeout, "chmod")
-    return (f"[{s['name']}] wrote {len(data)} bytes to {remote_path}"
-            + (f" (mode {mode})" if mode else "") + f", md5 {md5} verified on both sides")
+    mode_int = _mode_value(mode)
+    if local_path is not None:
+        src = Path(local_path)
+        if not src.is_file():
+            raise ValueError(f"local_path is not a file: {local_path}")
+        size = src.stat().st_size
+        md5 = hashlib.md5()
+        with src.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                md5.update(chunk)
+        local_md5 = md5.hexdigest()
+        stage = None
+    else:
+        data = content.encode()
+        size = len(data)
+        local_md5 = hashlib.md5(data).hexdigest()
+        stage = _stage_content(data)
+    try:
+        async with _target(host, session, timeout, keep) as (p, s):
+            remote = await _sftp_call(
+                p, s, "sftpPut",
+                (str((stage or src).resolve()), remote_path, mode_int, size, timeout),
+                timeout, f"SFTP upload to {remote_path}")
+            if remote.get("size") != size:
+                raise RuntimeError(f"the upload is {remote.get('size')} bytes on the host, "
+                                   f"expected {size}; {remote_path} may be partial")
+            if remote.get("md5") is not None and remote["md5"] != local_md5:
+                raise RuntimeError(f"the file arrived corrupted: host md5 {remote['md5']} "
+                                   f"!= local {local_md5}; {remote_path} may be partial")
+    finally:
+        if stage is not None:
+            stage.unlink(missing_ok=True)
+    check = (f"md5 {local_md5} verified on both sides" if remote.get("md5") is not None
+             else f"md5 {local_md5}, remote size {size} verified (md5 read-back skipped)")
+    return (f"[{s['name']}] wrote {size} bytes to {remote_path}"
+            + (f" (mode {mode})" if mode else "") + ", " + check)
 
 
 @mcp.tool(annotations=EXEC)
 async def get_file(remote_path: str, host: str | None = None, session: str | None = None,
                    max_bytes: int = 65536, timeout: int = 60, inline: bool = False,
                    keep: bool = False) -> str:
-    """Copy a file off a host to THIS machine and return its local path, size and md5 --
-    not its contents, so a big file cannot flood the conversation. `inline=true` also
-    returns the text when it is small. Refuses anything over `max_bytes`: reduce it on
-    the host first (grep / tail / sort | uniq -c) rather than moving it all."""
+    """Copy a file off a host through Termius' own SFTP channel and return its local path,
+    size and md5 -- not its contents, so a big file cannot flood the conversation.
+    `inline=true` also returns the text when it is small. Refuses anything over
+    `max_bytes` before downloading it: reduce it on the host first (grep / tail /
+    sort | uniq -c) rather than moving it all."""
     _one_line(remote_path, "remote_path")
-    async with _target(host, session, timeout, keep) as (p, s):
-        await _require_posix(p, s)
-        data = await _get_bytes(p, s, remote_path, max_bytes, timeout)
     XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     local = XFER_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
-    local.write_bytes(data)
-    os.chmod(local, 0o600)
+    part = XFER_DIR / f".kcget-{uuid.uuid4().hex[:8]}.part"
+    try:
+        async with _target(host, session, timeout, keep) as (p, s):
+            try:
+                att = await _sftp_call(p, s, "sftpStat", (remote_path, timeout),
+                                       timeout, f"sizing {remote_path}")
+            except RuntimeError as e:
+                raise RuntimeError(f"could not read the size of {remote_path}: {e}") from None
+            n = int(att.get("size") or 0)
+            if n > max_bytes:
+                raise ValueError(f"{remote_path} is {n} bytes, over max_bytes={max_bytes}. "
+                                 "Raise it, or reduce on the host first (tail / grep / "
+                                 "sort | uniq -c), which is cheaper than moving the whole "
+                                 "file")
+            got = await _sftp_call(
+                p, s, "sftpGet",
+                (remote_path, str(part.resolve()), n, max_bytes, timeout),
+                timeout, f"SFTP download of {remote_path}")
+            if got.get("size") != n:
+                raise RuntimeError(f"{remote_path} is {n} bytes on the host but "
+                                   f"{got.get('size')} came back; treat this as a failed "
+                                   "read")
+        if not part.exists():
+            raise RuntimeError(f"the SFTP download of {remote_path} produced no local file")
+        data = part.read_bytes()
+        md5 = hashlib.md5(data).hexdigest()
+        if got.get("md5") is not None and got["md5"] != md5:
+            raise RuntimeError(f"what came back for {remote_path} does not match the "
+                               f"renderer: md5 {md5} here, {got['md5']} there; treat this "
+                               "as a failed read")
+        os.replace(part, local)
+        os.chmod(local, 0o600)
+    finally:
+        part.unlink(missing_ok=True)
     head = (f"[{s['name']}] {remote_path} -> {local} ({len(data)} bytes, "
-            f"md5 {hashlib.md5(data).hexdigest()})")
+            f"md5 {md5})")
     if inline and len(data) <= 4096:
         try:
             return head + "\n" + data.decode()
@@ -1631,8 +1692,11 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                               timeout, sudo=sudo)
         finally:
             # Covers a failed upload too: the script is the caller's text, and leaving
-            # it in /tmp on the host is exactly what this tool exists to avoid.
-            await _exec(p, s, f"rm -f {q}", min(timeout, 30))
+            # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
+            # tab must not turn the original "marker never came back" error into a
+            # second, less useful one.
+            with contextlib.suppress(Exception):
+                await _exec(p, s, f"rm -f {q}", min(timeout, 30))
     return _fmt_result(s["name"], out, MAX_LINES)
 
 

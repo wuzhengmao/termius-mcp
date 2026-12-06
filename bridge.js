@@ -80,6 +80,236 @@
     return null;
   };
 
+  // The same React context also carries connectionMap, which maps a tab id to the live
+  // connection descriptor (host, delegate, abortController, ...). SFTP needs both.
+  let services = null;
+  const findServices = () => {
+    if (services && services.connectionMap instanceof Map && services.mediatorPool) {
+      return services;
+    }
+    const root = document.getElementById('root');
+    const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
+    if (!key) return null;
+    const queue = [root[key]];
+    const seen = new WeakSet();
+    for (let visited = 0; queue.length && visited < 40000; visited++) {
+      const f = queue.shift();
+      if (!f || typeof f !== 'object' || seen.has(f)) continue;
+      seen.add(f);
+      try {
+        const p = f.memoizedProps;
+        const v = (p && p.value && p.value.connectionMap instanceof Map
+          && p.value.mediatorPool) ? p.value
+          : (p && p.singletons && p.singletons.connectionMap instanceof Map
+            && p.singletons.mediatorPool) ? p.singletons : null;
+        if (v) return (services = v);
+      } catch (e) {}
+      if (f.child) queue.push(f.child);
+      if (f.sibling) queue.push(f.sibling);
+    }
+    return null;
+  };
+
+  // ---- SFTP over the tab's EXISTING ssh2 connection ------------------------
+  // Opening the subsystem on the same client keeps the tab itself untouched (we close
+  // only the SFTP channel, never the client). c.end would close the whole SSH session.
+  const nodeRequire = name => {
+    if (typeof require !== 'function') {
+      throw new Error('Termius renderer does not expose Node require; SFTP is unavailable');
+    }
+    return require(name);
+  };
+
+  const sftpClose = c => {
+    try { if (c && c.fs && typeof c.fs.close === 'function') c.fs.close(); } catch (e) {}
+  };
+
+  const openSftp = (id, timeoutMs) => new Promise((resolve, reject) => {
+    const svc = findServices();
+    if (!svc) {
+      return reject(new Error('Termius connection services were not found; open a '
+        + 'terminal tab once and retry'));
+    }
+    let m = null;
+    try { m = svc.mediatorPool.mediatorMap.get(id) || null; } catch (e) {}
+    if (!m && svc.mediatorPool && typeof svc.mediatorPool.getOrCreateInstance === 'function') {
+      try { m = svc.mediatorPool.getOrCreateInstance(id); }
+      catch (e) { return reject(new Error('no terminal for tab ' + String(id).slice(0, 8)
+        + ': ' + e.message)); }
+    }
+    let conn = null;
+    try { conn = svc.connectionMap.get(id) || null; } catch (e) {}
+    if (!m || !conn) {
+      return reject(new Error('tab ' + String(id).slice(0, 8) + ' has no live connection '
+        + '(connect it first)'));
+    }
+    if (conn.protocol !== 'ssh') {
+      return reject(new Error('SFTP needs an SSH tab; this tab is '
+        + (conn.protocol || 'unknown')));
+    }
+    let provider = null;
+    try {
+      provider = m._resolveShellProvider({
+        connection: conn, multiplayerApi: m.multiplayerApi,
+      });
+    } catch (e) {
+      return reject(new Error('could not resolve the SSH service: ' + e.message));
+    }
+    if (!provider || typeof provider.fs !== 'function') {
+      return reject(new Error('this Termius build does not expose an SFTP provider'));
+    }
+    const ssh = provider.serviceProvider && provider.serviceProvider.ssh;
+    if (ssh && ssh.clients instanceof Map && !ssh.clients.has(conn.id)) {
+      return reject(new Error('tab ' + String(id).slice(0, 8) + ' is not connected over SSH'));
+    }
+
+    let sftpError = null;
+    const base = conn.delegate || {};
+    const delegate = new Proxy(base, {
+      get(t, k) {
+        if (k === 'onError') return e => { sftpError = e; };
+        if (k === 'onLogMessage') return () => {};
+        const v = t[k];
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+    const request = Object.create(conn);
+    request.delegate = delegate;
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('opening the SFTP subsystem timed out'));
+    }, Math.max(5000, Math.min(30000, timeoutMs || 15000)));
+    const finish = e => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(e);
+    };
+    try {
+      provider.fs(request, {
+        onReady(c) {
+          if (settled) { sftpClose(c); return; }
+          settled = true;
+          clearTimeout(timer);
+          resolve(c);
+        },
+        onFinished() {
+          const e = sftpError && (sftpError.message || sftpError.title);
+          finish(new Error(e ? String(e) : 'SFTP subsystem is not available'));
+        },
+      });
+    } catch (e) {
+      finish(e);
+    }
+  });
+
+  const runWithTimeout = (promise, timeoutMs, onTimeout) => {
+    const p = Promise.resolve(promise);
+    p.catch(() => {});        // the race may reject first; do not report an unhandled one
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { if (onTimeout) onTimeout(); } catch (e) {}
+        reject(new Error('SFTP transfer timed out after '
+          + Math.max(1, Math.round(timeoutMs / 1000)) + 's'));
+      }, timeoutMs);
+    });
+    return Promise.race([p, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+  };
+
+  const pipeLocalToSftp = (c, localPath, remotePath, mode) => new Promise((resolve, reject) => {
+    const fs = nodeRequire('fs');
+    const rs = fs.createReadStream(localPath);
+    let ws;
+    try {
+      ws = c.createWriteStream(remotePath, { mode: mode == null ? 0o600 : mode });
+    } catch (e) {
+      try { rs.destroy(); } catch (e2) {}
+      return reject(e);
+    }
+    let done = false;
+    const finish = err => {
+      if (done) return;
+      done = true;
+      try { rs.destroy(); } catch (e) {}
+      try { ws.destroy(); } catch (e) {}
+      if (err) reject(err); else resolve();
+    };
+    rs.on('error', finish);
+    ws.on('error', finish);
+    ws.on('finish', () => finish());
+    ws.on('close', () => finish());
+    rs.pipe(ws);
+  });
+
+  const hashSftpFile = (c, remotePath) => new Promise((resolve, reject) => {
+    const crypto = nodeRequire('crypto');
+    const rs = c.createReadStream(remotePath);
+    const hash = crypto.createHash('md5');
+    let n = 0, done = false;
+    const finish = err => {
+      if (done) return;
+      done = true;
+      try { rs.destroy(); } catch (e) {}
+      if (err) reject(err);
+      else resolve({ size: n, md5: hash.digest('hex') });
+    };
+    rs.on('data', d => { n += d.length; hash.update(d); });
+    rs.on('end', () => finish());
+    rs.on('close', () => finish());
+    rs.on('error', finish);
+  });
+
+  // Read at most `expectedSize` bytes (a growing log must still checksum the first n
+  // bytes that were sized), and hash exactly what reached the local file.
+  const readSftpToFile = (c, remotePath, localPath, expectedSize) =>
+    new Promise((resolve, reject) => {
+      const fs = nodeRequire('fs');
+      const crypto = nodeRequire('crypto');
+      const rs = c.createReadStream(remotePath);
+      const ws = fs.createWriteStream(localPath, { mode: 0o600 });
+      const hash = crypto.createHash('md5');
+      const limit = expectedSize == null ? Infinity : expectedSize;
+      let n = 0, readDone = false, writeDone = false, failed = false, stopped = false;
+      const fail = e => {
+        if (failed || stopped) return;
+        failed = true;
+        try { rs.destroy(); } catch (e2) {}
+        try { ws.destroy(); } catch (e2) {}
+        reject(e);
+      };
+      const maybe = () => {
+        if (!failed && readDone && writeDone) {
+          resolve({ size: n, md5: hash.digest('hex') });
+        }
+      };
+      rs.on('data', d => {
+        if (failed || stopped) return;
+        let chunk = d;
+        if (n + chunk.length > limit) chunk = chunk.subarray(0, Math.max(0, limit - n));
+        if (chunk.length) {
+          hash.update(chunk);
+          n += chunk.length;
+          if (!ws.write(chunk)) rs.pause();
+        }
+        if (n >= limit) {
+          readDone = true;
+          stopped = true;
+          try { rs.destroy(); } catch (e2) {}
+          ws.end();
+        }
+      });
+      rs.on('end', () => { if (!readDone) { readDone = true; ws.end(); } });
+      rs.on('close', () => { if (!readDone) { readDone = true; ws.end(); } });
+      rs.on('error', fail);
+      ws.on('drain', () => { try { rs.resume(); } catch (e2) {} });
+      ws.on('error', fail);
+      ws.on('finish', () => { writeDone = true; maybe(); });
+    });
+
   const usable = a => !!(a && a.terminal && a.terminal.buffer && typeof a.terminal.cols === 'number');
 
   const apiFromPool = id => {
@@ -373,6 +603,84 @@
       a.terminal.input(ident.password + '\r');
       // Deliberately no password, and no length, in the result.
       return { typed: true, identity: ident.label || null };
+    },
+
+    // ---- SFTP file transfer ------------------------------------------------
+    // These return metadata only (size / md5), never file bytes: the model must not pay
+    // for the payload. The local staging path is read/written by Termius' own Node fs on
+    // the same machine, so no large string crosses the CDP wire either.
+    async sftpStat(id, remotePath, timeout) {
+      const ms = Math.max(1000, (timeout || 60) * 1000);
+      const c = await openSftp(id, ms);
+      try {
+        const att = await runWithTimeout(c.getAttrs(remotePath), ms, () => sftpClose(c));
+        if (!att || att.size == null) throw new Error('stat returned no size for ' + remotePath);
+        return { size: att.size, mode: att.mode };
+      } finally { sftpClose(c); }
+    },
+
+    async sftpPut(id, localPath, remotePath, mode, expectedSize, timeout) {
+      const fs = nodeRequire('fs');
+      const st = fs.statSync(localPath);
+      if (!st.isFile()) throw new Error('local path is not a file: ' + localPath);
+      if (expectedSize != null && st.size !== expectedSize) {
+        throw new Error('local file is ' + st.size + ' bytes, expected ' + expectedSize);
+      }
+      const ms = Math.max(1000, (timeout || 60) * 1000);
+      const c = await openSftp(id, ms);
+      try {
+        await runWithTimeout(pipeLocalToSftp(c, localPath, remotePath, mode), ms,
+          () => sftpClose(c));
+        if (mode != null) {
+          await runWithTimeout(c.chmod(remotePath, mode), ms, () => sftpClose(c));
+        }
+        const att = await runWithTimeout(c.getAttrs(remotePath), ms, () => sftpClose(c));
+        if (!att || att.size == null) {
+          throw new Error('stat returned no size for ' + remotePath);
+        }
+        let remoteMd5 = null;
+        // Read-back verification is cheap for ordinary files; for very large ones the
+        // exact remote size is still checked, and the caller is told md5 was skipped.
+        if (att.size <= 64 * 1024 * 1024) {
+          remoteMd5 = (await runWithTimeout(hashSftpFile(c, remotePath), ms,
+            () => sftpClose(c))).md5;
+        }
+        return { size: att.size, md5: remoteMd5 };
+      } finally { sftpClose(c); }
+    },
+
+    async sftpGet(id, remotePath, localPath, expectedSize, maxBytes, timeout) {
+      const ms = Math.max(1000, (timeout || 60) * 1000);
+      const c = await openSftp(id, ms);
+      try {
+        const att = await runWithTimeout(c.getAttrs(remotePath), ms, () => sftpClose(c));
+        if (!att || att.size == null) {
+          throw new Error('stat returned no size for ' + remotePath);
+        }
+        if (maxBytes != null && att.size > maxBytes) {
+          throw new Error('remote file is ' + att.size + ' bytes, over max_bytes='
+            + maxBytes);
+        }
+        const want = expectedSize == null ? att.size : expectedSize;
+        if (att.size < want) {
+          throw new Error('remote file shrank from ' + want + ' to ' + att.size + ' bytes');
+        }
+        const got = await runWithTimeout(
+          readSftpToFile(c, remotePath, localPath, want), ms, () => sftpClose(c));
+        if (got.size !== want) {
+          throw new Error('read ' + got.size + ' of ' + want + ' bytes');
+        }
+        return { size: got.size, md5: got.md5, remote_size: att.size };
+      } finally { sftpClose(c); }
+    },
+
+    async sftpUnlink(id, remotePath, timeout) {
+      const ms = Math.max(1000, (timeout || 60) * 1000);
+      const c = await openSftp(id, ms);
+      try {
+        await runWithTimeout(c.unlink(remotePath), ms, () => sftpClose(c));
+        return true;
+      } finally { sftpClose(c); }
     },
 
     input(id, data) {
