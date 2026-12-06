@@ -130,7 +130,8 @@ npm run verify        # 语法检查 + 副本一致性 + 全部单测
 2. **bump 版本**：先在 `package.json` 里把 `version` 改成新版本。workflow 会在发布前
    主动检查该版本是否已存在于 registry；存在就失败并提示 bump，避免白跑发布步骤。
 3. **手动触发**：打开 GitHub 仓库页面 → **Actions** → 左侧 **Publish to npm** →
-   **Run workflow**，选择 npm dist-tag（`latest` / `next`，默认 `latest`），然后运行。
+   **Run workflow**，`package` 选 `deepseek-harness`（发两个包就选 `both`），
+   再选 npm dist-tag（`latest` / `next`，默认 `latest`），然后运行。
 
 workflow 用 `--provenance` 发布，因此需要 `permissions: id-token: write`（workflow 里
 已配置）和 `package.json` 的 `repository` 字段（已配置）。provenance 还要求 npm 能

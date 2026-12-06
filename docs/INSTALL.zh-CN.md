@@ -2,7 +2,9 @@
 
 在一台新机器上装好 termius-mcp，让 **DSH** 和 **Claude Code** 都能通过已经开着的 Termius 操作终端会话。
 
-两份客户端共用**同一个** `server.py`、**同一个** `.venv`，只是各自注册一次。它们靠环境变量区分身份，tab 不会互相打架（见「身份与 tab」）。
+DSH 与 Claude Code **手工接线**共用**同一个** `server.py`、**同一个** `.venv`，只是各自注册一次。
+Claude Code **插件**是例外：`server.py` 与运行时副本随插件分发，venv 建在 `~/.claude/termius-mcp/.venv`，
+不需要你手工准备（见第 5 章）。它们靠环境变量区分身份，tab 不会互相打架（见「身份与 tab」）。
 
 全篇以 Windows 为主，macOS / Linux 的差异单独标注。
 
@@ -81,6 +83,9 @@ git clone https://github.com/wuzhengmao/termius-mcp D:/git/termius-mcp
 
 ## 3. Python 环境
 
+> 用 Claude Code **插件**的读者可以跳过本章：插件会在首次启动时自己建 venv、装依赖。
+> 本章适用于 DSH 与 Claude Code 手工接线。
+
 `server.py` 头部用 PEP 723 声明了依赖（`requires-python >= 3.11`），两种装法二选一。
 
 ### 3a. 有 uv（推荐，零安装）
@@ -125,93 +130,81 @@ Python 需要 ≥ 3.11（本机基准 3.12.3）。`pydantic`、`httpx` 等是 `m
 
 ## 4. 接入 DSH
 
-DSH 不通过全局配置注册 MCP，而是走**一个纯配置的插件包**（bundle）。它只做一件事：往 profile 里插入一行 `@deepseek-ai/dsh-mcp-client`。
+DSH 不通过全局配置注册 MCP，而是走**插件包**（bundle）。推荐直接装 npm 上的
+`dsh-termius-mcp`；只有想改插件目录里的路径或本地开发时，才用后一种「本地插件目录」方式。
 
-### 4a. 准备插件目录
+### 4a. npm 安装（推荐）
 
-把 `<workspace>/plugins/termius-mcp/` 整个文件夹复制到新机器的 workspace 下：
-
-```
-<workspace>/plugins/termius-mcp/
-├── package.json
-├── cordis.patch.yml      ← 只有这个需要改
-├── icon.svg
-├── locale/
-│   ├── en.json
-│   └── zh.json
-└── docs/
-    └── DETAIL.md
+```bash
+dsh plugin add dsh-termius-mcp@0.2.0
 ```
 
-**只有一个文件需要改**：`cordis.patch.yml` 里的三个路径。其余原样复制。
+包内自带 `runtime/server.py`、`runtime/bridge.js` 与技能。首次启动会自动建 venv、装依赖，
+并自动设好 `TERMIUS_CLIENT=dsh`、工具超时与 `failOnStartupError`，**不需要**手写任何配置。
+装完重启 DSH。
 
-`package.json`（不改）：
+> 包发布在公网 npmjs。若本机 npm 指向国内镜像且尚未同步到该版本，可对这一次安装临时指定官方源：
+>
+> ```bash
+> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> ```
 
-```json
-{
-  "name": "@local/termius-mcp",
-  "version": "1.0.0",
-  "private": true,
-  "type": "module",
-  "description": "Connects the local Termius MCP server so the agent can drive Termius sessions.",
-  "exports": {
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
-  },
-  "files": ["cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    }
-  }
-}
+引导日志在 `<DSH_HOME>/logs/termius-mcp.log`（Windows 一般是 `C:\Users\<你>\.dsh\logs\termius-mcp.log`）。
+前置条件、引导流程与排障见 [plugins/deepseek-harness/README.md](../plugins/deepseek-harness/README.md)。
+
+### 4b. 本地插件目录（开发 / 离线）
+
+仓库里的 `plugins/deepseek-harness/` 本身就是一个可安装的 DSH bundle，不需要改任何路径：
+
+```bash
+dsh plugin add "file:D:/git/termius-mcp/plugins/deepseek-harness"
 ```
 
-`cordis.patch.yml`（改三处路径）：
+也可以在 DSH 界面用 **Plugins → Add plugin** 选择该目录。装完**重启 DSH**——
+DSH 是单进程，插件加载只在启动时发生。
 
-```yaml
-- insert:
-    - id: mcp-termius
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: termius
-        transport: stdio
-        command: 'D:\git\termius-mcp\.venv\Scripts\python.exe'   # ← 改
-        args:
-          - 'D:\git\termius-mcp\server.py'                        # ← 改
-        cwd: 'D:\git\termius-mcp'                                 # ← 改
-        # 慢速远程主机上的 run_command 可能超过默认 60 秒
-        toolCallTimeoutMs: 180000
-        # DSH 会把子进程里所有 DSH_* 变量清掉，服务端看不到 DSH_SESSION_ID，
-        # tab 名会退化成 agent-。只能显式指定客户端名。
-        env:
-          TERMIUS_CLIENT: dsh
-        # Termius 没开时不要拖垮 harness 启动，起来后自动重连
-        failOnStartupError: false
-```
+本地方式与 npm 方式的运行时引导完全一致：`server.py` 与 `bridge.js` 由包内副本提供，
+venv 建在 `<DSH_HOME>/termius-mcp/.venv`，日志写 `<DSH_HOME>/logs/termius-mcp.log`。
+插件内部已经设好 `TERMIUS_CLIENT=dsh`、180 秒工具超时与 `failOnStartupError: false`，
+不需要手写 `cordis.patch.yml`。
 
-### 4b. 三个不能动的配置
-
-| 配置 | 为什么 |
-| --- | --- |
-| `TERMIUS_CLIENT: dsh` | DSH 清空所有 `DSH_*` 变量，服务端拿不到会话身份，tab 会变成 `agent-xxx`。这是唯一可靠的信号。 |
-| `toolCallTimeoutMs: 180000` | 默认 60 秒，在慢速远程主机上跑 `run_command` 会被莫名截断。 |
-| `failOnStartupError: false` | Termius 可能在 DSH 之后才启动。设成 `true` 会让整个 harness 启动失败。 |
-
-### 4c. 安装
-
-两种路径任选：
-
-- **界面**：DSH → **Plugins** → **Add plugin** → 选那个目录。
-- **让 agent 装**：把绝对路径告诉 DSH 里的 agent，它用 `plugin_manager` 的 `install_bundle` 传入。
-
-装完 **重启 DSH**。DSH 是单进程，插件加载只在启动时发生。
+> 旧版本要求复制 `@local/termius-mcp` 目录并手改 `cordis.patch.yml` 的三个绝对路径；
+> 现在的 bundle 已自包含，那种接法不再需要。
 
 ---
 
 ## 5. 接入 Claude Code
 
-### 5a. 注册服务
+### 5a. 插件安装（推荐，自动）
+
+仓库里的 `plugins/claude-code/` 是一个 **Claude Code 插件包**（发布为 npm 包 `cc-termius-mcp`）：
+装一次同时拿到 `termius` MCP 服务器和 `termius-remote-ops` skill。Python 运行时（venv + 依赖）
+由插件在首次启动时自动准备，**不需要**第 3 章的 `.venv`。
+
+```
+/plugin marketplace add wuzhengmao/termius-mcp
+/plugin install termius-mcp@termius-mcp
+```
+
+marketplace 条目指向 npm 上的固定版本，所以不需要 clone 仓库。升级时先
+`/plugin marketplace update termius-mcp`，再 `/plugin update termius-mcp@termius-mcp`。
+
+本地开发直接加载 checkout（先同步不入 git 的运行时副本）：
+
+```bash
+cd plugins/claude-code && npm run sync
+claude --plugin-dir D:/git/termius-mcp/plugins/claude-code
+```
+
+装完重开会话（或 `/reload-plugins`）。首次启动要建 venv、装依赖，约需一分钟；这个会话里 MCP 若因启动超时
+没连上，装完后在 `/mcp` 里重连一次，或再开一个会话即可。
+
+如果之前按 5b 手工接过：
+
+- `claude mcp remove termius` 删掉旧注册，否则同名 server 会冲突；
+- 删除 `~/.claude/skills/termius-remote-ops/`，插件已自带同名 skill。
+
+### 5b. 手工注册（不用插件时）
 
 ```bash
 claude mcp add --scope user termius -- "D:\git\termius-mcp\.venv\Scripts\python.exe" "D:\git\termius-mcp\server.py"
@@ -225,7 +218,7 @@ claude mcp add --scope user termius -- "D:\git\termius-mcp\.venv\Scripts\python.
 claude mcp get termius     # 期望 ✓ Connected
 ```
 
-### 5b. 放行工具权限（必做）
+### 5c. 放行工具权限（必做）
 
 往 `~/.claude/settings.json` 加：
 
@@ -245,7 +238,7 @@ Claude requested permissions to use mcp__termius__list_hosts, but you haven't gr
 
 这不是「没连上」，是「连上了但没权限」，很容易误判。实际经验是：连内建 `Bash` 都会间歇性被拦，而 termius 通道反而更稳。
 
-### 5c. 写 `~/.claude/CLAUDE.md`
+### 5d. 写 `~/.claude/CLAUDE.md`
 
 CC 不会自己知道「该用 termius」。要有一份约定告诉它用哪个通道、`session_tag` 怎么填。最小内容：
 
@@ -276,7 +269,7 @@ CC 不会自己知道「该用 termius」。要有一份约定告诉它用哪个
 | # | 检查 | 期望 |
 | --- | --- | --- |
 | 1 | `curl http://127.0.0.1:9222/json/version` | 返回 JSON |
-| 2 | `claude mcp get termius` | `✓ Connected` |
+| 2 | 手工接线：`claude mcp get termius`；插件：`/mcp` 里看 `termius` | `✓ Connected` |
 | 3 | DSH 里调 `mcp__termius__list_hosts` | 列出该机器上保存的主机 |
 | 4 | DSH 里调 `mcp__termius__list_terminal_sessions` | 能看到已打开的 tab |
 | 5 | DSH 里调 `mcp__termius__open_local_tab` | 开出一个 `dsh-<tag>` tab，且能在 Termius 界面看到 |
@@ -339,10 +332,22 @@ CC 不会自己知道「该用 termius」。要有一份约定告诉它用哪个
 ## 9. 常见问题
 
 **工具列表里没有 `mcp__termius__*`**
-先查第 1 步的 `curl`。占位了但 DSH 那边没出现，检查插件是否真的 `applied`，以及有没有重启 DSH。
+先查第 1 步的 `curl`。
+- DSH：检查插件是否真的 `applied`，以及有没有重启 DSH。
+- Claude Code 插件：首次启动要建 venv、装依赖，可能超过 MCP 启动超时；看
+  `~/.claude/termius-mcp/logs/launch.log`，装完后 `/mcp` 重连或重开会话。
+- 手工接线：确认注册存在并重启客户端。
 
 **CC 报 `haven't granted it yet`**
-少了 5b 的 `permissions.allow`。这是静默拒绝，不是连接失败。
+少了 5c 的 `permissions.allow`。这是静默拒绝，不是连接失败。
+
+**Claude Code 插件装完，`/mcp` 里 `termius` 是 failed**
+看 `~/.claude/termius-mcp/logs/launch.log`。首次安装的那次会话连不上是预期——装完后重开会话，
+或在 `/mcp` 里重连一次。日志停在「找不到 Python 3.11+」就装 Python 后重试。
+
+**`claude mcp list` 报 `Conflicting scopes`**
+手工注册与插件提供了同名 `termius`。删掉手工那份：`claude mcp remove termius -s user`
+（或 `-s project`），重开会话。
 
 **CC 说找不到 termius 工具**
 工具是延迟加载的，先 `ToolSearch "termius"`。
@@ -374,8 +379,17 @@ CC 不会自己知道「该用 termius」。要有一份约定告诉它用哪个
 
 ## 10. 升级
 
-升级只有两步：**换代码 → 重启客户端**。MCP 进程是客户端启动时拉起的，改完文件不重启，
-跑的仍是内存里的旧代码。
+升级方式取决于安装方式：
+
+| 安装方式 | 怎么升级 |
+| --- | --- |
+| DSH npm 插件 | `dsh plugin add dsh-termius-mcp@<新版本>`，然后重启 DSH |
+| Claude Code 插件 | `/plugin marketplace update termius-mcp` → `/plugin update termius-mcp@termius-mcp`，然后重开会话 |
+| 手工接线 / DSH 本地插件目录 | `git pull` 换代码，重启客户端 |
+
+MCP 进程是客户端启动时拉起的；不重载、不重启，跑的仍是内存里的旧代码。
+
+手工接线时：
 
 ```bash
 cd D:\git\termius-mcp
@@ -394,16 +408,17 @@ git pull
 
 | 客户端 | 怎么让它用上新代码 |
 | --- | --- |
-| DSH | 退出 DSH 再打开。MCP 子进程由它拉起，DSH 一退，子进程跟着退 |
-| Claude Code | 会话内 `/mcp` → 重连 `termius`；或直接重开一个 CC 会话 |
+| DSH（npm 插件） | 先 `dsh plugin add dsh-termius-mcp@<新版本>`，再退出 DSH 重开 |
+| DSH（本地插件目录） | 退出 DSH 再打开。MCP 子进程由它拉起，DSH 一退，子进程跟着退 |
+| Claude Code（插件） | `/plugin marketplace update termius-mcp` → `/plugin update termius-mcp@termius-mcp`，再重开会话 |
+| Claude Code（手工注册） | 会话内 `/mcp` → 重连 `termius`；或直接重开一个 CC 会话 |
 
 ### 什么时候才需要重装 DSH 插件
 
-只改 `server.py` 不需要。动过 `plugins/termius-mcp/` 里的 `cordis.patch.yml` 或
-`package.json`（例如换机器后要改里面的绝对路径）才需要，且分两种情况：
+用 npm 包时，升级就是 `dsh plugin add dsh-termius-mcp@<新版本>` 再重启，不需要改任何文件。
 
-- **工作区目录装的**（本仓库 `plugins/` 那种）：重启 DSH 就够
-- **用 Plugins → Add plugin 装进 profile 的**：卸载再装，patch 才会重新应用
+只有**本地插件目录**方式、且改过该目录自己的 `package.json` / `cordis.patch.yml` 时才需要重装：
+工作区里的目录重启 DSH 就够；已经装进 profile 的目录要卸载再装，patch 才会重新应用。
 
 ### 0.11 及更早升到 0.12+：会出现孤儿 tab
 
@@ -433,15 +448,24 @@ Remove-Item "$env:LOCALAPPDATA\termius-mcp\locks\*" -Force
 ## 11. 卸载
 
 ```bash
-# Claude Code
+# Claude Code（插件）
+/plugin uninstall termius-mcp@termius-mcp
+
+# Claude Code（手工注册）
 claude mcp remove termius
 
-# DSH
+# DSH（npm 插件）
+dsh plugin remove dsh-termius-mcp
+
+# DSH（本地插件目录）
 #   Plugins → 找到 Termius 会话 → 卸载；或
 dsh plugin --profile <name> remove @local/termius-mcp
 ```
 
-然后重启 DSH。状态文件残留在 `%LOCALAPPDATA%\termius-mcp\`（其他平台 `/tmp/termius-mcp-*`），可以直接删。
+然后重启对应客户端。插件卸载**不会**删除运行时：Claude Code 的在 `~/.claude/termius-mcp/.venv`，
+DSH 的在 `<DSH_HOME>/termius-mcp/.venv`，要彻底清理就手动删掉。
+
+状态文件残留在 `%LOCALAPPDATA%\termius-mcp\`（其他平台 `/tmp/termius-mcp-*`），可以直接删。
 
 Termius 那边不用管：quit 之后照常启动，调试端口就没了。
 

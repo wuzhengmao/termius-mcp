@@ -249,6 +249,12 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
 > **中文完整安装说明（含 DSH 插件与 Claude Code 两处接线）：[docs/INSTALL.zh-CN.md](docs/INSTALL.zh-CN.md)**
 >
+> **Claude Code users:** install the plugin instead of wiring the server by hand —
+> [plugins/claude-code/README.md](plugins/claude-code/README.md). It is published to npm as
+> `cc-termius-mcp`; one install registers the `termius` MCP server and the
+> `termius-remote-ops` skill, and the plugin builds its own venv on first start.
+> DSH users get the same in [plugins/deepseek-harness](plugins/deepseek-harness/README.md).
+>
 > **中文版 README：[README.zh-CN.md](README.zh-CN.md)**
 >
 > 下面是最小步骤；中文文档额外覆盖了 DSH 的插件包配置、`TERMIUS_CLIENT` 身份、
@@ -332,11 +338,28 @@ Install it by copying the single file where your client looks for skills:
 
 | Client | Path |
 | --- | --- |
-| Claude Code | `~/.claude/skills/termius-remote-ops/SKILL.md` |
+| Claude Code | nothing to copy when you install the Claude Code plugin below — it ships and discovers the skill itself; copy to `~/.claude/skills/termius-remote-ops/SKILL.md` only when you wire the server up by hand |
 | DeepSeek Harness | nothing to copy when you install the DSH plugin bundle below — it registers the skill itself; copy to `~/.dsh/skills/termius-remote-ops/SKILL.md` only when you wire the server up by hand |
 
 Nothing in the server reads this file. It is prompt material for the agent, not configuration —
 edit or drop it freely, and copy it to as many machines as you like.
+
+### Claude Code plugin
+
+`plugins/claude-code/` is a Claude Code plugin that does the whole wiring in one install: its
+`.mcp.json` registers the `termius` MCP server, `skills/termius-remote-ops/` ships the skill,
+and a launcher builds the Python runtime (venv + `mcp` + `websockets`) on first start. The
+plugin is published to npm as `cc-termius-mcp`.
+
+```
+/plugin marketplace add wuzhengmao/termius-mcp
+/plugin install termius-mcp@termius-mcp
+```
+
+The venv lives at `~/.claude/termius-mcp/.venv`; bootstrap logs go to
+`~/.claude/termius-mcp/logs/launch.log`. See
+[plugins/claude-code/README.md](plugins/claude-code/README.md) for requirements, the bootstrap
+flow and troubleshooting.
 
 ### DeepSeek Harness plugin bundle
 
@@ -362,10 +385,12 @@ time from the repository root; bootstrap logs go to `<DSH_HOME>/logs/termius-mcp
 [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md) for requirements, the
 bootstrap flow and troubleshooting.
 
-Maintainers publish the plugin to npm. Releases are made by manually running the repository's
-`Publish to npm` GitHub Action (`.github/workflows/publish.yml`, `workflow_dispatch`); the
-step-by-step instructions are in the "Publishing" section of
-[plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md).
+Maintainers publish both plugin packages to npm. Releases are made by manually running the
+repository's `Publish to npm` GitHub Action (`.github/workflows/publish.yml`,
+`workflow_dispatch`), whose `package` input selects `claude-code`, `deepseek-harness` or
+`both`; the step-by-step instructions are in the "Publishing" section of
+[plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md) and
+[plugins/claude-code/README.md](plugins/claude-code/README.md).
 
 ### Configuration
 

@@ -5,7 +5,9 @@ __pycache__/
 node_modules/
 .DS_Store
 plugins/deepseek-harness/runtime/
+plugins/claude-code/runtime/
+plugins/claude-code/skills/termius-remote-ops/SKILL.md
 # 本机 Claude Code 的项目级 MCP 注册，含绝对路径，不进仓库
-.mcp.json
+/.mcp.json
 
 .claude-runs/

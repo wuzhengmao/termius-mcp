@@ -1,0 +1,22 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "termius-mcp",
+  "version": "0.1.0",
+  "description": "Drive the Termius tabs you already have open: registers the termius MCP server and the termius-remote-ops skill, provisioning the Python runtime on first run.",
+  "author": {
+    "name": "wuzhengmao"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/wuzhengmao/termius-mcp",
+  "repository": "https://github.com/wuzhengmao/termius-mcp",
+  "keywords": [
+    "termius",
+    "mcp",
+    "ssh",
+    "terminal",
+    "remote"
+  ],
+  "skills": [
+    "./"
+  ]
+}

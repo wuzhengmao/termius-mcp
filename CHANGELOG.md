@@ -3,6 +3,26 @@
 ## Unreleased
 
 ### Added
+- `plugins/claude-code/`: a Claude Code plugin that installs the whole integration in one
+  step — `.mcp.json` registers the `termius` stdio server (still exposed as `mcp__termius__*`)
+  and `skills/termius-remote-ops/SKILL.md` ships the skill, both picked up by the plugin
+  loader. No hand-written `mcpServers` entry, no `SKILL.md` to copy, no venv to build:
+  `scripts/launch.mjs` provisions the Python runtime (venv plus the `mcp` / `websockets` pins
+  parsed from the server's own PEP 723 header) on first start, and a `SessionStart` hook
+  pre-warms it before the MCP handshake. A cross-process `mkdir` lock with owner-pid liveness
+  checks keeps the hook and the launcher from installing into one venv at the same time, and
+  takes over immediately when the launcher is killed by the MCP startup timeout. The bundle
+  carries its own copies of `server.py` / `bridge.js` / `SKILL.md`, kept byte-identical to the
+  repository sources by `scripts/sync-runtime.mjs`.
+- `.claude-plugin/marketplace.json` at the repository root: install with
+  `/plugin marketplace add wuzhengmao/termius-mcp` followed by
+  `/plugin install termius-mcp@termius-mcp`. The marketplace entry points at the npm
+  package `cc-termius-mcp@<version>`; the plugin's `runtime/` copies and generated
+  `SKILL.md` are no longer committed, because `prepack` / `prepublishOnly` regenerate them
+  from the repository sources before packing. `.github/workflows/publish.yml` gained a
+  manual `package` input (`claude-code` / `deepseek-harness` / `both`) so either package
+  can be published on its own; a unit test keeps `package.json` and the marketplace
+  entry's package name and version in sync.
 - `run_bash(command, session?, timeout=30, sudo=false, session_tag?)`: one command line
   that always means what it means in bash. A POSIX tab runs it exactly like `run_command`;
   a local PowerShell, cmd or fish tab hands it to Git Bash through a private file, so
@@ -14,10 +34,11 @@
   **remote** tab is refused rather than run on the wrong machine. Without a tag it uses
   the same temporary, self-closing Local Terminal as `run_command`.
 - `.github/workflows/publish.yml`: a manual-only (`workflow_dispatch`) npm publish workflow
-  for `dsh-termius-mcp`. It uses npm provenance, refuses to publish a version that already
-  exists, and takes an optional `latest` / `next` dist-tag. `NPM_TOKEN` must be an npm
-  Automation token or a Granular token with bypass-2FA enabled; a regular token gets a 403
-  when the account has 2FA.
+  for both `dsh-termius-mcp` and `cc-termius-mcp`; a `package` input chooses which one
+  (`claude-code`, `deepseek-harness` or `both`). It uses npm provenance, refuses to publish
+  a version that already exists, and takes an optional `latest` / `next` dist-tag.
+  `NPM_TOKEN` must be an npm Automation token or a Granular token with bypass-2FA enabled;
+  a regular token gets a 403 when the account has 2FA.
 
 ### Changed
 - The DeepSeek Harness bundle is published to the public npm registry as `dsh-termius-mcp`
