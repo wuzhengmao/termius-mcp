@@ -17,6 +17,20 @@
   `state.terminal.all`. The top `+` button in this Termius build opens a `newTab`
   placeholder instead, so it is not used.
 
+### Fixed
+- The Setup section only described macOS. It now gives the Windows restart command too, and
+  notes that Termius ignores the debug flag on a second launch, so a full restart is required.
+- Registering the server assumed `uv`. An alternative that needs no uv is documented: any
+  Python >= 3.11 with `mcp==1.27.0` and `websockets==17.2`, pointed at `server.py` directly
+  (this is also what a Claude Code project-level `.mcp.json` uses).
+- `TERMIUS_LOCK_DIR` / `TERMIUS_FILE_DIR` defaults listed only the POSIX paths; the Windows
+  `%LOCALAPPDATA%\termius-mcp\` defaults are now listed alongside them.
+- The verified-against line said macOS only. Windows is verified against Termius 10.4.1
+  (Electron 43.8.1 / Chrome 150.0.7871.250).
+- Documented that several MCP clients may share one Termius: ownership is per process and
+  keyed by a uuid minted at startup, so no client can reuse or close another's tabs. The
+  trade-off is that tabs accumulate per client.
+
 ## 0.7.0 - 2026-12-06
 
 ### Added

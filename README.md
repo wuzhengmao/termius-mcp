@@ -14,7 +14,8 @@ An MCP server that lets an AI agent work in the terminal tabs you **already have
 > **Read [SECURITY.md](SECURITY.md) before using this.** It requires Termius to run with a
 > debug port open, which exposes your decrypted vault to every process on the machine while it is open.
 
-Verified against Termius 10.1.3 (Electron 43.5.1) on macOS. It relies on Termius internals that
+Verified against Termius 10.1.3 (Electron 43.5.1) on macOS and Termius **10.4.1**
+(Electron 43.8.1 / Chrome 150.0.7871.250) on Windows 11. It relies on Termius internals that
 are not a public API, so a Termius update can break it.
 
 ## What kind of MCP is this?
@@ -207,17 +208,29 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
 ## Setup
 
-1. Start Termius with a debug port (see [SECURITY.md](SECURITY.md) first):
+1. Start Termius with a debug port (see [SECURITY.md](SECURITY.md) first). It must be a **full
+   restart** — a running instance ignores the flag, and a second launch just focuses the first:
+
+   macOS:
 
    ```bash
    osascript -e 'quit app "Termius"'; sleep 2
    open -na Termius --args --remote-debugging-port=9222
    ```
 
-   Close it by quitting and starting Termius normally.
+   Windows (PowerShell):
 
-2. Register the server in your MCP client (requires [uv](https://docs.astral.sh/uv/); dependencies
-   are pinned in the script header and installed on first run):
+   ```powershell
+   Get-Process Termius -ErrorAction SilentlyContinue | Stop-Process -Force
+   Start-Process "$env:LOCALAPPDATA\Programs\Termius\Termius.exe" `
+     -ArgumentList '--remote-debugging-address=127.0.0.1','--remote-debugging-port=9222'
+   ```
+
+   Verify with `Invoke-RestMethod http://127.0.0.1:9222/json/version` (or `curl`). Close it by
+   quitting and starting Termius normally.
+
+2. Register the server in your MCP client. The script declares its dependencies inline (PEP 723,
+   `requires-python >= 3.11`), so [uv](https://docs.astral.sh/uv/) installs them on first run:
 
    ```json
    {
@@ -231,6 +244,26 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    }
    ```
 
+   Without uv, use any Python >= 3.11 with `mcp==1.27.0` and `websockets==17.2` installed, and
+   point the client straight at the interpreter (works for Claude Code's project-level
+   `.mcp.json` too):
+
+   ```json
+   {
+     "mcpServers": {
+       "termius": {
+         "command": "/path/to/venv/bin/python",
+         "args": ["/path/to/server.py"]
+       }
+     }
+   }
+   ```
+
+   Several clients can share one Termius at the same time. Ownership is per **process**, keyed by
+   a random uuid minted at startup, so two clients never reuse or close each other's tabs — each
+   `close_tab` / `close_all` only reaches what its own process opened. The trade-off is that tabs
+   accumulate per client rather than being shared.
+
    Auto-approve only the read tools. Leave `connect_host`, `open_local_tab`, `claim_terminal`,
    `release_terminal`, `close_tab`, `close_all`, `send_text`, `send_key`, `run_command`,
    `run_on_host`, `run_script`, `put_file`, `get_file` and `reset_shell` on manual approval so
@@ -243,8 +276,8 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 | Variable | Default | Meaning |
 |---|---|---|
 | `TERMIUS_CDP_PORT` | `9222` | Debug port |
-| `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>` | Claim and lock files; keep it identical for all agent sessions |
-| `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>` | Where `get_file` writes downloads (directory 0700, files 0600) |
+| `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>`, or `%LOCALAPPDATA%\termius-mcp\locks` on Windows | Claim and lock files; keep it identical for all agent sessions |
+| `TERMIUS_FILE_DIR` | `/tmp/termius-mcp-files-<uid>`, or `%LOCALAPPDATA%\termius-mcp\files` on Windows | Where `get_file` writes downloads (directory 0700, files 0600) |
 | `TERMIUS_LOCK_WAIT` | `5` | Seconds to wait for the per-tab call lock |
 | `TERMIUS_SETTLE` | `0.3` | Seconds the screen must stay unchanged before `run_command` types |
 | `TERMIUS_SHELL_PROBE_TIMEOUT` | `12` | Seconds the one-time shell-identification probe may take before the tab is called unrecognized |
