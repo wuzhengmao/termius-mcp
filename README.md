@@ -51,7 +51,7 @@ What that means in practice:
 | Area | What you get |
 |---|---|
 | Read | `list_hosts`, `list_keychain` (names only, whitelisted fields), `list_terminal_sessions`, `read_terminal` (screen, full scrollback, or only what is new since your last read) |
-| Execute | `run_command` types one command, waits for the prompt to return, and returns that command's output and its exit code (echo, prompt and the command text stripped) |
+| Execute | `run_command` types one command, waits for the prompt to return, and returns that command's output and its exit code (echo, prompt and the command text stripped). `run_bash` runs one line with **bash semantics** on any tab: on a Windows PowerShell/cmd/fish tab the line goes to Git Bash through a file, so `&&`, `||`, pipes, `$(...)` and redirections mean what they mean in bash; on a POSIX tab it is exactly `run_command` |
 | Shells | The interactive shell is identified per tab at runtime -- POSIX (bash/zsh/sh), PowerShell, cmd or fish -- never from the connection protocol, and the answer is cached. The exit code is read in that shell's own way: `$?` on POSIX, `$LASTEXITCODE`/`$?` on PowerShell, `ERRORLEVEL` on cmd, `$status` on fish. `shell_info` shows the identification; `reset_shell` forgets it and probes again |
 | Several hosts at once | `run_on_host` connects, claims, runs and releases by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
 | Root | `sudo=true` on `run_command`, `run_on_host` and `run_script`: Termius types its own saved password for the host; this server neither reads nor returns it |
@@ -95,6 +95,7 @@ readable; where it is required, the description says so.
 | `send_text(text, session, session_tag?)` | input | Type text without pressing Enter; rejects newlines. The tag must hold the claim |
 | `send_key(key, session, session_tag?)` | input | One control key from a fixed list. The tag must hold the claim |
 | `run_command(command, session?, timeout=30, sudo=false, session_tag?)` | **execute** | One command (no newlines), `timeout` 1-600 s. Returns the output and `exit=N`; the command text is not echoed back. Works in PowerShell, cmd, POSIX and fish (the tab's shell is identified once, on first use); `sudo=true` runs it as root, with Termius typing its own saved password, on a POSIX shell only. With a tag: reuse the identity's idle tab or open a tagged one. Without: open a temporary Local Terminal, run, and close it always (so `session=` needs a tag) |
+| `run_bash(command, session?, timeout=30, sudo=false, session_tag?)` | **execute** | One command line with **bash semantics** (no newlines), `timeout` 1-600 s. Use it instead of `run_command` when the line contains `&&`, `\|\|`, a pipe, `$(...)`, a redirection or bash quoting and the tab may not be a POSIX shell. A POSIX tab runs it exactly like `run_command`; a local PowerShell, cmd or fish tab hands it to Git Bash through a private file, so the tab's own shell never parses the text (quotes, `$VAR`, backslashes, `!` and Chinese arrive unchanged). After a Git Bash run the tab's current directory is moved to where bash ended, so the next `run_bash` / `run_command` starts there. `exit N` comes back as `exit=N`, a missing command as bash's 127. `sudo=true` is POSIX-only. Same tab selection and temporary-tab rules as `run_command` (`session=` needs a tag) |
 | `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false, session_tag?)` | **execute** | One command on one host or a list of up to 20, in a single call: connect (or reuse), claim, run, release. Per-host output and `exit=N`; a host that fails is reported and the rest still run. `repeat`/`interval` sample N times, round 1 across every host, then wait `interval` s. `keep=true` leaves the tagged tabs claimed and needs a tag. `close_after=true` closes the tagged tab(s) this call newly opened after all rounds; a reused tab is never closed, and a tab that never connected is left open for diagnosis. Without a tag every host gets a temporary connection closed immediately after its command |
 | `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false, session_tag?)` | **execute** | Runs a multi-line script and returns its output and `exit=N`. On a POSIX host the script is uploaded to a temp file, run there and removed (a `#!` line is honoured, otherwise `sh`, or `interpreter` names one). On a **local PowerShell tab** the script is written to a file on this machine and run by a small wrapper, so its text never passes through PowerShell's parser (inline, PowerShell re-quotes it and a failing script reports exit 0); name the interpreter with `interpreter=` ("powershell", "bash", "python3") or give the script a `#!` line, otherwise the call is refused rather than run under a language nobody asked for. With a tag, reuse the identity's idle tab or open a tagged one; without one, a temporary remote/local tab is closed after the script. `session=` and `keep=true` need a tag |
 | `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false, session_tag?)` | **execute** | Streams a file to the host through the tab's existing SSH/SFTP connection. Nothing is typed into the terminal and there is no 256 KB keyboard cap; password-only hosts work because Termius already holds the credentials. The remote size is always checked, and md5 is read back and compared for files up to 64 MB. `mode` chmods it afterwards. Without a tag, `host=` uses a temporary connection closed after the transfer; `session=` needs a tag |
@@ -109,11 +110,12 @@ tools and claims always require it**.
 A `session` is resolved only inside the calling identity's visible set: the same
 `(client prefix, session_tag)` pair's tabs plus user-opened tabs. A tab belonging to another
 prefix or tag is reported as `matches no session`, not operated on. When no `session` is
-passed, `run_command` / `run_script` reuse the identity's idle tab or open a tagged one;
-`open_local_tab` reuses the identity's idle Local Terminal. Omitting `session_tag`
+passed, `run_command` / `run_bash` / `run_script` reuse the identity's idle tab or open a
+tagged one; `open_local_tab` reuses the identity's idle Local Terminal. Omitting `session_tag`
 altogether selects the temporary, self-closing path described above.
 
-`run_command` reports the exit code as `exit=N`. When the command has not finished by `timeout`
+`run_command` reports the exit code as `exit=N`; `run_bash` does the same (bash's 127 for a
+missing command). When the command has not finished by `timeout`
 (`timeout`) or looks like it is waiting for input (`waiting-for-input`, e.g. a password prompt it
 did not create), there is no exit code yet and it returns `exit=?` with that status; follow up with
 `read_terminal` and `send_key`. A command that did not finish also blocks the tab: the next
@@ -121,7 +123,7 @@ input call is refused until `send_key('ctrl-c')` has been seen to bring back a c
 
 ## Input safety model
 
-Input tools (`run_command`, `send_key`, `send_text`) pass these checks; any failure refuses the
+Input tools (`run_command`, `run_bash`, `send_key`, `send_text`) pass these checks; any failure refuses the
 call and **nothing is typed**.
 
 1. **One window.** If more than one Termius main window is open, input and claims are refused
@@ -344,12 +346,26 @@ Python runtime (venv + `mcp` + `websockets`) on first start — no manual `mcpSe
 copying `SKILL.md`, no venv to build by hand.
 
 ```bash
-dsh plugin add "github:wuzhengmao/termius-mcp#<sha>&path:plugins/deepseek-harness"
+dsh plugin add dsh-termius-mcp@0.2.0
 ```
 
-The bundle carries its own copy of `server.py`; bootstrap logs go to
-`<DSH_HOME>/logs/termius-mcp.log`. See [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md)
-for requirements, the bootstrap flow and troubleshooting.
+> The package is published on the public npm registry. If your npm points at a mirror (for
+> example Tencent's) that has not synced this release yet, use the official registry for this
+> one command:
+>
+> ```bash
+> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> ```
+
+The published package carries `runtime/server.py` and `runtime/bridge.js`, generated at pack
+time from the repository root; bootstrap logs go to `<DSH_HOME>/logs/termius-mcp.log`. See
+[plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md) for requirements, the
+bootstrap flow and troubleshooting.
+
+Maintainers publish the plugin to npm. Releases are made by manually running the repository's
+`Publish to npm` GitHub Action (`.github/workflows/publish.yml`, `workflow_dispatch`); the
+step-by-step instructions are in the "Publishing" section of
+[plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md).
 
 ### Configuration
 

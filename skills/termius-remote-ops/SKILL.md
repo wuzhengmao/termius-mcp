@@ -43,6 +43,7 @@ netstat -ano | grep 9222          # 有监听就正常
 | 找主机 | `list_hosts`，可传 `query` 按标签/地址/分组过滤 |
 | 一台/多台跑一条命令 | `run_on_host`（**首选**，自己连、自己跑、自己释放） |
 | 多行脚本 | `run_script`，脚本原文直接传，不要折成一行、不要 base64；本机 PowerShell tab 上要写明解释器（`interpreter="powershell"` 或脚本自带 `#!`） |
+| bash 语义的一条命令 | `run_bash`：`&&`、`\|\|`、管道、`$(...)`、重定向在 PowerShell / cmd / fish 标签上也按 bash 解释；POSIX 标签等同 `run_command`；跑完把标签目录同步到 bash 结束处 |
 | 接管已开的 tab | `claim_terminal` → `run_command` → `release_terminal` |
 | 看 tab 现状 | `list_terminal_sessions`、`read_terminal` |
 | 传文件 | `put_file`（写入）、`get_file`（取回），走 Termius 自己的 SFTP 通道：终端零输出、无 256KB 上限、密码主机也能用 |
@@ -281,6 +282,12 @@ PowerShell 当整体变量名、cmd 原样不展开），再把探测痕迹从�
 
 所以本机 PowerShell tab 现在可以直接 `run_command`。要隔离用户的 tab，就先 `open_local_tab()`，
 拿到它返回的 session id 再 `run_command`，收尾时 `close_tab`。
+
+**需要 `&&`、管道或 `$()` 时用 `run_bash`，不要用 `run_command`。** PowerShell 5.1 不认 `&&`。
+`run_bash` 把整条命令写进本机临时文件交给 Git Bash，标签自己的 shell 从不解析命令正文——引号、
+`$VAR`、反斜杠、`!`、中文都原样到达 bash。非 POSIX 标签经 Git Bash 执行后，标签的当前目录会同步到
+bash 结束处（下一条 `run_bash` / `run_command` 从这里开始）；`sudo=true` 仅限 POSIX；远程非 POSIX
+标签会被拒绝，而不是在本机错跑。多行脚本仍用 `run_script(interpreter="bash")`。
 
 **本机命令走哪边的取舍**（用户 2026-12-06 明确要求「local 也能走 Termius，让我可以看到 agent 的行为」）：
 

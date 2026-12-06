@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `run_bash(command, session?, timeout=30, sudo=false, session_tag?)`: one command line
+  that always means what it means in bash. A POSIX tab runs it exactly like `run_command`;
+  a local PowerShell, cmd or fish tab hands it to Git Bash through a private file, so
+  `&&`, `||`, pipes, `$(...)`, redirections and bash quoting work on Windows too, and the
+  tab's own shell never parses the caller's text (quotes, `$VAR`, backslashes, `!` and
+  Chinese arrive unchanged). After a Git Bash run the tab is moved to the directory bash
+  ended in, so the next `run_bash` / `run_command` starts there. `exit N` and bash's 127
+  are returned as the call's `exit=N`; `sudo=true` stays POSIX-only, and a non-POSIX
+  **remote** tab is refused rather than run on the wrong machine. Without a tag it uses
+  the same temporary, self-closing Local Terminal as `run_command`.
+- `.github/workflows/publish.yml`: a manual-only (`workflow_dispatch`) npm publish workflow
+  for `dsh-termius-mcp`. It uses npm provenance, refuses to publish a version that already
+  exists, and takes an optional `latest` / `next` dist-tag. `NPM_TOKEN` must be an npm
+  Automation token or a Granular token with bypass-2FA enabled; a regular token gets a 403
+  when the account has 2FA.
+
+### Changed
+- The DeepSeek Harness bundle is published to the public npm registry as `dsh-termius-mcp`
+  (0.2.0) and installed with `dsh plugin add dsh-termius-mcp@<version>`. Install docs note that
+  a domestic mirror (Tencent) may lag and that `--registry=https://registry.npmjs.org` selects
+  the official registry for one command.
+- `plugins/deepseek-harness/runtime/` is now a build artifact: the two generated copies of
+  `server.py` and `bridge.js` are no longer tracked by git. `pretest` and `prepack` regenerate
+  them from the repository root, so a fresh checkout keeps one copy in git and the npm tarball
+  still ships both files; `bundle.test.mjs` syncs a missing runtime before asserting that the
+  copies are byte-identical (drift still fails).
+- `plugins/deepseek-harness/package.json`: version 0.2.0, `prepublishOnly` runs `npm run verify`,
+  `publishConfig` pins `https://registry.npmjs.org/` so the machine's Nexus default is not used,
+  and `private` is removed so npm accepts the publish.
+- `plugins/deepseek-harness/SKILL.md` is no longer maintained by hand: it is generated from
+  `skills/termius-remote-ops/SKILL.md` by `sync-runtime.mjs`, and `sync` / `sync:check` /
+  `prepack` / `pretest` all cover it, so the two skill texts cannot drift.
+
 ## 0.14.0 - 2026-12-07
 
 ### Added

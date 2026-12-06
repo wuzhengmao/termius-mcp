@@ -51,7 +51,7 @@
 | 方面 | 提供什么 |
 |---|---|
 | 读取 | `list_hosts`、`list_keychain`（只有名字，字段白名单）、`list_terminal_sessions`、`read_terminal`（当前屏幕、完整回滚，或只取上次读取之后新增的部分） |
-| 执行 | `run_command` 输入一条命令、等提示符回来，返回这条命令的输出与退出码（回显、提示符、命令文本都已剥离） |
+| 执行 | `run_command` 输入一条命令、等提示符回来，返回这条命令的输出与退出码（回显、提示符、命令文本都已剥离）。`run_bash` 用 **bash 语义**执行一条命令：在 Windows 的 PowerShell/cmd/fish 标签上，命令经文件交给 Git Bash，所以 `&&`、`||`、管道、`$(...)`、重定向都按 bash 的含义执行；在 POSIX 标签上与 `run_command` 完全一致 |
 | Shell | 交互式 shell 按标签在运行时识别——POSIX（bash/zsh/sh）、PowerShell、cmd 或 fish——绝不按连接协议猜，结果会缓存。退出码按该 shell 自己的方式取：POSIX 用 `$?`，PowerShell 用 `$LASTEXITCODE`/`$?`，cmd 用 `ERRORLEVEL`，fish 用 `$status`。`shell_info` 显示识别结果，`reset_shell` 忘掉它并重新探测 |
 | 一次多台主机 | `run_on_host` 自己完成连接、claim、执行、释放，支持单台或一组主机，逐主机返回输出与退出码，可选定间隔重复采样 |
 | root | `run_command`、`run_on_host`、`run_script` 支持 `sudo=true`：由 Termius 输入它保存的主机密码，本服务器既不读也不返回 |
@@ -94,6 +94,7 @@
 | `send_text(text, session, session_tag?)` | 输入 | 输入文本但不按回车；含换行会被拒。该 tag 必须持有 claim |
 | `send_key(key, session, session_tag?)` | 输入 | 发送一个固定清单里的控制键。该 tag 必须持有 claim |
 | `run_command(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 一条命令（不含换行），`timeout` 1–600 秒。返回输出与 `exit=N`；命令文本不会回显。PowerShell、cmd、POSIX 与 fish 都可用（标签的 shell 在第一次使用时识别一次）；`sudo=true` 以 root 执行，密码由 Termius 自己输入，且仅限 POSIX shell。带 tag 时：复用本身份的空闲标签，或开一个带 tag 的。不带 tag 时：开一个临时本地终端，跑完总是关掉（所以 `session=` 需要 tag） |
+| `run_bash(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 用 **bash 语义**执行一条命令（不含换行），`timeout` 1–600 秒。命令里含 `&&`、`\|\|`、管道、`$(...)`、重定向或 bash 引号，而目标标签不一定是 POSIX shell 时，用它代替 `run_command`。POSIX 标签与 `run_command` 完全一致；本机 PowerShell、cmd 或 fish 标签则通过一个私有文件把命令交给 Git Bash，标签自己的 shell 从不解析命令文本（引号、`$VAR`、反斜杠、`!`、中文都原样到达 bash）。经 Git Bash 执行后，标签的当前目录会同步为 bash 结束时的目录，下一条 `run_bash` / `run_command` 从这里开始。`exit N` 返回 `exit=N`，命令不存在则返回 bash 的 127。`sudo=true` 仅支持 POSIX。标签选择与临时标签规则和 `run_command` 相同（`session=` 需要 tag） |
 | `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false, session_tag?)` | **执行** | 一次调用在一台或最多 20 台主机上跑一条命令：连接（或复用）、claim、执行、释放。逐主机输出与 `exit=N`；某台失败会被报告，其余照跑。`repeat`/`interval` 采样 N 次，第 1 轮跑遍所有主机，然后等 `interval` 秒再进第 2 轮。`keep=true` 让带 tag 的标签保持 claim，需要 tag。`close_after=true` 在所有轮次结束后关掉本次调用新开的带 tag 标签；复用的标签永不关闭，始终连不上的标签保持打开以便诊断。不带 tag 时每台主机用一个临时连接，跑完立即关闭 |
 | `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false, session_tag?)` | **执行** | 运行多行脚本并返回输出与 `exit=N`。在 POSIX 主机上，脚本被上传成临时文件、就地执行、随后删除（有 `#!` 行就按它走，否则用 `sh`，或用 `interpreter` 指定）。在**本地 PowerShell 标签**上，脚本被写到本机文件再由一个小包装器执行，所以脚本文本永远不经过 PowerShell 的解析器（内联时 PowerShell 会重新加引号，脚本失败也可能报 exit 0）；用 `interpreter=`（"powershell"、"bash"、"python3"）指定解释器，或给脚本一个 `#!` 行，两者都没有就直接拒绝——不会拿一个没人指定的语言去跑。带 tag 时复用本身份的空闲标签或开一个带 tag 的；不带 tag 时用临时远程/本地标签并在脚本结束后关闭。`session=` 与 `keep=true` 需要 tag |
 | `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false, session_tag?)` | **执行** | 通过标签已有的 SSH/SFTP 连接把文件流式写入主机。终端不打任何字，也没有 256KB 键盘上限；只有密码的主机也能用，因为 Termius 已持有凭据。远端大小总会校验，64MB 以内的文件还会读回 md5 比对。`mode` 写完 chmod。不带 tag 时，`host=` 用一个传完就关的临时连接；`session=` 需要 tag |
@@ -105,17 +106,17 @@
 
 `session` 只在调用身份可见的集合内解析：即同一 `(客户端前缀, session_tag)` 的标签加上用户打开的
 标签。属于其他前缀或 tag 的标签会被报成 `matches no session`，而不是被操作。不传 `session` 时，
-`run_command` / `run_script` 复用本身份的空闲标签或开一个带 tag 的标签；`open_local_tab` 复用本
+`run_command` / `run_bash` / `run_script` 复用本身份的空闲标签或开一个带 tag 的标签；`open_local_tab` 复用本
 身份的空闲本地终端。完全省略 `session_tag` 时走的就是上面那条临时、自关闭的路径。
 
-`run_command` 用 `exit=N` 报告退出码。命令在 `timeout` 前没跑完（`timeout`），或者看起来在等输入
+`run_command` 用 `exit=N` 报告退出码；`run_bash` 相同（命令不存在时是 bash 的 127）。命令在 `timeout` 前没跑完（`timeout`），或者看起来在等输入
 （`waiting-for-input`，例如一个不是它创建的密码提示）时，此刻还没有退出码，返回 `exit=?` 与那个
 状态；接着用 `read_terminal` 看、用 `send_key` 送键。没跑完的命令还会把标签堵住：在
 `send_key('ctrl-c')` 被确认真的把干净提示符换回来之前，下一个输入调用会被拒。
 
 ## 输入安全模型
 
-输入类工具（`run_command`、`send_key`、`send_text`）依次过这些检查；任何一项不过就拒绝调用，且
+输入类工具（`run_command`、`run_bash`、`send_key`、`send_text`）依次过这些检查；任何一项不过就拒绝调用，且
 **一个字都不会打进去**。
 
 1. **单窗口。** 如果打开了多个 Termius 主窗口，输入与 claim 全部拒绝（见 [多窗口](#多窗口)）。
@@ -311,11 +312,21 @@ MCP 服务器、注册 `termius-remote-ops` 技能、首次启动时自动准备
 `mcp` + `websockets`）——不用手写 `mcpServers` 条目，不用复制 `SKILL.md`，也不用自己建 venv。
 
 ```bash
-dsh plugin add "github:wuzhengmao/termius-mcp#<sha>&path:plugins/deepseek-harness"
+dsh plugin add dsh-termius-mcp@0.2.0
 ```
 
-bundle 内自带一份 `server.py`；引导日志写在 `<DSH_HOME>/logs/termius-mcp.log`。
-前置条件、引导流程与排障见 [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md)。
+> 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像）且尚未同步到该版本，
+> 可对这一次安装临时指定官方源：
+>
+> ```bash
+> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> ```
+
+发布包里已包含 `runtime/server.py` 与 `runtime/bridge.js`（打包时从仓库根生成）；
+引导日志写在 `<DSH_HOME>/logs/termius-mcp.log`。前置条件、引导流程与排障见
+[plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md)。
+
+插件发布到 npm；维护者发版时，在仓库的 `Publish to npm` GitHub Action（`.github/workflows/publish.yml`，`workflow_dispatch`）里手动触发，详细步骤见 [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md) 的「发布」章节。
 
 ### 配置
 
