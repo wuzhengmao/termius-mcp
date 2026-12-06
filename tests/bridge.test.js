@@ -438,7 +438,7 @@ test('connectHost refuses an ambiguous address and names the candidate ids', () 
   const b = HOST('docker-harbor', { address: '192.0.2.84', local_id: 146 });
   const { calls, kc } = withList([a, b]);
   assert.throws(() => kc.connectHost('192.0.2.84', true), e => {
-    assert.match(e.message, /2 saved hosts have address 10\.168\.4\.84/);
+    assert.match(e.message, /2 saved hosts have address 192\.0\.2\.84/);
     assert.ok(e.message.includes('#145') && e.message.includes('#146'));
     return true;
   });
@@ -448,7 +448,7 @@ test('connectHost refuses an ambiguous address and names the candidate ids', () 
 test('connectHost reports a missing address and a missing local_id by name', () => {
   const { kc } = withList([HOST('web-1')]);
   assert.throws(() => kc.connectHost('192.0.2.99', true),
-                /no saved host has address 10\.168\.4\.99 \(see list_hosts\)/);
+                /no saved host has address 192\.0\.2\.99 \(see list_hosts\)/);
   assert.throws(() => kc.connectHost('#99999', true),
                 /no saved host has local_id 99999 \(see list_hosts\)/);
 });

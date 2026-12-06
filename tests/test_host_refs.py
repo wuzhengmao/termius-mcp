@@ -19,7 +19,7 @@ def host(local_id, label, address, **kw):
 
 HOSTS = [
     host(80, "web-1", "10.0.0.1", group="prod", auth="key", os="debian"),
-    host(84, None, "192.0.2.118", group="PROD", os="centos"),
+    host(84, None, "192.0.2.118", group="OPS", os="centos"),
     host(145, "docker-harbor", "192.0.2.84"),
     host(146, "docker-harbor", "192.0.2.84", auth="none", os="centos"),
     host(200, "devbox", "192.0.2.1", auth="key"),
@@ -50,12 +50,12 @@ def test_list_hosts_shows_label_or_address_and_ends_with_the_local_id(hb):
 def test_list_hosts_keeps_the_original_field_order_before_the_id(hb):
     rows = run(server.list_hosts()).splitlines()
     assert rows[0] == "web-1\troot@10.0.0.1:22\tgroup=prod\tauth=key\tos=debian\t#80"
-    assert rows[1] == ("192.0.2.118\troot@192.0.2.118:22\tgroup=PROD\tauth=password"
+    assert rows[1] == ("192.0.2.118\troot@192.0.2.118:22\tgroup=OPS\tauth=password"
                        "\tos=centos\t#84")
 
 
 def test_list_hosts_filter_still_works(hb):
-    out = run(server.list_hosts("PROD"))
+    out = run(server.list_hosts("OPS"))
     assert "#84" in out and "web-1" not in out
 
 
