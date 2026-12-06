@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.0 - 2026-12-06
+
+### Added
+- `docs/INSTALL.zh-CN.md`: a complete Chinese installation guide covering one new machine
+  end to end — starting Termius with the debug port (including the full-restart trap), venv
+  vs uv, the DSH plugin bundle and its three path edits, the Claude Code registration plus
+  the `permissions.allow` entry that is required or headless calls are silently denied, a
+  seven-step verification checklist, the `(prefix, session_tag)` identity model, house rules
+  for which channel runs what, and troubleshooting.
+- The README setup section now links to it.
+
 ## 0.12.0 - 2026-12-06
 
 ### Fixed

@@ -243,6 +243,11 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
 ## Setup
 
+> **中文完整安装说明（含 DSH 插件与 Claude Code 两处接线）：[docs/INSTALL.zh-CN.md](docs/INSTALL.zh-CN.md)**
+>
+> 下面是最小步骤；中文文档额外覆盖了 DSH 的插件包配置、`TERMIUS_CLIENT` 身份、
+> Claude Code 的工具权限放行（漏了会静默拒绝）、验证清单与故障排查。
+
 1. Start Termius with a debug port (see [SECURITY.md](SECURITY.md) first). It must be a **full
    restart** — a running instance ignores the flag, and a second launch just focuses the first:
 
