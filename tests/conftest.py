@@ -37,8 +37,8 @@ TOOL_NAMES = (
     "list_hosts", "connect_host", "open_local_tab", "run_on_host", "put_file",
     "get_file", "run_script", "list_keychain", "list_terminal_sessions",
     "claim_terminal", "release_terminal", "rename_tab", "close_tab", "close_all",
-    "read_terminal", "send_text", "send_key", "run_command", "shell_info",
-    "reset_shell",
+    "read_terminal", "send_text", "send_key", "run_command", "run_bash",
+    "shell_info", "reset_shell",
 )
 
 

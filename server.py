@@ -2631,6 +2631,131 @@ async def _run_script_local(p: Page, s: dict, text: str, args: str,
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# ---------- bash semantics on a non-POSIX local tab -------------------------
+# A Windows Local Terminal tab runs PowerShell (5.1 rejects `&&` outright), cmd or fish,
+# where `a && b`, `$(...)` and `> file` mean something else or nothing. run_bash writes
+# the line to a file and has Git Bash read it, so the tab's own shell only ever sees the
+# paths of this call's files. A trap in that file records where bash ended, and the tab
+# is moved there afterwards so the next command starts in the same directory.
+
+def _fish_quote(value: str) -> str:
+    """One fish argument. Single quotes keep `$` literal; only \\ and ' need escaping."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _bash_launch(kind: str, bash: str, script: Path) -> str:
+    """The one line typed into the tab: shell-specific quoting of two paths this server
+    made. The caller's command is NOT part of it."""
+    if kind == "powershell":
+        return f"& {_ps_quote(bash)} {_ps_quote(str(script))}"
+    if kind == "cmd":
+        return f'"{bash}" "{script}"'
+    # fish: forward slashes for both, so native and MSYS fish agree on the path
+    return (f"{_fish_quote(bash.replace(chr(92), '/'))} "
+            f"{_fish_quote(script.as_posix())}")
+
+
+def _bash_script(command: str, cwd_file: Path) -> str:
+    """The file Git Bash executes. The EXIT trap is what survives `exit N` and still
+    leaves the ending directory behind; the command line itself is untouched, so quotes,
+    `$`, backslashes and `!` mean to bash exactly what they mean in bash."""
+    return ("__kc_cwd_file=" + shlex.quote(cwd_file.as_posix()) + "\n"
+            + "trap 'printf \"%s\" \"$(pwd -W 2>/dev/null || pwd)\" > "
+              "\"$__kc_cwd_file\"' EXIT\n"
+            + command + "\n")
+
+
+def _native_path(path: str) -> str:
+    """A path bash reported, as PowerShell/cmd take it. Git Bash says `C:/...` (pwd -W)
+    or `/c/...` (plain pwd). A POSIX tab never reaches this."""
+    if os.name != "nt":
+        return path
+    if path.startswith("//"):
+        return "\\\\" + path[2:].replace("/", "\\")
+    drive = re.fullmatch(r"/([A-Za-z])/(.*)", path)
+    if drive:
+        path = f"{drive.group(1).upper()}:/{drive.group(2)}"
+    return path.replace("/", "\\")
+
+
+def _cd_cmd(kind: str, path: str) -> str:
+    if kind == "powershell":
+        return f"Set-Location -LiteralPath {_ps_quote(path)}"
+    if kind == "cmd":
+        return f'cd /d "{path}"'
+    return f"cd {_fish_quote(path.replace(chr(92), '/'))}"
+
+
+async def _run_bash_git(p: Page, s: dict, kind: str, command: str,
+                        timeout: int) -> tuple[dict, str | None]:
+    """Run one line under Git Bash; (result, the directory bash ended in or None).
+
+    The script and its cwd file live in a private directory that is removed when the
+    call ends. Only _bash_launch's two paths are typed into the terminal."""
+    bash = _git_bash()
+    if not bash:
+        raise ValueError(
+            "run_bash runs this line with bash semantics through Git Bash, but Git Bash "
+            "was not found (looked for " + GIT_BASH_PATHS[0] + " and for bash/sh on "
+            "PATH). Install Git for Windows, or use run_command to run the line in this "
+            "tab's own shell.")
+    XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmpdir = Path(tempfile.mkdtemp(prefix="kcbash-", dir=str(XFER_DIR)))
+    try:
+        cwd_file = tmpdir / "cwd.txt"
+        script = tmpdir / "command.sh"
+        script.write_text(_bash_script(command, cwd_file), encoding="utf-8",
+                          newline="\n")
+        out = await _exec(p, s, _bash_launch(kind, bash, script), timeout)
+        try:
+            cwd = cwd_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            cwd = ""
+        return out, cwd or None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def _sync_bash_cwd(p: Page, s: dict, kind: str, cwd: str,
+                         timeout: int) -> str:
+    """Move the tab to where bash ended. A note is returned only when it could not."""
+    path = _native_path(cwd)
+    try:
+        out = await _exec(p, s, _cd_cmd(kind, path), min(timeout, 30))
+    except Exception as e:
+        return f"\n(cwd was not synced to {path}: {e})"
+    if out["status"] != "done" or out["rc"] != 0:
+        return (f"\n(cwd was not synced to {path}: exit={out['rc']} "
+                f"status={out['status']})")
+    return ""
+
+
+async def _run_bash_locked(p: Page, s: dict, command: str, timeout: int,
+                           sudo: bool) -> tuple[dict, str]:
+    """One run_bash line, with the tab lock already held."""
+    _raise_if_dirty(s)
+    shell = await _ensure_shell(p, s)
+    kind = shell.get("kind")
+    if kind == "posix":
+        return await _exec(p, s, command, timeout, sudo=sudo), ""
+    if sudo:
+        raise ValueError(f"sudo=true is only supported on a POSIX shell; this tab is "
+                         f"{_shell_name(shell)}")
+    if (s.get("protocol") or "").lower() != "local":
+        raise ValueError(
+            f"run_bash runs Git Bash on THIS machine, but this tab is a REMOTE "
+            f"{_shell_name(shell)} session; the line would run on the wrong computer. "
+            "Use run_command (the remote shell) or run_on_host.")
+    out, cwd = await _run_bash_git(p, s, kind, command, timeout)
+    if out["status"] != "done":
+        return out, ""                     # the tab is blocked; do not type a cd into it
+    if not cwd:
+        return out, ("\n(bash did not report its ending directory (an `exec`, or the "
+                     "line's own EXIT trap, replaces the one set here); the tab's "
+                     "current directory was left unchanged)")
+    return out, await _sync_bash_cwd(p, s, kind, cwd, timeout)
+
+
 @mcp.tool(annotations=EXEC)
 async def run_script(script: str | None = None, local_path: str | None = None,
                      host: str | None = None, session: str | None = None,
@@ -3684,6 +3809,86 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
                     out = await _exec(p, s, command, timeout, sudo=sudo)
                     _touch_claim(s, tag)
     return _fmt_result(s["name"], out, MAX_LINES)
+
+
+@mcp.tool(annotations=EXEC)
+async def run_bash(command: str, session: str | None = None, timeout: int = 30,
+                   sudo: bool = False, session_tag: str | None = None) -> str:
+    """EXECUTE one command line with BASH semantics and return its OUTPUT and its EXIT
+    CODE (`exit=N`). Use this instead of run_command when the line contains `&&`, `||`,
+    a pipe, `$(...)`, a redirection or bash quoting and the tab may not be a POSIX shell:
+    on a Windows Local Terminal (PowerShell, cmd or fish) the line is run by Git Bash,
+    not typed into the tab's own shell, so it means on every tab what it means in bash.
+    On a POSIX tab this is exactly run_command.
+
+    The line goes to a file Git Bash reads; the tab's shell never parses it, so quotes,
+    `$VAR`, backslashes, `!` and Chinese reach bash unchanged. After a Git Bash run the
+    tab's current directory is moved to where bash ended, so the next run_bash /
+    run_command starts there. `exit N` comes back as `exit=N`, and a missing command as
+    bash's 127.
+
+    With `session_tag`, the tag's idle tab is reused (or a tagged Local Terminal is
+    opened), and `session=` may name a tab that tag has claimed. Without it, a temporary
+    Local Terminal is opened, the line runs there, and the tab is closed immediately --
+    whether it succeeded, failed or timed out. `session=` needs a tag, because an
+    untagged call must not keep or close a tab it did not create.
+
+    One line per call (no newlines): use `run_script(interpreter="bash")` for a multi-line
+    script. `sudo=true` is supported on a POSIX shell only; on PowerShell/cmd/fish the
+    call is refused instead of running with different privileges. A non-POSIX REMOTE tab
+    is refused too: Git Bash is on this machine, so the line would run on the wrong
+    computer. Still running or waiting for input at `timeout`: returns what it has with a
+    status and the tab is blocked until send_key('ctrl-c'), exactly like run_command."""
+    if "\n" in command or "\r" in command:
+        raise ValueError("one command per call (no newlines); use "
+                         'run_script(interpreter="bash") for a multi-line bash script')
+    if not command.strip():
+        raise ValueError("empty command")
+    timeout = max(1, min(timeout, 600))
+    tag = _sanitize_session_tag(session_tag)
+    if not tag:
+        if session is not None:
+            raise RuntimeError("run_bash 的 session= 需要 session_tag；未传时临时 tab "
+                               "不属于调用方。请传 session_tag 后重试。")
+        async with Page() as p:
+            if p.windows > 1:
+                raise RuntimeError(_window_warning(p) + " Nothing was run.")
+            s = await _open_temp_local(p)
+            out, note, err = None, "", None
+            try:
+                async with _tab_lock(s):
+                    out, note = await _run_bash_locked(p, s, command, timeout, sudo)
+            except Exception as e:
+                err = e
+            finally:
+                close_note = await _close_temp(p, s)
+            if err is not None:
+                if "未能关闭" in close_note:
+                    raise RuntimeError(f"{err}; {close_note}") from err
+                raise err
+            temp_note = _temp_note(s, True)
+            tail = "\n".join(x for x in (note, temp_note) if x)
+            return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{tail}" if tail else "")
+
+    async with _tag_lock(tag):
+        async with Page() as p:
+            if session is not None:
+                s = await _resolve(p, session, strict=True, tag=tag)
+                async with _tab_lock(s):
+                    _require_claim(s, tag)
+                    out, note = await _run_bash_locked(p, s, command, timeout, sudo)
+                    _touch_claim(s, tag)
+            else:
+                sessions = await p.call("sessions")
+                _sweep_markers(sessions, tag=tag)
+                s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
+                if s is None:
+                    s = await _open_tagged_local(p, tag)
+                async with _tab_lock(s):
+                    _require_claim(s, tag)
+                    out, note = await _run_bash_locked(p, s, command, timeout, sudo)
+                    _touch_claim(s, tag)
+    return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
 
 
 @mcp.tool(annotations=READ)
