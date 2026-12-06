@@ -189,6 +189,8 @@ class FakeBridge:
         self.sftp_get_md5 = None
         self.sftp_disabled = False
         self.closed = []               # tab ids closeTab() removed
+        self.titles = {}               # tab id -> title set through renameTab()
+        self.rename_calls = []         # (tab id, title), in order
         # The existing end-to-end tests describe a tab whose shell was already identified
         # (what a reused tab looks like). Seeding the cache keeps their `sent` / `ran`
         # assertions about the caller's command only; test_shell_detection.py clears it
@@ -321,6 +323,18 @@ class FakeBridge:
                                       "version": "test", "at": time.time(),
                                       "evidence": "(fake local)"})
         return {"id": tid, "name": t.name}
+
+    def _renameTab(self, tid, title):
+        """Real Termius updates the tab bar and session title; the fake records the title
+        without changing the tab's name, so tests that locate a tab by its original host
+        label keep working. Naming tests read `titles`."""
+        if tid not in self.terms:
+            raise RuntimeError(f"tab {str(tid)[:8]} is not open in Termius")
+        if not title:
+            raise RuntimeError("the new tab title is empty")
+        self.titles[tid] = title
+        self.rename_calls.append((tid, title))
+        return {"id": tid, "path": f"/tabs/terminals/{tid}", "title": title}
 
     def _closeTab(self, tid):
         """Termius removed the tab from state.terminal.all/tabs; the fake removes it from

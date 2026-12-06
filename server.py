@@ -143,9 +143,11 @@ Tabs and claims
   session opened is never taken implicitly, and one claimed by another session is never
   taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
 - A claim ends with release_terminal, when this process exits, or after 15 idle minutes.
-- open_local_tab opens a NEW Local Terminal tab in the current window, waits for its
-  prompt and claims it. Every call is a new tab; it never reuses or touches the user's
-  Local Terminal. Use it when the user should watch local commands run.
+- open_local_tab reuses this session's idle Local Terminal tab; if that tab is busy it
+  waits a short bounded time and then opens another, never interrupting it. new_tab=true
+  forces a separate tab. The user's Local Terminal is never reused. New tabs are named
+  cc-<short> (Claude Code), dsh-<short> (DSH) or agent-<short>, with -2/-3 for more; a
+  reused tab is not renamed. rename_tab(session, name) renames an own tab only.
 - close_tab closes one tab only if THIS session opened it; close_all does the same for all
   of them. A user's tab or another session's tab is refused, never closed silently.
   run_on_host(close_after=true) closes only the tabs that call itself newly opened.
@@ -553,13 +555,15 @@ def _opened_path(tab_id: str) -> Path:
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".opened")
 
 
-def _mark_opened(tab_id: str, target: dict | None = None) -> None:
-    """Record that connect_host (not a human) opened this tab, so list_terminal_sessions
-    can say whose it is and _reuse_tab can tell it apart from a human's tab. Outlives the
-    opener (reuse still needs a token match), and is swept when the tab goes away.
+def _mark_opened(tab_id: str, target: dict | None = None,
+                 title: str | None = None) -> None:
+    """Record that this server opened this tab, so list_terminal_sessions can say whose
+    it is and reuse can tell it apart from a human's tab. Outlives the opener (reuse still
+    needs a token match), and is swept when the tab goes away.
 
     `target` is the saved host it was opened for. It is written down because a label-less
-    host has no session label to match on later, and its address may be shared."""
+    host has no session label to match on later, and its address may be shared. `title` is
+    the automatic name given to a new tab; reused tabs keep whatever title they have."""
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {"session": OWNER["session"], "token": OWNER["token"],
                "pid": OWNER["pid"], "at": time.time()}
@@ -567,6 +571,8 @@ def _mark_opened(tab_id: str, target: dict | None = None) -> None:
         payload.update({"host_local_id": target.get("local_id"),
                         "label": target.get("label"),
                         "address": target.get("address")})
+    if title:
+        payload["title"] = title
     _write_json(_opened_path(tab_id), payload, ".otmp")
 
 
@@ -595,6 +601,71 @@ def _forget_tab(tab_id: str) -> None:
         safe = re.sub(r"[^A-Za-z0-9_-]", "_", tab_id)
         _unlink_if_unlocked(LOCK_DIR / f"{safe}.lock")
     _LAST_ROW.pop(tab_id, None)
+
+
+def _write_opened_title(tab_id: str, title: str) -> None:
+    opened = _read_opened(tab_id)
+    if opened is not None:
+        opened["title"] = title
+        _write_json(_opened_path(tab_id), opened, ".otmp")
+
+
+def _session_short_id(raw: str) -> str:
+    """The first 8 alphanumerics of a client session id. DSH prefixes its value with
+    `session-`, so that prefix is dropped before taking the short form."""
+    raw = re.sub(r"^session-", "", str(raw or ""), flags=re.IGNORECASE)
+    clean = re.sub(r"[^A-Za-z0-9]", "", raw)
+    return (clean or uuid.uuid4().hex)[:8]
+
+
+def _client_tag() -> tuple[str, str]:
+    """(prefix, short id) for this MCP process. CLAUDECODE wins over DSH_* because DSH
+    launches Claude Code as a child, which inherits both sets of variables."""
+    if os.environ.get("CLAUDECODE"):
+        return "cc", _session_short_id(
+            os.environ.get("CLAUDE_CODE_SESSION_ID") or OWNER["token"])
+    dsh = os.environ.get("DSH_SESSION_ID")
+    if dsh:
+        return "dsh", _session_short_id(dsh)
+    return "agent", _session_short_id(OWNER["token"])
+
+
+def _base_tab_title(host: str | None = None) -> str:
+    prefix, short = _client_tag()
+    title = f"{prefix}-{short}"
+    if host:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(host)).strip("-")[:48]
+        if slug:
+            title += f"-{slug}"
+    return title[:80]
+
+
+async def _next_tab_title(p: Page, host: str | None = None) -> str:
+    """A title for a NEW tab that is unique among the live tabs this session owns.
+    The first one is `cc-<short>` (or `dsh-`/`agent-`), the second `...-2`, and so on.
+    Stale .opened files for tabs Termius no longer has are ignored, so reopening after a
+    user closed an agent tab starts at the base name again."""
+    base = _base_tab_title(host)
+    titles = set()
+    for s in await p.call("sessions"):
+        opened = _read_opened(s["id"]) or {}
+        if opened.get("title"):
+            titles.add(opened["title"])      # includes another process of the same client
+        elif _owns_tab(s):
+            titles.add(s.get("name") or "")
+    title = base
+    n = 2
+    while title in titles:
+        title = f"{base}-{n}"
+        n += 1
+    return title[:90]
+
+
+async def _rename_tab(p: Page, s: dict, title: str) -> None:
+    """Set a tab's visible title (the UPDATE_TAB_TITLE action needs the tab path, which
+    the bridge resolves from the terminal id) and remember it in the ownership record."""
+    await p.call("renameTab", s["id"], title)
+    _write_opened_title(s["id"], title)
 
 
 # ---------- dirty tabs ------------------------------------------------------
@@ -1270,8 +1341,13 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                 raise RuntimeError(f"{what} for {shown} within {wait}s; nothing was "
                                    "claimed. Check list_terminal_sessions.")
             s = new[0]
+            title = await _next_tab_title(p, target.get("label") or target.get("address"))
             with _claims_mutex():
-                _mark_opened(s["id"], target)
+                _mark_opened(s["id"], target, title=title)
+            # New tab, so this is the one naming dispatch allowed by the "do not rewrite
+            # a reused tab's title" rule. A failure here must not lose a connected tab.
+            with contextlib.suppress(Exception):
+                await _rename_tab(p, s, title)
             if ready and s["connected"]:
                 # A new tab reports connected before its shell has drawn a prompt. Wait
                 # for it here so the first run_on_host does not have to be retried.
@@ -1351,16 +1427,90 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
 HOSTS_MAX = 20
 
 
+async def _idle_own_local_tab(p: Page, sessions: list[dict],
+                              wait: float) -> dict | None:
+    """One of this session's Local Terminal tabs that is sitting at a prompt and is not
+    dirty or claimed by another session. Waits up to `wait` seconds for a busy tab to
+    return; never interrupts it. None means "open a new tab"."""
+    own = [s for s in sessions
+           if s.get("connected") and (s.get("protocol") or "").lower() == "local"
+           and _owns_tab(s) and not _dirty_reason(s["id"])]
+    if not own:
+        return None
+    with _claims_mutex():
+        claims = {s["id"]: _read_claim(s["id"]) for s in own}
+    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]])]
+    if not usable:
+        return None
+    usable.sort(key=lambda s: ((_read_opened(s["id"]) or {}).get("at", 0), s["id"]))
+
+    async def pick_now() -> dict | None:
+        for s in usable:
+            if _dirty_reason(s["id"]):
+                continue
+            if _claim_for_run(s, claim=False) is None:
+                continue
+            try:
+                data = await p.call("read", s["id"])
+            except Exception:
+                continue
+            if not _at_prompt(data):
+                continue
+            if _claim_for_run(s, True) is None:
+                continue
+            return s
+        return None
+
+    s = await pick_now()
+    if s is not None:
+        return s
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, wait)
+    while loop.time() < deadline:
+        await asyncio.sleep(0.4)
+        s = await pick_now()
+        if s is not None:
+            return s
+    return None
+
+
 @mcp.tool(annotations=EXEC)
-async def open_local_tab() -> str:
-    """Open a NEW Local Terminal tab in the current Termius window, wait until its prompt
-    is ready, claim it, and record it as opened by this session. Every call opens a new
-    tab: it never reuses or touches the user's Local Terminal (or any other existing
-    tab). The returned session id works with run_command / shell_info / close_tab; use
-    close_tab or close_all when done."""
+async def open_local_tab(new_tab: bool = False) -> str:
+    """Get a Local Terminal tab for this session. By default it REUSES this session's
+    existing Local Terminal tab when that tab is at a prompt (if it is busy, waits a
+    short bounded time and then opens another, never interrupting the running program).
+    `new_tab=true` forces a separate tab. The user's own Local Terminal is never reused,
+    claimed or touched.
+
+    A new tab gets an automatic name (`cc-<short>`, `dsh-<short>` or `agent-<short>`,
+    +2/+3 for further tabs); reuse does not rewrite a title. Reusing a shell keeps its
+    working directory and variables -- that is what makes it one continuous work tab.
+    Pass `new_tab=true` for a clean shell. The returned session id works with
+    run_command / shell_info / rename_tab / close_tab."""
     async with Page() as p:
         if p.windows > 1:
             raise RuntimeError(_window_warning(p) + " Nothing was opened.")
+        sessions = await p.call("sessions")
+        _sweep_markers(sessions)
+        if not new_tab:
+            s = await _idle_own_local_tab(p, sessions, REUSED_PROMPT_WAIT)
+            if s is not None:
+                _touch_claim(s)
+                opened = _read_opened(s["id"]) or {}
+                if not opened.get("title") and \
+                        (s.get("name") or "").startswith("Local Terminal"):
+                    title = await _next_tab_title(p)
+                    try:
+                        await _rename_tab(p, s, title)
+                    except Exception:
+                        pass
+                    else:
+                        s["name"] = title
+                with contextlib.suppress(Exception):
+                    await _ensure_shell(p, s)
+                return (f"[{s['name']}] reused existing tab {s['id'][:8]} — connected. "
+                        f"Claimed by this session; use session='{s['id'][:8]}'.")
+
         res = await p.call("openLocalTab")
         new_id = res.get("id") if isinstance(res, dict) else None
         if not new_id:
@@ -1376,7 +1526,8 @@ async def open_local_tab() -> str:
         if s is None:
             raise RuntimeError(f"Termius opened tab {new_id[:8]} but it is not in the "
                                "session list; nothing was claimed")
-        _mark_opened(s["id"])
+        title = await _next_tab_title(p)
+        _mark_opened(s["id"], title=title)
         if _claim_for_run(s, True) is None:
             raise RuntimeError(f"the new tab {s['id'][:8]} was claimed by another session "
                                "before this call could claim it")
@@ -1397,6 +1548,12 @@ async def open_local_tab() -> str:
                 s = live            # the fresh record, not the one from before the wait
                 break
             await asyncio.sleep(0.2)
+        try:
+            await _rename_tab(p, s, title)
+        except Exception:
+            pass                        # the tab is usable even if naming failed
+        else:
+            s["name"] = title
         # Populate the per-tab shell cache now, so shell_info reports powershell (or
         # whatever the local shell really is) before the first caller command. A failed
         # probe must not turn a successfully opened tab into a failed call.
@@ -2156,6 +2313,29 @@ async def release_terminal(session: str) -> str:
                                "this session; only its owner can release it")
         _claim_path(s["id"]).unlink(missing_ok=True)
     return f"[{s['name']}] released" if c else f"[{s['name']}] was not claimed"
+
+
+@mcp.tool(annotations=EXEC)
+async def rename_tab(session: str, name: str) -> str:
+    """Rename one terminal tab that THIS session opened. The user's tab, another
+    session's tab, and an own tab another live session has claimed are refused. The new
+    title is also remembered in the ownership record, so later auto-numbering does not
+    reuse it."""
+    _one_line(name, "name")
+    title = name.strip()
+    if not title:
+        raise ValueError("name is empty")
+    async with Page() as p:
+        s = await _resolve(p, session, strict=True)
+        if not _owns_tab(s):
+            raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this "
+                               "session; refusing to rename it")
+        claim = _read_claim(s["id"])
+        if claim and not _mine(claim):
+            raise RuntimeError(f"tab {s['name']} is claimed by {_describe(claim)}; refusing "
+                               "to rename it")
+        await _rename_tab(p, s, title)
+    return f"[{s['name']}] renamed to {title}"
 
 
 @mcp.tool(annotations=EXEC)

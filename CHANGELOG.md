@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.10.0 - 2026-12-06
+
+### Added
+- One work tab per session: `open_local_tab()` now **reuses this session's idle Local
+  Terminal tab** instead of opening a new one on every call. If that tab is busy, it
+  waits a short bounded time and then opens another; it never interrupts the running
+  program. `new_tab=true` forces a separate tab. A tab the user opened is never reused.
+- New tabs are auto-named by client: `cc-<short>` for Claude Code, `dsh-<short>` for DSH,
+  `agent-<short>` when neither is set, with `-2`/`-3` for further tabs. `CLAUDECODE` is
+  checked before `DSH_*` because DSH launches Claude Code as a child and both sets are
+  present there. Remote tabs include the host: `cc-<short>-192.0.2.10`. Reused tabs are
+  never renamed.
+- `rename_tab(session, name)` explicitly renames a tab this session opened; the user's
+  tab, another session's tab and an own tab claimed by another live session are refused.
+- `close_tab` / `close_all` remain the end-of-work cleanup; they are no longer needed
+  between commands.
+
+### Changed
+- `open_local_tab()`'s default behaviour changed from "always open a new tab" to "reuse
+  this session's idle Local Terminal tab"; the optional `new_tab=true` restores the old
+  behaviour. The tests that asserted "two opens get different ids" and "never reuse an
+  own tab" were updated for this requirement change.
+- `connect_host` / `run_on_host` new remote tabs are auto-named with the client prefix and
+  host; `run_on_host` still reuses its idle own tab and a busy remote tab is still refused
+  after a bounded wait rather than interrupted.
+
 ## 0.9.0 - 2026-12-06
 
 ### Added

@@ -136,6 +136,32 @@
     return out;
   };
 
+  // The tab id accepted by UPDATE_TAB_TITLE is the tab PATH, not the terminal/session
+  // uuid. This is the same mapping closeTab needs.
+  const terminalTabEntry = id => {
+    const st = state();
+    const all = st.terminal && st.terminal.all ? st.terminal.all : {};
+    if (!all[id]) {
+      throw new Error('tab ' + String(id).slice(0, 8) + ' is not open in Termius');
+    }
+    const rawTabs = st.terminal.tabs;
+    const tabs = Array.isArray(rawTabs) ? rawTabs
+      : (rawTabs && typeof rawTabs === 'object' ? Object.values(rawTabs) : []);
+    const matches = tabs.filter(t => t && t.terminalId === id
+      && (t.tabType === undefined || t.tabType === null || t.tabType === 'terminalTab'));
+    if (matches.length === 0) {
+      throw new Error('tab ' + String(id).slice(0, 8) + ' has no tab path in '
+        + 'state.terminal.tabs; Termius may be mid-update');
+    }
+    if (matches.length > 1) {
+      throw new Error('tab ' + String(id).slice(0, 8) + ' has ' + matches.length
+        + ' tab paths; refusing to guess');
+    }
+    const path = matches[0].id;
+    if (!path) throw new Error('the tab path for ' + String(id).slice(0, 8) + ' is empty');
+    return { path, entry: matches[0], all: all[id] };
+  };
+
   // ---- SFTP over the tab's EXISTING ssh2 connection ------------------------
   // Opening the subsystem on the same client keeps the tab itself untouched (we close
   // only the SFTP channel, never the client). c.end would close the whole SSH session.
@@ -810,6 +836,40 @@
         return { id: pick, name: after[pick].title || 'Local Terminal' };
       }
       throw new Error('Termius did not create a local terminal tab');
+    },
+
+    // Rename a tab with the action the real UI reducer listens to. PATCH_TERMINAL_TAB and
+// UPDATE_TERMINAL_TITLE both look successful but leave the tab bar unchanged; this one
+// needs the tab PATH and updates state.terminal.tabs[].title and terminal.title together.
+    async renameTab(id, title) {
+      const text = String(title == null ? '' : title);
+      if (!text) throw new Error('the new tab title is empty');
+      const { path, entry, all } = terminalTabEntry(id);
+      const store = findStore();
+      if (!store || typeof store.dispatch !== 'function') {
+        throw new Error('Termius Redux store is not reachable; cannot rename the tab');
+      }
+      const windowId = entry.windowId != null ? entry.windowId : all.windowId;
+      const meta = { scope: 'local' };
+      if (windowId != null) meta.windowId = windowId;
+      store.dispatch({ type: 'UPDATE_TAB_TITLE', payload: { tabId: path, title: text },
+                       meta: meta });
+      for (let i = 0; i < 15; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        const after = state();
+        const terminal = after.terminal && after.terminal.all
+          ? after.terminal.all[id] : null;
+        const rawTabs = after.terminal && after.terminal.tabs;
+        const tabs = Array.isArray(rawTabs) ? rawTabs
+          : (rawTabs && typeof rawTabs === 'object' ? Object.values(rawTabs) : []);
+        const tab = tabs.find(t => t && t.id === path);
+        if (terminal && terminal.title === text && tab && tab.title === text) {
+          return { id: id, path: path, title: text };
+        }
+      }
+      throw new Error('Termius did not change the title of tab '
+        + String(id).slice(0, 8) + ' (UPDATE_TAB_TITLE was dispatched but the state '
+        + 'still shows the old title)');
     },
 
     input(id, data) {
