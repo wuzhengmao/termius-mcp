@@ -10,6 +10,9 @@ import { test } from 'node:test'
 import { RuntimeBootstrapError } from '../lib/provision.mjs'
 import { apply, inject, name } from '../lib/index.js'
 
+/** 测试用空诊断日志：不写真实文件。 */
+const noopTrace = () => {}
+
 /** 记录调用的假 ctx。 */
 function createContext() {
   const disposers = []
@@ -82,7 +85,9 @@ test('元数据：只有具名导出，名字与 inject 固定', () => {
 
 test('apply 同步注册 skill，且不返回任何值', () => {
   const { ctx, skills } = createContext()
-  const result = apply(ctx, { bootstrap: () => new Promise(() => {}) })
+  const result = apply(ctx, {
+    trace: noopTrace,
+    bootstrap: () => new Promise(() => {}) })
   assert.equal(result, undefined)
   assert.equal(skills.length, 1)
   assert.equal(skills[0].name, 'termius-remote-ops')
@@ -92,14 +97,18 @@ test('apply 同步注册 skill，且不返回任何值', () => {
 test('引导未完成时不得注册 MCP 服务器', async () => {
   const gate = deferred()
   const { ctx, mcp } = createContext()
-  apply(ctx, { bootstrap: () => gate.promise })
+  apply(ctx, {
+    trace: noopTrace,
+    bootstrap: () => gate.promise })
   await flush()
   assert.equal(mcp.length, 0)
 })
 
 test('引导完成后注册一次，参数指向包内 runtime 与 venv 解释器', async () => {
   const { ctx, mcp } = createContext()
-  apply(ctx, { bootstrap: async () => READY })
+  apply(ctx, {
+    trace: noopTrace,
+    bootstrap: async () => READY })
   await flush()
   assert.equal(mcp.length, 1)
   const [{ serverName, entry }] = mcp
@@ -116,7 +125,9 @@ test('引导完成后注册一次，参数指向包内 runtime 与 venv 解释�
 
 test('删掉 skill 注册后不再有注册项', async () => {
   const { ctx, skills, unload } = createContext()
-  apply(ctx, { bootstrap: async () => READY })
+  apply(ctx, {
+    trace: noopTrace,
+    bootstrap: async () => READY })
   await flush()
   assert.equal(skills.length, 1)
   unload()
@@ -126,7 +137,9 @@ test('删掉 skill 注册后不再有注册项', async () => {
 test('卸载后引导完成也不注册 MCP', async () => {
   const gate = deferred()
   const { ctx, mcp, unload } = createContext()
-  apply(ctx, { bootstrap: () => gate.promise })
+  apply(ctx, {
+    trace: noopTrace,
+    bootstrap: () => gate.promise })
   await flush()
   unload()
   gate.resolve(READY)
@@ -137,6 +150,7 @@ test('卸载后引导完成也不注册 MCP', async () => {
 test('Python 引导失败只降级，不抛异常', async () => {
   const { ctx, mcp, skills } = createContext()
   apply(ctx, {
+    trace: noopTrace,
     bootstrap: async () => {
       throw new RuntimeBootstrapError('找不到 Python 3.11+')
     },
@@ -149,6 +163,7 @@ test('Python 引导失败只降级，不抛异常', async () => {
 test('意外异常同样不抛，skill 仍在', async () => {
   const { ctx, mcp, skills } = createContext()
   apply(ctx, {
+    trace: noopTrace,
     bootstrap: async () => {
       throw new Error('boom')
     },
@@ -162,7 +177,9 @@ test('没有 mcpManager 服务时安静跳过', async () => {
   const { ctx, mcp, skills } = createContext()
   const original = ctx.get
   ctx.get = (service) => (service === 'mcpManager' ? undefined : original.call(ctx, service))
-  apply(ctx, { bootstrap: async () => READY })
+  apply(ctx, {
+    trace: noopTrace,
+    bootstrap: async () => READY })
   await flush()
   assert.equal(mcp.length, 0)
   assert.equal(skills.length, 1, 'skill 不依赖 mcpManager')

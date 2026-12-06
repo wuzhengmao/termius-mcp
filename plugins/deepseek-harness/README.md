@@ -91,9 +91,21 @@ npm run verify        # 语法检查 + 副本一致性 + 全部单测
 
 ## 排障
 
+引导过程的每一步都同时写入 `<DSH_HOME>/logs/termius-mcp.log`（Windows 一般是
+`C:\Users\<你>\.dsh\logs\termius-mcp.log`），GUI 启动时看不到控制台输出，直接看这个文件：
+
+```
+2026-12-06T17:14:41.478Z bootstrap 开始 pid=17748 dshHome=C:\Users\Mingy\.dsh dshHomeEnv=undefined
+2026-12-06T17:14:43.820Z 运行时就绪 provisioned=false python=...\.venv\Scripts\python.exe
+2026-12-06T17:14:43.821Z ctx.get('mcpManager') → McpServerManager register=true
+2026-12-06T17:14:43.822Z 已注册 MCP 服务器
+```
+
 | 现象 | 原因与处理 |
 | --- | --- |
-| 工具列表里没有 `mcp__termius__*` | 看 DSH 日志里的 `[termius-mcp]` 前缀；多半是 Python 引导失败，按提示装 3.11+ 后重启 |
+| 工具列表里没有 `mcp__termius__*` | 先看上面那个日志文件；`已注册 MCP 服务器` 之后仍没有工具，说明是**本会话**的工具清单早就定好了——新开会话即可 |
+| 日志停在 `ctx.get('mcpManager') → undefined` | 宿主没提供 mcpManager 服务（profile 里没有 `@deepseek-ai/dsh-mcp-server-manager`），把日志内容报给插件作者 |
+| 日志里 `找不到 Python 3.11+` | 本机没有可用解释器，装一个官方 Python 3.11+ 后重试；装在非默认目录时把它加进 PATH |
 | `无法连接 Termius 调试端口` | Termius 没带 `--remote-debugging-port` 启动，或没彻底退出重启 |
 | `mcp-manager: server "termius" is already configured` | 还有旧的手工 `mcpServers` 条目或旧本地插件占着同一个名字，先删掉那份配置 |
 | 依赖装到一半失败 | 删掉 `<DSH_HOME>/termius-mcp/.venv` 后重启 DSH 重试 |

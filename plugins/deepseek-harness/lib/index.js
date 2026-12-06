@@ -20,7 +20,7 @@
  * @module dsh-termius-mcp
  */
 
-import { readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -119,6 +119,8 @@ export function apply(ctx, config) {
       mcpDispose = dispose
     },
     ensureRuntime: pickBootstrap(config),
+    dshHome: typeof config?.dshHome === 'string' && config.dshHome !== '' ? config.dshHome : undefined,
+    trace: pickTrace(config),
   })
 }
 
@@ -131,6 +133,17 @@ export function apply(ctx, config) {
 function pickBootstrap(config) {
   const candidate = config?.bootstrap
   return typeof candidate === 'function' ? candidate : ensureRuntime
+}
+
+/**
+ * 诊断日志的取值：同样只用于测试注入，生产环境写到 `<dshHome>/logs/termius-mcp.log`。
+ *
+ * @param {{ trace?: unknown }} [config]
+ * @returns {((message: string) => void) | undefined}
+ */
+function pickTrace(config) {
+  const candidate = config?.trace
+  return typeof candidate === 'function' ? candidate : undefined
 }
 
 /**
@@ -149,11 +162,23 @@ function pickBootstrap(config) {
  * @returns {Promise<void>}
  */
 export async function bootstrapMcpServer(options) {
-  const { ctx, log, signal, isDisposed, onRegistered, ensureRuntime: bootstrap = ensureRuntime } = options
+  const {
+    ctx,
+    log,
+    signal,
+    isDisposed,
+    onRegistered,
+    ensureRuntime: bootstrap = ensureRuntime,
+    dshHome = resolveDshHome(),
+    trace: injectedTrace,
+  } = options
+
+  const trace = typeof injectedTrace === 'function' ? injectedTrace : createTracer(dshHome)
+  trace(`bootstrap 开始 pid=${process.pid} dshHome=${dshHome} dshHomeEnv=${String(process.env.DSH_HOME)}`)
 
   try {
     const { minMajor, minMinor, dependencies } = parsePep723(readFileSync(SERVER_PY, 'utf8').slice(0, 8_000))
-    const dshHome = resolveDshHome()
+    trace(`PEP 723：python>=${minMajor}.${minMinor} deps=${dependencies.join(',')}`)
 
     const { python, provisioned } = await bootstrap({
       dshHome,
@@ -161,14 +186,23 @@ export async function bootstrapMcpServer(options) {
       minMajor,
       minMinor,
       signal,
-      log: (message) => log('info', message),
+      log: (message) => {
+        log('info', message)
+        trace(`provision: ${message}`)
+      },
     })
-    if (signal.aborted || isDisposed()) return
+    trace(`运行时就绪 provisioned=${String(provisioned)} python=${python}`)
+    if (signal.aborted || isDisposed()) {
+      trace('引导期间插件已卸载，放弃注册')
+      return
+    }
     log('info', provisioned ? 'Python 运行时已就绪' : 'Python 运行时已存在，跳过安装')
 
     const manager = ctx.get('mcpManager')
+    trace(`ctx.get('mcpManager') → ${describeValue(manager)}`)
     if (manager === undefined || manager === null) {
       log('warn', '没有找到 mcpManager 服务，Termius MCP 服务器未注册')
+      trace('缺少 mcpManager，未注册')
       return
     }
 
@@ -184,6 +218,7 @@ export async function bootstrapMcpServer(options) {
       startupTimeoutMs: STARTUP_TIMEOUT_MS,
       reconnect: { initialDelayMs: 2_000, maxDelayMs: 60_000, maxAttempts: 20 },
     })
+    trace('mcpManager.register() 已返回 disposer')
 
     if (signal.aborted || isDisposed()) {
       // 引导期间插件已被卸载：立刻撤回，别留下孤儿注册。
@@ -197,13 +232,56 @@ export async function bootstrapMcpServer(options) {
 
     onRegistered(dispose)
     log('info', `已注册 MCP 服务器：${MCP_SERVER_NAME}`)
+    trace('已注册 MCP 服务器')
   } catch (error) {
+    trace(`失败：${error instanceof Error ? error.stack ?? error.message : String(error)}`)
     if (signal.aborted || isDisposed()) return
     if (error instanceof RuntimeBootstrapError) {
       log('warn', `Termius MCP 未能启动：${error.message}`)
       return
     }
     log('warn', 'Termius MCP 启动过程出现意外错误', error)
+  }
+}
+
+/**
+ * 一行文本形式的取值描述，用于诊断日志。
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function describeValue(value) {
+  if (value === undefined) return 'undefined'
+  if (value === null) return 'null'
+  const constructor = /** @type {{ constructor?: { name?: string } }} */ (value).constructor
+  const typeName = typeof value === 'object' && constructor?.name !== undefined ? constructor.name : typeof value
+  const hasRegister = typeof (/** @type {{ register?: unknown }} */ (value).register) === 'function'
+  return `${typeName} register=${String(hasRegister)}`
+}
+
+/**
+ * 建一个往 `<dshHome>/logs/termius-mcp.log` 追加一行的诊断函数。
+ *
+ * 宿主的 logger 在部分环境里不可见（GUI 启动时没有终端），用户也拿不到
+ * `[termius-mcp]` 这类控制台输出，所以关键步骤同时写一份文件，排障时可直接查看。
+ * 任何写盘失败都静默忽略——诊断绝不能反过来把主流程弄挂。
+ *
+ * @param {string} dshHome
+ * @returns {(message: string) => void}
+ */
+function createTracer(dshHome) {
+  const logFile = join(dshHome, 'logs', 'termius-mcp.log')
+  try {
+    mkdirSync(dirname(logFile), { recursive: true })
+  } catch {
+    return () => {}
+  }
+  return (message) => {
+    try {
+      appendFileSync(logFile, `${new Date().toISOString()} ${message}\n`, 'utf8')
+    } catch {
+      // 诊断写不进去不影响引导
+    }
   }
 }
 
