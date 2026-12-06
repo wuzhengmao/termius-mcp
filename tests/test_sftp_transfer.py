@@ -2,6 +2,7 @@
 put_file/get_file never type into the terminal, work above the old 256 KB cap, and reuse
 a label-less host's tab instead of opening a new one."""
 import hashlib
+import inspect
 import os
 from pathlib import Path
 
@@ -47,6 +48,25 @@ def test_get_file_downloads_without_touching_the_terminal(sftp, tmp_path):
     assert local.read_bytes() == data
     assert hashlib.md5(data).hexdigest() in out
     assert term(sftp).sent == [] and term(sftp).ran == []
+
+
+def test_get_file_default_max_bytes_is_256_mb():
+    """The default is a guard against an accidental huge download, not a 64 KB cap."""
+    assert (inspect.signature(server.get_file).parameters["max_bytes"].default
+            == 256 * 1024 * 1024)
+
+
+def test_get_file_default_allows_a_200kb_file_without_an_override(sftp, tmp_path):
+    """Larger than the old 64 KB default, far below the new 256 MB one: omitting
+    max_bytes must download it. If the default were ever put back to 65536 this fails on
+    the pre-download size check, not by actually transferring 256 MB."""
+    src = tmp_path / "medium.bin"
+    data = os.urandom(200 * 1024)
+    src.write_bytes(data)
+    out = run(server.get_file(str(src), session=TAB, timeout=20))
+    local = Path(out.split(" -> ")[1].split(" (")[0])
+    assert local.read_bytes() == data
+    assert hashlib.md5(data).hexdigest() in out
 
 
 def test_get_file_refuses_max_bytes_before_downloading(sftp, tmp_path):

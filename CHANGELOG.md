@@ -14,6 +14,12 @@
 - `get_file` keeps the first-N-bytes behaviour for a log that grows between the size check
   and the read, and the tests now cover a growing file through SFTP.
 
+### Changed
+- `get_file`'s `max_bytes` default is now 256 MB (was 64 KB). It is still checked against
+  the remote size with SFTP stat before anything is transferred, so it remains a guard
+  against accidentally pulling a huge file; ordinary files no longer need an explicit
+  override, and callers can raise it when a larger file is really wanted.
+
 ### Fixed
 - `put_file` / `get_file` / `run_script` opened a new tab on every call for the 74 saved
   hosts whose label is empty. `_resolve_ref` now treats a saved host's `local_id` as a

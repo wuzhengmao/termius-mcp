@@ -1596,13 +1596,15 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
 
 @mcp.tool(annotations=EXEC)
 async def get_file(remote_path: str, host: str | None = None, session: str | None = None,
-                   max_bytes: int = 65536, timeout: int = 60, inline: bool = False,
-                   keep: bool = False) -> str:
+                   max_bytes: int = 256 * 1024 * 1024, timeout: int = 60,
+                   inline: bool = False, keep: bool = False) -> str:
     """Copy a file off a host through Termius' own SFTP channel and return its local path,
     size and md5 -- not its contents, so a big file cannot flood the conversation.
-    `inline=true` also returns the text when it is small. Refuses anything over
-    `max_bytes` before downloading it: reduce it on the host first (grep / tail /
-    sort | uniq -c) rather than moving it all."""
+    `inline=true` also returns the text when it is small. `max_bytes` (default 256 MB) is
+    an accidental-download guard, checked against the remote size with SFTP stat before
+    anything is transferred; it is not an SFTP limit. Ordinary files need no override;
+    raise it if you really need a larger file, and for a very large file reducing it on
+    the host first (grep / tail / sort | uniq -c) is usually cheaper."""
     _one_line(remote_path, "remote_path")
     XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     local = XFER_DIR / f"{re.sub(r'[^A-Za-z0-9._-]', '_', Path(remote_path).name)}"
@@ -1617,9 +1619,11 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
             n = int(att.get("size") or 0)
             if n > max_bytes:
                 raise ValueError(f"{remote_path} is {n} bytes, over max_bytes={max_bytes}. "
-                                 "Raise it, or reduce on the host first (tail / grep / "
-                                 "sort | uniq -c), which is cheaper than moving the whole "
-                                 "file")
+                                 "This is the accidental-download guard, not an SFTP "
+                                 "limit: raise max_bytes if you really need this file. "
+                                 "For a very large file, reducing it on the host first "
+                                 "(tail / grep / sort | uniq -c) is usually cheaper than "
+                                 "moving it all")
             got = await _sftp_call(
                 p, s, "sftpGet",
                 (remote_path, str(part.resolve()), n, max_bytes, timeout),
