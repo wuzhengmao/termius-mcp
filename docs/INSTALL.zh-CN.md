@@ -19,7 +19,8 @@
 7. [身份与 tab](#7-身份与-tab)
 8. [使用约定](#8-使用约定)
 9. [常见问题](#9-常见问题)
-10. [卸载](#10-卸载)
+10. [升级](#10-升级)
+11. [卸载](#11-卸载)
 
 ---
 
@@ -371,7 +372,65 @@ CC 不会自己知道「该用 termius」。要有一份约定告诉它用哪个
 
 ---
 
-## 10. 卸载
+## 10. 升级
+
+升级只有两步：**换代码 → 重启客户端**。MCP 进程是客户端启动时拉起的，改完文件不重启，
+跑的仍是内存里的旧代码。
+
+```bash
+cd D:\git\termius-mcp
+git pull
+```
+
+**依赖没变就不用碰 venv。** `server.py` 顶部的 PEP 723 头写死了 `mcp==1.27.0` 和
+`websockets==17.2`，只有这两个版本号变了才需要重装：
+
+```powershell
+# 走 3b（显式 venv）的那条路
+.\.venv\Scripts\python.exe -m pip install "mcp==1.27.0" "websockets==17.2"
+```
+
+### 重启客户端
+
+| 客户端 | 怎么让它用上新代码 |
+| --- | --- |
+| DSH | 退出 DSH 再打开。MCP 子进程由它拉起，DSH 一退，子进程跟着退 |
+| Claude Code | 会话内 `/mcp` → 重连 `termius`；或直接重开一个 CC 会话 |
+
+### 什么时候才需要重装 DSH 插件
+
+只改 `server.py` 不需要。动过 `plugins/termius-mcp/` 里的 `cordis.patch.yml` 或
+`package.json`（例如换机器后要改里面的绝对路径）才需要，且分两种情况：
+
+- **工作区目录装的**（本仓库 `plugins/` 那种）：重启 DSH 就够
+- **用 Plugins → Add plugin 装进 profile 的**：卸载再装，patch 才会重新应用
+
+### 0.11 及更早升到 0.12+：会出现孤儿 tab
+
+0.12.0 把身份从「一个 `session_tag` 字符串」换成了「`(客户端前缀, session_tag)` 二元组」。
+升级后有两件事看起来像 bug，其实都是设计如此：
+
+1. **第一次调用会新开一个 tab**。新身份在旧 tab 上没有登记，所以不复用——你在
+   `dsh-default-workspace` 旁边会多看到一个。
+2. **旧 tab 变成孤儿**。旧的 `.opened` / `.claim` 文件没有客户端前缀字段，新代码一律当无主
+   处理：看不见、不复用、不可 claim、`close_tab` 也关不掉。**在 Termius 里手动关掉。**
+
+清空状态目录也能达到同样效果，但会连带清掉所有 claim：
+
+```powershell
+Remove-Item "$env:LOCALAPPDATA\termius-mcp\locks\*" -Force
+```
+
+### 换机器 / 换 DSH profile
+
+- **锁和 claim 不跨机器共享**（`TERMIUS_LOCK_DIR` 是本机目录），所以换机器等于全新安装，
+  直接走第 2 章。旧机器上开着的 tab 带不过来，那边手动关掉即可。
+- 换 DSH profile 时插件要重新装到目标 profile（第 4 章），两个 profile 各有一份配置。
+- `~/.claude/settings.json` 里的 `permissions.allow` 是用户级的，CC 那边换 profile 不用重配。
+
+---
+
+## 11. 卸载
 
 ```bash
 # Claude Code

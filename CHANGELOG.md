@@ -3,13 +3,27 @@
 ## 0.13.0 - 2026-12-06
 
 ### Added
+- `README.zh-CN.md`: a full Chinese translation of the README, kept section-for-section in the
+  same order as the English one (tool table, input safety model, sudo, claims and session tags,
+  multiple windows, configuration, tab titles, test suite table, internals). Both READMEs now
+  link to each other and to the Chinese install guide in a header line.
 - `docs/INSTALL.zh-CN.md`: a complete Chinese installation guide covering one new machine
   end to end — starting Termius with the debug port (including the full-restart trap), venv
   vs uv, the DSH plugin bundle and its three path edits, the Claude Code registration plus
   the `permissions.allow` entry that is required or headless calls are silently denied, a
   seven-step verification checklist, the `(prefix, session_tag)` identity model, house rules
   for which channel runs what, and troubleshooting.
+- A `10. 升级` section in `docs/INSTALL.zh-CN.md` (卸载 renumbered to 11): pull, rebuild the venv
+  only when the pinned `mcp` / `websockets` versions move, how to make each client pick up the
+  new code, when a DSH plugin reinstall is actually needed, the orphan-tab consequence of
+  upgrading from 0.11 or earlier, and why moving to another machine is a fresh install.
 - The README setup section now links to it.
+
+### Documented
+- `open_local_tab` now says in both the feature table and the tool table that opening a tab
+  brings the Termius window to the front, which is the point (you should be able to watch the
+  agent work) and `close_all` hands the focus back. Previously the docs only promised that a
+  busy tab is never interrupted, which left the focus change looking like a surprise.
 
 ## 0.12.0 - 2026-12-06
 
