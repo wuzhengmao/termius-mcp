@@ -39,6 +39,17 @@
   a version that already exists, and takes an optional `latest` / `next` dist-tag.
   `NPM_TOKEN` must be an npm Automation token or a Granular token with bypass-2FA enabled;
   a regular token gets a 403 when the account has 2FA.
+- `skills/termius-remote-ops/POLICY.md`: a short shared policy for the Termius-first
+  convention, now shipped by the plugin instead of relying on a per-machine `AGENTS.md`.
+  `plugins/deepseek-harness/` registers it as an always-on system prompt section
+  (`ctx.systemPrompt.section`, name `termius-mcp:policy`, optional service — a missing
+  `systemPrompt` only logs a warning), and the source `SKILL.md` description now routes
+  local build/test/git commands to Termius too.
+- `plugins/claude-code/`: the same `POLICY.md` is injected at `SessionStart` via
+  `hookSpecificOutput.additionalContext`; only the `--check` hook branch writes that JSON
+  to stdout, while the normal MCP launch branch keeps stdout protocol-only. Both plugins
+  sync their copies from the shared source with `sync` / `sync:check` / `prepack` /
+  `pretest`, so the policy cannot drift.
 
 ### Changed
 - The DeepSeek Harness bundle is published to the public npm registry as `dsh-termius-mcp`

@@ -136,7 +136,7 @@ DSH 不通过全局配置注册 MCP，而是走**插件包**（bundle）。推�
 ### 4a. npm 安装（推荐）
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.2.0
+dsh plugin add dsh-termius-mcp@0.2.1
 ```
 
 包内自带 `runtime/server.py`、`runtime/bridge.js` 与技能。首次启动会自动建 venv、装依赖，
@@ -146,7 +146,7 @@ dsh plugin add dsh-termius-mcp@0.2.0
 > 包发布在公网 npmjs。若本机 npm 指向国内镜像且尚未同步到该版本，可对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.2.1 --registry=https://registry.npmjs.org
 > ```
 
 引导日志在 `<DSH_HOME>/logs/termius-mcp.log`（Windows 一般是 `C:\Users\<你>\.dsh\logs\termius-mcp.log`）。

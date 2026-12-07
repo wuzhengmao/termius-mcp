@@ -341,6 +341,10 @@ Install it by copying the single file where your client looks for skills:
 | Claude Code | nothing to copy when you install the Claude Code plugin below — it ships and discovers the skill itself; copy to `~/.claude/skills/termius-remote-ops/SKILL.md` only when you wire the server up by hand |
 | DeepSeek Harness | nothing to copy when you install the DSH plugin bundle below — it registers the skill itself; copy to `~/.dsh/skills/termius-remote-ops/SKILL.md` only when you wire the server up by hand |
 
+The Claude Code and DeepSeek Harness plugins also ship the convention as a short, always-on
+policy (`POLICY.md`) injected at session start — installing either plugin is enough, and no
+`AGENTS.md` is required.
+
 Nothing in the server reads this file. It is prompt material for the agent, not configuration —
 edit or drop it freely, and copy it to as many machines as you like.
 
@@ -369,7 +373,7 @@ Python runtime (venv + `mcp` + `websockets`) on first start — no manual `mcpSe
 copying `SKILL.md`, no venv to build by hand.
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.2.0
+dsh plugin add dsh-termius-mcp@0.2.1
 ```
 
 > The package is published on the public npm registry. If your npm points at a mirror (for
@@ -377,7 +381,7 @@ dsh plugin add dsh-termius-mcp@0.2.0
 > one command:
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.2.1 --registry=https://registry.npmjs.org
 > ```
 
 The published package carries `runtime/server.py` and `runtime/bridge.js`, generated at pack

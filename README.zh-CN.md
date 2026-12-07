@@ -306,6 +306,9 @@ shell 工具、标签前缀）在文首的对照表里点明。
 | Claude Code | 装了下面的 Claude Code 插件就**不用复制**，插件自带并自动发现这个技能；只有手工接线时才复制到 `~/.claude/skills/termius-remote-ops/SKILL.md` |
 | DeepSeek Harness | 装了下面的插件 bundle 就**不用复制**，它自己会注册这个技能；只有手工接线时才复制到 `~/.dsh/skills/termius-remote-ops/SKILL.md` |
 
+Claude Code 与 DeepSeek Harness 两个插件还会把这条约定作为短的常驻策略（`POLICY.md`）随包携带，
+在会话开始时注入——装了插件就生效，不依赖 `AGENTS.md`。
+
 服务器本身不读这个文件。它是给 agent 的提示材料，不是配置——可以随便改、随便删，
 也可以复制到任意多台机器上。
 
@@ -330,14 +333,14 @@ MCP 服务器、注册 `termius-remote-ops` 技能、首次启动时自动准备
 `mcp` + `websockets`）——不用手写 `mcpServers` 条目，不用复制 `SKILL.md`，也不用自己建 venv。
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.2.0
+dsh plugin add dsh-termius-mcp@0.2.1
 ```
 
 > 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像）且尚未同步到该版本，
 > 可对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.2.1 --registry=https://registry.npmjs.org
 > ```
 
 发布包里已包含 `runtime/server.py` 与 `runtime/bridge.js`（打包时从仓库根生成）；
