@@ -333,9 +333,27 @@ bash 结束处（下一条 `run_bash` / `run_command` 从这里开始）；`sudo
 
 ## 与 shell 工具的分工
 
-- 本机**文件读写** → 各自环境的文件工具，直接做
-- 本机**其余命令**（测试、构建、git、装包、查进程与端口、递归搜索、调 CLI）→ `open_local_tab()` 后 `run_command` / `run_script`，用完不急着关
-- 一切远程操作、传文件 → `mcp__termius__*`
-- **不要**用 shell 工具跑本机命令——用户看不见过程，卡住了也不知道；也**不要**用 `ssh user@host '...'`、`scp`、`rsync` 到远程、`ssh -t`
+**判断规则：按命令名，不按动作。** 同样一件事「搜索文件内容」，shell 里叫 `grep`（禁止），宿主工具里叫 `ops_grep` / `Grep`（应当用）。看到 `grep` 字样不等于该用 shell。
 
-例外只有两种，且要在回答里点明：文件工具读不了的临时探查；Termius 本身不可用（CDP 断了）时的应急。
+| 要做的事 | 用什么 | 不许用什么 |
+| --- | --- | --- |
+| 读本机文件 | `ops_inspect_local_file` / `Read` | `cat`、`sed`、`head`、`tail`、`awk` |
+| 按内容搜索 | `ops_grep` / `Grep` | `grep`、`rg` |
+| 按路径找文件 | `ops_glob` / `Glob` | `find`、`ls` |
+| 写文件、改文件 | `write` / `edit` | 任何 shell 重定向 |
+| 本机其余命令（git、构建、测试、装包、查进程与端口、调 CLI） | `open_local_tab()` 后 `run_command` / `run_script` | 宿主的 `bash` / `pwsh` 工具 |
+| 一切远程操作、传文件 | `mcp__termius__*` | `ssh`、`scp`、`rsync` |
+
+### 为什么 `ops_grep` / `Grep` 不是「被禁的 grep」
+
+它们是检索**工具**，返回结构化结果并带上扫描完整性信息，能力上有 shell `grep` 拿不到的东西：
+
+- `scanComplete` / `pageComplete` / `skipReasons`：明确告诉你这次扫描是否完整、跳过了多少文件、为什么跳过。实测在一个含 107 个文件的目录里报告 `scanComplete=false`、`skippedFiles=39`（其中 37 个编码不合法）、`matchedObserved=0` 并注明这是下界——shell 的 `grep` 会静默跳过那 37 个文件，然后斩钉截铁地告诉你没找到。
+- `matchedTotal`（完整扫描后的精确总数）对 `matchedObserved`（下界），shell 的 `grep -c` 只给单文件、`-r | wc -l` 在二进制与编码错文件上不可靠。
+- `definitions` 输出模式：只返回函数 / 方法 / 类型 / 变量的声明行，跳过注释与字符串体，shell `grep` 只能靠编正则猜。
+- `continuation` cursor 稳定分页，`head` 一截断就漏且接不上。
+- 失败时返回 `{status:error, code}`，不像 `grep` 那样 exit 1 分不清「没命中」还是「出错」。
+
+结论：**搜内容一律用 `ops_grep`，找路径一律用 `ops_glob`**，不要因为名字里有 grep 就回避。
+
+例外只有两种，且要在回答里点明：宿主文件工具读不了的临时探查；Termius 本身不可用（CDP 断了）时的应急。

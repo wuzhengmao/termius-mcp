@@ -67,6 +67,16 @@
 - `plugins/deepseek-harness/SKILL.md` is no longer maintained by hand: it is generated from
   `skills/termius-remote-ops/SKILL.md` by `sync-runtime.mjs`, and `sync` / `sync:check` /
   `prepack` / `pretest` all cover it, so the two skill texts cannot drift.
+- `POLICY.md` / `SKILL.md` now forbid the host `bash` / `pwsh` tool for local commands by
+  naming the forbidden shell commands (`cat`, `sed`, `head`, `tail`, `awk`, `grep`, `rg`,
+  `find`, `ls`) and the tools that replace them (`ops_inspect_local_file` / `Read`,
+  `ops_grep` / `Grep`, `ops_glob` / `Glob`, `write` / `edit`), instead of the previous
+  wording that named the *action* ("grep file contents with the host's file tools") and so
+  read as permission to run `grep` itself. It states explicitly that `ops_grep` / `ops_glob`
+  are host retrieval tools whose `scanComplete` / `matchedTotal` / `skipReasons` /
+  `definitions` output shell `grep` cannot produce. Motivated by a real session in which the
+  host `bash` tool absorbed 642 of 996 tool calls (332 of them `sed -n` source reads)
+  because the shell tool's own description outranks a system-prompt policy.
 
 ## 0.14.0 - 2026-12-07
 

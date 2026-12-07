@@ -373,7 +373,7 @@ Python runtime (venv + `mcp` + `websockets`) on first start — no manual `mcpSe
 copying `SKILL.md`, no venv to build by hand.
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.2.1
+dsh plugin add dsh-termius-mcp@0.2.2
 ```
 
 > The package is published on the public npm registry. If your npm points at a mirror (for
@@ -381,7 +381,7 @@ dsh plugin add dsh-termius-mcp@0.2.1
 > one command:
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.2.1 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.2.2 --registry=https://registry.npmjs.org
 > ```
 
 The published package carries `runtime/server.py` and `runtime/bridge.js`, generated at pack

@@ -22,7 +22,7 @@
 /plugin install termius-mcp@termius-mcp
 ```
 
-marketplace 条目指向 npm 包 `cc-termius-mcp@0.1.1`，所以安装时从 npm 拉取固定版本。
+marketplace 条目指向 npm 包 `cc-termius-mcp@0.1.2`，所以安装时从 npm 拉取固定版本。
 升级时先更新 marketplace，再更新插件：
 
 ```
