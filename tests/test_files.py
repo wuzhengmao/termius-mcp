@@ -281,7 +281,7 @@ def test_a_step_that_is_done_but_carries_no_code_is_a_failure(sh, monkeypatch):
     """L5: `done` with rc None must not pass. The marker-based _exec makes this nearly
     unreachable, which is exactly why the old test (no marker requested) never exercised
     it -- it failed earlier, on status, and would still pass if rc None were accepted."""
-    async def fake_exec(p, s, command, timeout, sudo=False):
+    async def fake_exec(p, s, command, timeout, sudo=False, **kwargs):
         return {"status": "done", "rc": None, "body": ["x"]}
     monkeypatch.setattr(server, "_exec", fake_exec)
     with pytest.raises(RuntimeError, match="none came back"):

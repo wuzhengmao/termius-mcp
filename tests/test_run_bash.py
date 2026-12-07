@@ -61,7 +61,7 @@ class RealBash:
         self.scripts = []
         monkeypatch.setattr(server, "_exec", self.exec)
 
-    async def exec(self, p, s, command, timeout, sudo=False):
+    async def exec(self, p, s, command, timeout, sudo=False, **kwargs):
         self.typed.append(command)
         cd = _parse_cd(command)
         if cd is not None:
@@ -137,7 +137,7 @@ def test_a_powershell_tab_gets_bash_semantics_and_both_commands_run(
                               session_tag=TAG, timeout=10))
     assert "exit=0" in out and "one" in out and "two" in out
     script = bash.scripts[0].decode("utf-8")
-    assert script.splitlines()[2] == "echo one && echo two"
+    assert script.splitlines()[3] == "echo one && echo two"
     assert not bash.scripts[0].startswith(b"\xef\xbb\xbf")
     # the caller's text never reaches the terminal: only the two paths do
     assert all("echo one && echo two" not in x for x in bash.typed)
@@ -293,7 +293,7 @@ def test_quotes_dollars_backslashes_chinese_and_bang_reach_bash_unchanged(
     command = "printf '%s\\n' '$HOME \"quoted\" \\ ! 中文'"
     out = run(server.run_bash(command, session=TAB, session_tag=TAG, timeout=10))
     assert '$HOME "quoted" \\ ! 中文' in out
-    assert bash.scripts[0].decode("utf-8").splitlines()[2] == command
+    assert bash.scripts[0].decode("utf-8").splitlines()[3] == command
     assert all("$HOME" not in x and "中文" not in x for x in bash.typed)
 
 

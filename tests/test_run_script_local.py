@@ -85,7 +85,7 @@ def test_a_missing_posix_shell_says_what_it_looked_for(monkeypatch):
 # ---- what actually reaches the terminal ------------------------------------
 
 def _capture_exec(monkeypatch, seen):
-    async def fake_exec(p, s, command, timeout, sudo=False):
+    async def fake_exec(p, s, command, timeout, sudo=False, **kwargs):
         seen.append(command)
         m = re.search(r"-File '([^']+)'", command)
         wrapper = Path(m.group(1))
@@ -180,7 +180,7 @@ def test_a_posix_tab_still_uploads_the_script_and_runs_it_with_sh(monkeypatch, l
         uploaded.append((data, remote))
         return "d41d8cd98f00b204e9800998ecf8427e"
 
-    async def fake_exec(p, s, command, timeout, sudo=False):
+    async def fake_exec(p, s, command, timeout, sudo=False, **kwargs):
         commands.append(command)
         return {"status": "done", "rc": 0, "body": ["out"]}
 

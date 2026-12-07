@@ -451,6 +451,23 @@ LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR", _DEFAULT_LOCK_DIR))
 LOCK_WAIT = float(os.environ.get("TERMIUS_LOCK_WAIT", "5"))
 # run_command requires the screen to stay unchanged this long before it types.
 SETTLE = float(os.environ.get("TERMIUS_SETTLE", "0.3"))
+# A POSIX command is typed with these assignments in front of it (shell syntax, not
+# `env`, so builtins such as `cd` still run in the tab's own shell). Pagers are what
+# turn `git log`, `git diff`, `systemctl status` and `man` into a waiting-for-input
+# screen. sudo -n builds its own environment, so the sudo path deliberately does not
+# get this prefix (see _pager_guard).
+#
+# MANPAGER and SYSTEMD_PAGER are deliberately absent. man looks for MANPAGER, then
+# PAGER, then its built-in default; systemctl looks for SYSTEMD_PAGER, then PAGER, then
+# its built-in default. PAGER=cat already covers both, so dropping the two variables
+# loses no coverage and keeps the prefix short enough that the caller's own command
+# stays visible on screen. LESS=FRX keeps less itself out of the way: F quits when the
+# text fits one screen, R preserves colours, X does not clear the screen on exit.
+PAGER_ENV = "PAGER=cat GIT_PAGER=cat LESS=FRX"
+# How long a pager gets to react to q / ctrl-c before the next read.
+PAGER_WAIT = 0.4
+# Lines of the screen kept as evidence when a stuck tab has to be closed.
+PAGER_SCREEN_TAIL = 20
 
 
 @contextlib.asynccontextmanager
@@ -1030,32 +1047,53 @@ def _dirty_path(tab_id: str) -> Path:
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".dirty")
 
 
-def _mark_dirty(tab_id: str, reason: str) -> None:
+def _mark_dirty(tab_id: str, reason: str, pager: bool = False) -> None:
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _write_json(_dirty_path(tab_id), {"reason": reason, "at": time.time()}, ".dtmp")
+    _write_json(_dirty_path(tab_id),
+                {"reason": reason, "pager": bool(pager), "at": time.time()}, ".dtmp")
+
+
+def _dirty_info(tab_id: str) -> dict | None:
+    try:
+        info = json.loads(_dirty_path(tab_id).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
 
 
 def _dirty_reason(tab_id: str) -> str | None:
-    try:
-        return json.loads(_dirty_path(tab_id).read_text()).get("reason")
-    except (FileNotFoundError, ValueError, AttributeError):
-        return None
+    info = _dirty_info(tab_id)
+    return info.get("reason") if info else None
+
+
+def _dirty_pager(tab_id: str) -> bool:
+    return bool((_dirty_info(tab_id) or {}).get("pager"))
 
 
 def _clear_dirty(tab_id: str) -> None:
     _dirty_path(tab_id).unlink(missing_ok=True)
 
 
-def _dirty_message(s: dict, reason: str) -> str:
-    return (f"tab {s['name']} is blocked: {reason}. Nothing was typed. Send "
-            f"send_key('ctrl-c', session='{s['id'][:8]}') to interrupt it; the tab "
-            "becomes usable again once it is back at a clean prompt.")
+def _dirty_message(s: dict, reason: str, pager: bool = False) -> str:
+    """The way out depends on what is on screen. A pager ignores ctrl-c by design, so
+    telling the caller to send it would leave the tab blocked forever."""
+    short = s["id"][:8]
+    if pager:
+        key_hint = (f"Send send_key('q', session='{short}') to quit the pager: ctrl-c is "
+                    "ignored inside less. ")
+    else:
+        key_hint = f"Send send_key('ctrl-c', session='{short}') to interrupt it. "
+    return (f"tab {s['name']} is blocked: {reason}. Nothing was typed. {key_hint}"
+            "Every later run_command / run_script that gets stuck will try the same "
+            "escape automatically, and a tab this session_tag opened may be closed if "
+            "that fails. You can also "
+            f"close_tab(session='{short}', session_tag=...) yourself.")
 
 
 def _raise_if_dirty(s: dict) -> None:
-    reason = _dirty_reason(s["id"])
-    if reason:
-        raise RuntimeError(_dirty_message(s, reason))
+    info = _dirty_info(s["id"])
+    if info and info.get("reason"):
+        raise RuntimeError(_dirty_message(s, info["reason"], bool(info.get("pager"))))
 
 
 # ---------- shell identity ---------------------------------------------------
@@ -2037,6 +2075,15 @@ async def _open_temp_local(p: Page) -> dict:
 
 async def _close_temp(p: Page, s: dict) -> str:
     """Close a temporary tab. Never forces: a dirty/uninterruptible tab is reported."""
+    if s.get("_closed"):
+        s.pop("_temp_close_error", None)
+        return ""                       # the pager-escape path already closed it
+    try:
+        if s["id"] not in {x["id"] for x in await p.call("sessions")}:
+            s.pop("_temp_close_error", None)
+            return ""                   # closed through another dict for the same tab
+    except Exception:
+        pass
     try:
         await _close_tab_now(p, s, tag=None)
     except Exception as e:
@@ -2476,8 +2523,8 @@ async def _step(p: Page, s: dict, command: str, timeout: int, what: str) -> dict
     if out["status"] != "done" or out["rc"] != 0:
         tail = " / ".join(out["body"][-3:]) or "(no output)"
         rc = "none came back" if out["rc"] is None else out["rc"]
-        blocked = "; the tab is blocked until send_key('ctrl-c')" \
-            if out["status"] != "done" else ""
+        blocked = ("; the tab is blocked until send_key('ctrl-c') or send_key('q') "
+                   "escapes it") if out["status"] in ("timeout", "waiting-for-input") else ""
         raise RuntimeError(f"{what} failed (exit={rc}, status={out['status']}): {tail}"
                            + blocked)
     return out
@@ -2728,6 +2775,11 @@ if ($cfg.args -ne $null) { $scriptArgs = @($cfg.args) }
 if ($cfg.mode -eq 'powershell') {
     & $cfg.ps_exe -NoProfile -ExecutionPolicy Bypass -File $cfg.script @scriptArgs
 } else {
+    # Mirrors PAGER_ENV. This powershell.exe is a child of the tab, so these variables
+    # reach only the script interpreter and vanish when this wrapper exits.
+    $env:PAGER = 'cat'
+    $env:GIT_PAGER = 'cat'
+    $env:LESS = 'FRX'
     $interp = @()
     if ($cfg.interp_args -ne $null) { $interp = @($cfg.interp_args) }
     & $cfg.exe @interp $cfg.script @scriptArgs
@@ -2931,10 +2983,15 @@ def _bash_launch(kind: str, bash: str, script: Path) -> str:
 def _bash_script(command: str, cwd_file: Path) -> str:
     """The file Git Bash executes. The EXIT trap is what survives `exit N` and still
     leaves the ending directory behind; the command line itself is untouched, so quotes,
-    `$`, backslashes and `!` mean to bash exactly what they mean in bash."""
+    `$`, backslashes and `!` mean to bash exactly what they mean in bash.
+
+    The pager variables are exported after the trap and before the caller's text. They
+    live only in this private Git Bash process: the PowerShell/cmd tab that launched it
+    keeps its own environment, and nothing extra appears on the typed command line."""
     return ("__kc_cwd_file=" + shlex.quote(cwd_file.as_posix()) + "\n"
             + "trap 'printf \"%s\" \"$(pwd -W 2>/dev/null || pwd)\" > "
               "\"$__kc_cwd_file\"' EXIT\n"
+            + f"export {PAGER_ENV}\n"
             + command + "\n")
 
 
@@ -2960,7 +3017,7 @@ def _cd_cmd(kind: str, path: str) -> str:
 
 
 async def _run_bash_git(p: Page, s: dict, kind: str, command: str,
-                        timeout: int) -> tuple[dict, str | None]:
+                        timeout: int, tag: str | None = None) -> tuple[dict, str | None]:
     """Run one line under Git Bash; (result, the directory bash ended in or None).
 
     The script and its cwd file live in a private directory that is removed when the
@@ -2979,7 +3036,7 @@ async def _run_bash_git(p: Page, s: dict, kind: str, command: str,
         script = tmpdir / "command.sh"
         script.write_text(_bash_script(command, cwd_file), encoding="utf-8",
                           newline="\n")
-        out = await _exec(p, s, _bash_launch(kind, bash, script), timeout)
+        out = await _exec(p, s, _bash_launch(kind, bash, script), timeout, tag=tag)
         try:
             cwd = cwd_file.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
@@ -3004,13 +3061,13 @@ async def _sync_bash_cwd(p: Page, s: dict, kind: str, cwd: str,
 
 
 async def _run_bash_locked(p: Page, s: dict, command: str, timeout: int,
-                           sudo: bool) -> tuple[dict, str]:
+                           sudo: bool, tag: str | None = None) -> tuple[dict, str]:
     """One run_bash line, with the tab lock already held."""
     _raise_if_dirty(s)
     shell = await _ensure_shell(p, s)
     kind = shell.get("kind")
     if kind == "posix":
-        return await _exec(p, s, command, timeout, sudo=sudo), ""
+        return await _exec(p, s, command, timeout, sudo=sudo, tag=tag), ""
     if sudo:
         raise ValueError(f"sudo=true is only supported on a POSIX shell; this tab is "
                          f"{_shell_name(shell)}")
@@ -3019,7 +3076,7 @@ async def _run_bash_locked(p: Page, s: dict, command: str, timeout: int,
             f"run_bash runs Git Bash on THIS machine, but this tab is a REMOTE "
             f"{_shell_name(shell)} session; the line would run on the wrong computer. "
             "Use run_command (the remote shell) or run_on_host.")
-    out, cwd = await _run_bash_git(p, s, kind, command, timeout)
+    out, cwd = await _run_bash_git(p, s, kind, command, timeout, tag=tag)
     if out["status"] != "done":
         return out, ""                     # the tab is blocked; do not type a cd into it
     if not cwd:
@@ -3096,7 +3153,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                     if shebang and not interpreter:
                         await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
                     out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
-                                      timeout, sudo=sudo)
+                                      timeout, sudo=sudo, tag=tag)
                 finally:
                     # Covers a failed upload too: the script is the caller's text, and leaving
                     # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
@@ -3422,8 +3479,10 @@ async def send_key(key: str, session: str | None = None,
     ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
     `session_tag` is required and the tab must be claimed by that tag.
 
-    A blocked tab accepts only ctrl-c, and only stays unblocked if the interrupt really
-    brought back a clean prompt."""
+    A blocked tab accepts ctrl-c, q and esc: q/esc leave a pager or a dialog and ctrl-c
+    interrupts a program. If the key does not bring back a clean prompt, q and ctrl-c are
+    tried automatically, and a tab this session_tag opened is closed if neither works.
+    The result always says what actually happened."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "send_key")
     key = key.lower()
     seq = KEYS.get(key)
@@ -3434,22 +3493,44 @@ async def send_key(key: str, session: str | None = None,
             s = await _resolve(p, session, strict=True, tag=tag)
             async with _tab_lock(s):
                 _require_claim(s, tag)
-                reason = _dirty_reason(s["id"])
-                if reason and key != "ctrl-c":
-                    raise RuntimeError(_dirty_message(s, reason))
+                info = _dirty_info(s["id"])
+                if info and key not in ("ctrl-c", "q", "esc"):
+                    raise RuntimeError(_dirty_message(
+                        s, info.get("reason") or "the last command did not finish",
+                        bool(info.get("pager"))))
                 await p.call("input", s["id"], seq)
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(PAGER_WAIT)
                 data = await p.call("read", s["id"])
                 note = ""
-                if reason and key == "ctrl-c":
+                if info:
                     await asyncio.sleep(SETTLE)
                     again = await p.call("read", s["id"])
                     if _at_prompt(again) and again["lines"] == data["lines"] \
                             and again["cursor_row"] == data["cursor_row"]:
                         _clear_dirty(s["id"])
+                        data = again
                         note = "\n(tab unblocked: back at a clean prompt)"
                     else:
-                        note = "\n(tab still blocked: not back at a clean prompt)"
+                        rec = await _escape_stuck(p, s, tag, tried={key})
+                        if rec["ok"]:
+                            note = (f"\n(tab unblocked after send_key({key!r}) did not "
+                                    f"help: the automatic {rec['key']} brought back a "
+                                    "clean prompt)")
+                        else:
+                            tail = "\n".join(rec["last"]) or "(no screen content)"
+                            if rec["closed"]:
+                                note = (f"\n(the tab did not recover after send_key({key!r}) "
+                                        "and neither q nor ctrl-c worked, so tab "
+                                        f"{s['id'][:8]} was CLOSED. Its content is not "
+                                        "recoverable; the next open_local_tab will reuse "
+                                        "this session_tag's primary tab or open a new "
+                                        "one. The last screen content:\n" + tail + ")")
+                            else:
+                                note = ("\n(tab still blocked: not back at a clean prompt; "
+                                        "it was NOT closed because it was opened by the "
+                                        "user, not by this session_tag. Press q in "
+                                        "Termius yourself. The last screen content:\n"
+                                        + tail + ")")
     return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-5:]) + note
 
 
@@ -4018,34 +4099,265 @@ async def _sudo_preauth(p: Page, s: dict, timeout: int) -> None:
                           "password (an OTP), answer it in Termius yourself.")
 
 
-async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False) -> dict:
+# ---------- stuck tabs: escape a pager, or close what cannot be recovered -----
+# less ignores ctrl-c and leaves on q. Blocking the tab and telling the caller to send
+# ctrl-c was a deadlock: the guidance named the one key a pager ignores, and send_key
+# refused every other key. Detect the pager, try the keys it actually understands, and
+# close an own tab rather than leave a dead one behind.
+PAGER_LINES_RE = re.compile(r"^lines \S*/\S+")
+# A prefix assignment is only valid before a SIMPLE command. `PAGER=cat ( ... )`,
+# `PAGER=cat { ...; }`, `PAGER=cat if ...` and `PAGER=cat foo() {...}` are syntax
+# errors, so compound and function-definition commands are left exactly as typed.
+PAGER_UNSAFE_START = re.compile(
+    r"^\s*(?:[({!]|if\b|for\b|while\b|until\b|case\b|select\b|function\b|"
+    r"do\b|then\b|else\b|elif\b|fi\b|done\b|esac\b)")
+PAGER_FUNC_DEF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)")
+# Assignments in front of a POSIX SPECIAL builtin persist in the shell, so prefixing
+# `set -e` or `export X=1` would leave PAGER=cat behind. Those commands never page.
+PAGER_SPECIAL = {"break", "continue", ".", ":", "eval", "exec", "exit", "export",
+                 "readonly", "return", "set", "shift", "times", "trap", "unset"}
+
+
+def _looks_like_pager(read: dict, weak: bool = True) -> bool:
+    """True for the screen less/more leave behind: the ':' cursor, "(END)", a
+    "lines a-b/N" status, "--More--", or (only when `weak`) the '~' filler rows at
+    the bottom. A TIMEOUT must pass weak=False: ordinary build output can contain two
+    '~' lines, and acting on that would interrupt or close a running command."""
+    lines = [ANSI.sub("", ln or "") for ln in (read.get("lines") or [])]
+    if not lines:
+        return False
+    prompt = ANSI.sub("", read.get("prompt_line") or "").strip()
+    if prompt == ":":
+        return True
+    row = read.get("cursor_row")
+    if isinstance(row, int) and 0 <= row < len(lines) and lines[row].strip() == ":":
+        return True
+    tail = lines[-8:]
+    if any("(END)" in ln for ln in tail):
+        return True
+    if any(PAGER_LINES_RE.match(ln.strip()) for ln in lines):
+        return True
+    if any("--More--" in ln for ln in tail):
+        return True
+    if not weak:
+        return False
+    run = 0
+    for ln in [x.strip() for x in lines[-10:]]:
+        run = run + 1 if ln == "~" else 0
+        if run >= 2:
+            return True
+    return False
+
+
+async def _send_escape_key(p: Page, s: dict, key: str) -> bool:
+    await p.call("input", s["id"], KEYS[key])
+    await asyncio.sleep(PAGER_WAIT)
+    return _at_prompt(await p.call("read", s["id"]))
+
+
+async def _close_if_ours(p: Page, s: dict, tag: str | None) -> bool:
+    """Close a stuck tab this identity opened. A user's tab is never closed. The tab
+    lock is already held by the caller, so this closes without taking a second one."""
+    opened = _read_opened(s["id"])
+    if opened is None:
+        return False                       # a human opened it: never close it
+    if not opened.get("temp"):
+        claim = _read_claim(s["id"])
+        if not tag or not _owns_tab(s, tag) or (claim and not _mine(claim, tag)):
+            return False
+    await p.call("closeTab", s["id"])
+    _forget_tab(s["id"])
+    s["_closed"] = True
+    if tag and not opened.get("temp"):
+        with contextlib.suppress(Exception):
+            _sync_primary(await p.call("sessions"), tag)
+    return True
+
+
+async def _escape_stuck(p: Page, s: dict, tag: str | None,
+                        tried: set[str] | None = None) -> dict:
+    """Try q, then ctrl-c, then close an own tab. Returns ok / key / closed / last."""
+    tried = set(tried or ())
+    last = _clean((await p.call("read", s["id"])).get("lines") or [])
+    for key in ("q", "ctrl-c"):
+        if key in tried:
+            continue
+        if await _send_escape_key(p, s, key):
+            _clear_dirty(s["id"])
+            return {"ok": True, "key": key, "closed": False,
+                    "last": _clean((await p.call("read", s["id"])).get("lines") or [])}
+        last = _clean((await p.call("read", s["id"])).get("lines") or [])
+    last = last[-PAGER_SCREEN_TAIL:]
+    if await _close_if_ours(p, s, tag):
+        return {"ok": False, "key": None, "closed": True, "last": last}
+    _mark_dirty(s["id"], "the tab did not come back to a prompt after q and ctrl-c",
+                pager=True)
+    return {"ok": False, "key": None, "closed": False, "last": last}
+
+
+async def _escape_timeout(p: Page, s: dict) -> dict:
+    """The only attempt a TIMEOUT gets: one q.
+
+    A timed-out command may still be running (a build, an install, `tail -f`), so
+    ctrl-c could kill work the caller wanted and closing the tab would destroy it.
+    q is harmless to a program reading ordinary stdin, and a real pager leaves on it."""
+    if await _send_escape_key(p, s, "q"):
+        _clear_dirty(s["id"])
+        return {"ok": True, "key": "q", "closed": False,
+                "last": _clean((await p.call("read", s["id"])).get("lines") or [])}
+    last = _clean((await p.call("read", s["id"])).get("lines") or [])
+    _mark_dirty(s["id"], "the command timed out and q did not bring back a prompt",
+                pager=True)
+    return {"ok": False, "key": None, "closed": False, "last": last}
+
+
+def _pager_guard(command: str, shell: dict | None, sudo: bool) -> str:
+    """Disable pagers for this ONE command, in a POSIX shell only.
+
+    The assignments are shell syntax in front of the command, so `cd` and `export` keep
+    acting on the tab's own shell instead of a subshell. cmd and PowerShell reject
+    `VAR=value command`, so their tabs are left alone. sudo -n rebuilds the environment,
+    so prefixing the sudo line would be dead text; the sudo path deliberately skips it.
+    """
+    if sudo or (shell or {}).get("kind") != "posix" or not command.strip():
+        return command
+    if PAGER_UNSAFE_START.match(command) or PAGER_FUNC_DEF.match(command):
+        return command
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return f"{PAGER_ENV} {command}"
+    # A bare assignment (`FOO=bar`) would otherwise make PAGER=cat persist in the tab:
+    # with no command word, the shell sets every assignment in its own environment.
+    if words and (words[0] in PAGER_SPECIAL
+                  or all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w) for w in words)):
+        return command
+    return f"{PAGER_ENV} {command}"
+
+
+def _pager_setup_cmd(kind: str) -> str:
+    """The one line that sets PAGER_ENV in a PowerShell or cmd tab. Unlike a prefix
+    assignment, `$env:` / `set` lasts for the rest of that shell session, so this is
+    typed once per tab instead of decorating every caller command."""
+    pairs = [word.split("=", 1) for word in PAGER_ENV.split()]
+    if kind == "cmd":
+        return " & ".join(f'set "{name}={value}"' for name, value in pairs)
+    return "; ".join(f"$env:{name}='{value}'" for name, value in pairs)
+
+
+async def _ensure_pager_env(p: Page, s: dict, shell: dict, tag: str | None,
+                            timeout: int) -> dict | None:
+    """Set the pager variables once in a PowerShell/cmd tab this identity opened.
+
+    Only an own `.opened` tab is touched. A user's tab, a temporary tab, a tab whose
+    ownership record was lost (a Termius reconnect can do that) and a tab whose shell
+    is not known are left exactly as they are: typing an environment change there
+    would alter a shell this server does not own. Success is cached in the `.shell`
+    record, so later calls type nothing. Returns a result dict only when the setup
+    itself did not finish, so _exec can stop before running the caller's command."""
+    if not tag or shell.get("pager_env") or not _owns_tab(s, tag):
+        return None
+    out = await _run_one(p, s, _pager_setup_cmd(shell["kind"]),
+                         max(5, min(timeout, 15)), shell=shell)
+    if out["status"] != "done":
+        _mark_dirty(s["id"], "setting the pager environment did not finish "
+                             f"(status={out['status']})")
+        return out
+    if out["rc"] == 0:
+        shell["pager_env"] = True
+        shell["pager_env_at"] = time.time()
+        _write_shell(s["id"], shell)
+    return None
+
+
+async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False,
+                tag: str | None = None, setup_pager_env: bool = False) -> dict:
     """One command line, as the caller or (sudo=True) as root.
 
     A command that does not come back to its exit-code marker leaves the tab in an
-    unknown state, so it is blocked until ctrl-c is seen to restore a clean prompt. That
-    -- not a model of shell grammar -- is what keeps the next command out of a running
-    program or a continuation prompt."""
+    unknown state. If the screen is a pager, q (then ctrl-c) is tried and a successful
+    escape returns status "returned"; if neither works, a tab this identity opened is
+    closed, and a user's tab is only blocked. Anything else is blocked as before."""
     _raise_if_dirty(s)
     shell = await _ensure_shell(p, s)
     if sudo and shell.get("kind") != "posix":
         raise ValueError(f"sudo=true is only supported on a POSIX shell; this tab is "
                          f"{_shell_name(shell)}")
     if not sudo:
-        out = await _run_one(p, s, command, timeout, shell=shell)
+        if setup_pager_env and shell.get("kind") in ("powershell", "cmd"):
+            failed = await _ensure_pager_env(p, s, shell, tag, timeout)
+            if failed is not None:
+                return failed
+        out = await _run_one(p, s, _pager_guard(command, shell, sudo), timeout,
+                             shell=shell)
     else:
         await _sudo_preauth(p, s, timeout)
         out = await _run_one(p, s, _sudo_wrap(command), timeout, shell=shell)
     if out["status"] != "done":
-        _mark_dirty(s["id"], f"the last command did not finish (status={out['status']})")
+        read = await p.call("read", s["id"])
+        # waiting-for-input means the screen froze with a prompt-ish last line: a
+        # command is waiting for a key, so the full q -> ctrl-c -> close ladder is safe.
+        # timeout means it may still be running: only the strong pager markers count,
+        # and only one harmless q is sent (never ctrl-c, never a close).
+        waiting = out["status"] == "waiting-for-input"
+        if _looks_like_pager(read, weak=waiting):
+            if waiting:
+                rec = await _escape_stuck(p, s, tag)
+                if rec["ok"]:
+                    out["status"] = "returned"
+                    out["note"] = (f"(the command went into a pager; the tab was left "
+                                   f"with send_key({rec['key']!r}), so it is usable "
+                                   "again. Its output may be incomplete: no exit code "
+                                   "came back.)")
+                else:
+                    tail = "\n".join(rec["last"]) or "(no screen content)"
+                    if rec["closed"]:
+                        out["status"] = "closed"
+                        out["note"] = (f"(the command went into a pager and neither q "
+                                       f"nor ctrl-c brought the shell back, so tab "
+                                       f"{s['id'][:8]} was CLOSED. Its content is not "
+                                       "recoverable; the next open_local_tab will reuse "
+                                       "this session_tag's primary tab or open a new "
+                                       "one. The last screen content:\n" + tail + ")")
+                    else:
+                        out["note"] = ("(the command went into a pager and neither q "
+                                       "nor ctrl-c brought the shell back. The tab was "
+                                       "NOT closed: it was opened by the user, not by "
+                                       "this session_tag. Press q in Termius to leave "
+                                       "the pager; the tab stays blocked here. The last "
+                                       "screen content:\n" + tail + ")")
+            else:
+                rec = await _escape_timeout(p, s)
+                if rec["ok"]:
+                    out["status"] = "returned"
+                    out["note"] = ("(the command timed out with a pager-like screen; a "
+                                   "single q left it, so the tab is usable again. Its "
+                                   "output may be incomplete: no exit code came back.)")
+                else:
+                    out["note"] = ("(the command timed out and the screen had pager "
+                                   "markers, so q was tried once; it did not bring back "
+                                   "a prompt. ctrl-c was NOT sent and the tab was NOT "
+                                   "closed: the command may still be running.)")
+        else:
+            _mark_dirty(s["id"],
+                        f"the last command did not finish (status={out['status']})")
     return out
 
 
 def _rc_bit(out: dict) -> str:
     """The exit code and, when it did not finish, why."""
     bit = f" exit={out['rc']}" if out["rc"] is not None else " exit=?"
-    if out["status"] != "done":
-        bit += f" status={out['status']} (NOT necessarily finished; " \
-               "the tab is blocked until send_key('ctrl-c'))"
+    status = out["status"]
+    if status == "returned":
+        bit += (" status=returned (the tab came back to a prompt, but no exit-code "
+                "marker did; a pager was exited automatically, so the output may be "
+                "incomplete)")
+    elif status == "closed":
+        bit += (" status=closed (the tab was closed because it could not be recovered; "
+                "the output ends here)")
+    elif status != "done":
+        bit += (f" status={status} (NOT necessarily finished; the tab is blocked until "
+                "send_key('ctrl-c') or send_key('q') escapes it)")
     elif out["rc"] is None:
         bit += " (no exit-code marker came back: a trailing comment or an interactive "\
                "program can swallow it)"
@@ -4055,8 +4367,11 @@ def _rc_bit(out: dict) -> str:
 def _fmt_result(name: str, out: dict, cap: int) -> str:
     """One short header line, then the output. The command itself is NOT repeated: the
     caller sent it and paying for it twice is the single largest waste in a long script."""
-    return f"[{name}]" + _rc_bit(out) + "\n" + (
+    text = f"[{name}]" + _rc_bit(out) + "\n" + (
         _cap(out["body"], cap) if out["body"] else "(no output)")
+    if out.get("note"):
+        text += "\n" + out["note"]
+    return text
 
 
 @mcp.tool(annotations=EXEC)
@@ -4076,6 +4391,10 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     is never read by this server and never returned. A prompt it cannot answer is
     interrupted rather than left hanging.
     Still running or waiting for input at `timeout`: returns what it has with a status.
+    A pager (git log/diff, man, systemctl and friends) is exited with q automatically; a
+    tab this session_tag opened is closed if neither q nor ctrl-c recovers it. On an own
+    PowerShell/cmd tab the pager-disabling variables are set once in the tab's own
+    environment, so the caller's command line itself stays clean.
     For a whole script or a file, use run_script / put_file instead of pasting one line."""
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
@@ -4110,7 +4429,8 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
                 s = await _resolve(p, session, strict=True, tag=tag)
                 async with _tab_lock(s):
                     _require_claim(s, tag)
-                    out = await _exec(p, s, command, timeout, sudo=sudo)
+                    out = await _exec(p, s, command, timeout, sudo=sudo, tag=tag,
+                                      setup_pager_env=True)
                     _touch_claim(s, tag)
             else:
                 sessions = await p.call("sessions")
@@ -4120,7 +4440,8 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
                     s = await _open_tagged_local(p, tag)
                 async with _tab_lock(s):
                     _require_claim(s, tag)
-                    out = await _exec(p, s, command, timeout, sudo=sudo)
+                    out = await _exec(p, s, command, timeout, sudo=sudo, tag=tag,
+                                      setup_pager_env=True)
                     _touch_claim(s, tag)
     return _fmt_result(s["name"], out, MAX_LINES)
 
@@ -4190,7 +4511,8 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
                 s = await _resolve(p, session, strict=True, tag=tag)
                 async with _tab_lock(s):
                     _require_claim(s, tag)
-                    out, note = await _run_bash_locked(p, s, command, timeout, sudo)
+                    out, note = await _run_bash_locked(p, s, command, timeout, sudo,
+                                                       tag=tag)
                     _touch_claim(s, tag)
             else:
                 sessions = await p.call("sessions")
@@ -4200,7 +4522,8 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
                     s = await _open_tagged_local(p, tag)
                 async with _tab_lock(s):
                     _require_claim(s, tag)
-                    out, note = await _run_bash_locked(p, s, command, timeout, sudo)
+                    out, note = await _run_bash_locked(p, s, command, timeout, sudo,
+                                                       tag=tag)
                     _touch_claim(s, tag)
     return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
 

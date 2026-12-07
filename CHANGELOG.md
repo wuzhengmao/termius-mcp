@@ -97,6 +97,20 @@
   `SKILL.md` gained the matching tab discipline (use the primary tab, when `new_tab=true`
   is justified, and `close_extra_tabs` at the end of a task).
 
+### Fixed
+- tab 卡进分页器（`git log` / `git diff` 底部的 `:`）不再死锁：POSIX shell 上执行的
+  `run_command` / `run_script` 会给命令加 `PAGER=cat GIT_PAGER=cat LESS=FRX` 前缀
+  （只对本条命令生效；sudo 与 cmd/PowerShell 路径不加）。命令
+  没有回到提示符时，`_exec` 先识别分页器并自动按 `q`（无效再试 `ctrl-c`），恢复后清除
+  dirty；两者都无效时，本 `(client, session_tag)` 打开的 tab 会被关闭，返回里附上关闭前
+  最后约 20 行屏幕内容，用户手开的 tab 绝不关闭。`send_key` 在 dirty 状态下现在放行
+  `q` / `esc`，发键后仍未恢复也会自动走同一套脱困流程；`_dirty_message` 按卡住的状态
+  提示正确的退出键。超时（`timeout`）命令只做最保守尝试：弱特征（连续 `~`）不触发任何
+  按键，强特征也只按一次 `q`，绝不发 `ctrl-c`、绝不关闭 tab，避免打断仍在运行的长命令。
+  Windows 的 PowerShell / cmd tab 会在本 `(client, session_tag)` 打开的 tab 上一次性设置
+  同样的环境变量（不挂在每条命令前面），Git Bash 脚本也会在开头 `export`；这两条通道
+  同样不再进分页器。
+
 ## 0.14.0 - 2026-12-07
 
 ### Added

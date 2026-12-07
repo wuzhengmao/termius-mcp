@@ -121,10 +121,20 @@ RC_TAIL = re.compile(r"; printf '\\n(kcrc-[0-9a-f]+)=%s\\n' \$\?\s*$")
 RC_BG = re.compile(r" printf '\\n(kcrc-[0-9a-f]+)=%s\\n' \$\?\s*$")
 
 
+def _strip_pager(cmd):
+    """The server puts pager-disabling assignments in front of a POSIX command. The fake
+    tab models the shell, which runs that command with the assignments applied, so the
+    recorded command is the bare one; the raw prefix is still visible in `term.sent`."""
+    prefix = server.PAGER_ENV + " "
+    return cmd[len(prefix):] if cmd.startswith(prefix) else cmd
+
+
 def _split_rc(typed):
     """(the command itself, the exit-code marker the server asked for or None)."""
     m = RC_TAIL.search(typed) or RC_BG.search(typed)
-    return (typed[:m.start()], m.group(1)) if m else (typed, None)
+    if m:
+        return _strip_pager(typed[:m.start()]), m.group(1)
+    return _strip_pager(typed), None
 
 
 def _split_sudo(cmd):
