@@ -47,7 +47,7 @@ netstat -ano | grep 9222          # 有监听就正常
 | 接管已开的 tab | `claim_terminal` → `run_command` → `release_terminal` |
 | 看 tab 现状 | `list_terminal_sessions`、`read_terminal` |
 | 传文件 | `put_file`（写入）、`get_file`（取回），走 Termius 自己的 SFTP 通道：终端零输出、无 256KB 上限、密码主机也能用 |
-| 关闭自己开的 tab | `close_tab(session)` 关一个；`close_all()` 一次关掉本会话全部；用户手开/别的 agent 开的 tab 会拒绝 |
+| 关闭自己开的 tab | `close_tab(session)` 关一个；`close_extra_tabs()` 收尾时只留主 tab；`close_all()` 连主 tab 一起关；用户手开/别的 agent 开的 tab 会拒绝 |
 | 跑完就关 | `run_on_host(..., close_after=true)` 只关这次**新开**的 tab；复用 tab 不关 |
 | 自己开本地 tab | `open_local_tab()`：默认**复用本会话空闲的** Local Terminal；忙/脏时等一小会再新开，绝不打断；`new_tab=true` 强制新开。自动命名 `<客户端前缀>-<session_tag>`（`dsh-` / `cc-` / `agent-`），可 `run_command` / `shell_info` / `rename_tab` / `close_tab`；不碰用户的 tab |
 | 给 tab 改名 | `rename_tab(session, name)`，只能改本会话自己开的 tab |
@@ -189,19 +189,36 @@ run_on_host(hosts=["#142", "#145", "devbox"], command="uptime", repeat=3, interv
 ## 一个工作 tab，不要开开关关
 
 用户 2026-12-06 明确要求：**同一个会话尽量只用一个 agent tab**，只要它没有命令在跑，就继续
-在里面执行，不要每条命令都新开/关闭。`open_local_tab()` 现在默认就是复用：
+在里面执行，不要每条命令都新开/关闭。`open_local_tab()` 默认就是复用，并且有一个持久的主 tab：
 
-- 调用时先找本会话自己开过的 Local Terminal tab；只要它停在 prompt、没有 dirty、没有被别的
-  session claim，就直接**复用**它并 claim，返回同一个 session id。
-- 如果那个 tab 正在跑前台程序（`Start-Sleep`、构建、`tail -f`），**不会打断**：先等最多
+- **每对 `(client, tag)` 的第一个 tab 是主 tab**，在 `.opened` 记录里标记 `primary`。
+  复用顺序是：**主 tab 绝对优先**；主 tab 忙 / dirty / 被别的 live tag 占用，才考虑其它
+  非主 tab；都没有才新开。主 tab 被关掉后，现存最早的那个继任。
+- 如果 tab 正在跑前台程序（`Start-Sleep`、构建、`tail -f`），**不会打断**：先等最多
   `REUSED_PROMPT_WAIT`（5 秒）看它是否回到 prompt；还没回就**另开一个**新 tab，原来的
   程序继续跑。绝不发 ctrl-c。
-- `new_tab=true` 会强制新开一个；多个 agent tab 只在确实需要并行时用。
+- **每次 open 成功后自动收敛**：本 tag 其余「已连接、光标在 prompt、非 dirty、没被别的
+  live tag claim」的非主 tab 会被关闭；忙的、脏的、别人的不动。返回文案会说明用了哪个
+  tab、关了哪些、哪些因为什么没关。
+- `new_tab=true` 只在两种场景用：**要一个干净 shell**（复用会保留 cwd 和变量），或
+  **要并行跑长任务**。开完同样回收之前的非主空闲 tab，总数不会无限增长。
 - 复用会保留当前工作目录和 shell 变量：上一条命令的 `cd`/`export` 会影响下一条，
-  这正是"一个连续工作 tab"的预期。要一个干净环境就 `new_tab=true`。
-- `close_tab` / `close_all` 是**收尾**用的，不是每步之间用；命令之间不要关 tab。
-- 用户手开的 Local Terminal 永远不参与复用；只认 `.opened` token 是本会话的 tab。
+  这正是"一个连续工作 tab"的预期。
+- `close_tab` / `close_extra_tabs` / `close_all` 是**收尾**用的，不是每步之间用；命令之间不要关 tab。
+- 用户手开的 Local Terminal 永远不参与复用；只认 `.opened` 记录是本会话的 tab。
 - 如果用户手动把 agent tab 关了，下次 `open_local_tab()` 会新开一个，不会报"复用失败"。
+
+### 重连后的标题兜底认领
+
+Termius 重连 / 重启会给 tab 换一个新的 id，旧 `.opened` 记录随之失效。`open_local_tab` 和
+`close_extra_tabs` 会按**严格完整标题**兜底认领：
+
+- 只认 `<客户端前缀>-<session_tag>` 或 `<客户端前缀>-<session_tag>-N`（N ≥ 2）；模糊匹配、
+  前缀匹配都不算，`cc-foo-1` / `cc-foo-02` 也不认。
+- 用户手开的 `Local Terminal`、别的 tag 的 tab、正被别的 live tag claim 的 tab 永不认领。
+- 认领会把 tab 写回本 tag 的归属记录，并继承同标题旧记录的创建顺序和主 tab 标记；
+  认领后等同本 tag 自己开的，可正常复用和回收。
+- 因此**不要手动把 agent tab 改成别的名字**，否则重连后认领不到，插件会另开一个。
 
 ### 自动命名与 rename
 
@@ -242,11 +259,14 @@ run_on_host(hosts=["#142", "#145", "devbox"], command="uptime", repeat=3, interv
 
 ## 关闭 tab
 
-- `close_tab(session)`：只允许关**本 MCP 进程打开过的** tab（判断依据是 `.opened` token）。
-  用户手开的 `Local Terminal`、别的 agent session 开的 tab，都会明确拒绝；已被别的活跃
-  session claim 的本进程 tab 也拒绝，避免把别人正在用的 tab 拉走。
-- `close_all()`：一次关闭本 MCP session 打开的全部 tab，返回 `closed N tab(s)`。没有
-  就返回 `closed 0 tab(s)`，不会误伤用户 tab。
+- `close_tab(session)`：只允许关**本 `(client, tag)` 打开过的** tab（判断依据是 `.opened`
+  记录）。用户手开的 `Local Terminal`、别的 session_tag 开的 tab，都会明确拒绝；已被别的
+  活跃 session claim 的本会话 tab 也拒绝，避免把别人正在用的 tab 拉走。
+- `close_extra_tabs()`：**任务收尾首选**。关闭本 tag 的全部非主 tab，保留主 tab；只关
+  「光标在 prompt 且非 dirty」的，忙的 / 脏的 / 被别的 live tag claim 的逐个报告原因。
+  用户 tab 和别的 tag 的 tab 永不触碰。返回 `closed N extra tab(s)` 加未关闭清单。
+- `close_all()`：一次关闭本 tag 打开的全部 tab（**包括主 tab**），返回 `closed N tab(s)`。
+  没有就返回 `closed 0 tab(s)`，不会误伤用户 tab。只在确实要全部结束时用。
 - `run_on_host(..., close_after=true)`：跑完把这次调用**新开**的 tab 关掉；复用已有 tab
   时不会关。连不上的 tab 会留着看诊断信息，`close_after` 也不把它偷偷关掉。
 - `session` 参数可用 tab id 前缀、host name/label、address，也可用 `#<local_id>`；同一主机

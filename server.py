@@ -149,23 +149,31 @@ Tabs and claims
   `put_file` / `get_file` (with a host) use a temporary tab/connection and close it
   immediately, on success or failure; `open_local_tab`, `claim_terminal`,
   `release_terminal`, `read_terminal`, `send_text`, `send_key`, `shell_info`,
-  `reset_shell`, `rename_tab`, `close_tab` and `close_all` are refused because no tag can
-  own the tab. `list_terminal_sessions` without a tag lists only user-opened tabs.
+  `reset_shell`, `rename_tab`, `close_tab`, `close_all` and `close_extra_tabs` are refused
+  because no tag can own the tab. `list_terminal_sessions` without a tag lists only
+  user-opened tabs.
 - A tab this identity opened and nobody else holds is reused; a tab a human or another
   identity opened is never taken implicitly, and one claimed by another identity is never
   taken at all. Hosts are worked one at a time, so a command cannot land in the wrong tab.
 - A claim ends with release_terminal, when its owning identity releases it, or after 15
   idle minutes.
-- open_local_tab reuses this identity's idle Local Terminal tab; if that tab is busy it
-  waits a short bounded time and then opens another, never interrupting it. new_tab=true
-  forces a separate tab. The user's Local Terminal is never reused. New tabs are named
-  `<prefix>-<session_tag>` (`cc-` for Claude Code, `dsh-` for DSH, `agent-` otherwise),
-  with -2/-3 for more; a reused tab is not renamed. rename_tab(session, name) renames an
-  own identity's tab only.
+- open_local_tab keeps one PRIMARY tab per identity: the first tab it created. Reuse
+  tries the primary first, absolutely; only a busy, blocked or otherwise held primary
+  lets another own tab be used, and only when none is usable is a new tab opened (it
+  never interrupts a running tab). new_tab=true forces a separate tab. The user's Local
+  Terminal is never reused. New tabs are named `<prefix>-<session_tag>` (`cc-` for
+  Claude Code, `dsh-` for DSH, `agent-` otherwise), with -2/-3 for more; a reused tab is
+  not renamed. rename_tab(session, name) renames an own identity's tab only.
+- After each open, this identity's other non-primary tabs that are connected, idle at a
+  prompt and not blocked are closed automatically; the result names what was closed and
+  what was left, and why. A tab whose title is exactly `<prefix>-<session_tag>` (or that
+  plus `-N`) but has no ownership record -- Termius gave it a new id on reconnect -- is
+  adopted back as an own tab. A user's tab and another identity's tab are never adopted.
 - close_tab closes one tab only if THIS `(client prefix, session_tag)` opened it;
-  close_all does the same for all of them. A user's tab or another identity's tab is
-  refused, never closed silently. run_on_host(close_after=true) closes only the tabs that
-  call itself newly opened.
+  close_all does the same for all of them, the primary included; close_extra_tabs keeps
+  the primary and closes the rest of this identity's tabs only where they are idle and
+  unclaimed. A user's tab or another identity's tab is refused, never closed silently.
+  run_on_host(close_after=true) closes only the tabs that call itself newly opened.
 - Tab ids change when Termius reconnects a host; list_terminal_sessions re-reads them.
 
 Credentials and host keys
@@ -716,6 +724,177 @@ def _is_user_tab(s: dict) -> bool:
     return _read_opened(s["id"]) is None
 
 
+# ---------- tab lifecycle: primary tab and title adoption -------------------
+# One tab per identity is the primary work tab: the first one created. It is preferred
+# for reuse, and extra idle tabs are closed after an open. The flag lives in the
+# .opened record; a record written by an older version has none, and then the earliest
+# live tab counts as primary, so old state keeps working without a migration.
+
+def _created_at(opened: dict | None) -> float:
+    try:
+        return float((opened or {}).get("at", 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _creation_key(s: dict) -> tuple[float, str]:
+    return (_created_at(_read_opened(s["id"])), s["id"])
+
+
+def _opened_primary(opened: dict | None) -> bool:
+    return bool((opened or {}).get("primary"))
+
+
+def _own_tabs(sessions: list[dict], tag: str) -> list[dict]:
+    return [s for s in sessions if _owns_tab(s, tag)]
+
+
+def _pick_primary(sessions: list[dict], tag: str) -> dict | None:
+    """This tag's primary tab: the flagged one, else its earliest live tab (old state)."""
+    own = sorted(_own_tabs(sessions, tag), key=_creation_key)
+    if not own:
+        return None
+    flagged = [s for s in own if _opened_primary(_read_opened(s["id"]))]
+    return (flagged or own)[0]
+
+
+def _sync_primary(sessions: list[dict], tag: str) -> dict | None:
+    """Return the primary tab and persist the flag, legacy records included.
+
+    At most one tab carries `primary`. Closing the primary promotes the earliest
+    surviving tab the next time this runs (an open, or a close path)."""
+    primary = _pick_primary(sessions, tag)
+    if primary is None:
+        return None
+    for s in sessions:
+        if not _owns_tab(s, tag):
+            continue
+        opened = _read_opened(s["id"])
+        if opened is None:
+            continue
+        want = s["id"] == primary["id"]
+        if _opened_primary(opened) != want:
+            if want:
+                opened["primary"] = True
+            else:
+                opened.pop("primary", None)
+            _write_json(_opened_path(s["id"]), opened, ".otmp")
+    return primary
+
+
+def _tab_title(s: dict) -> str:
+    """The tab's visible title. Termius exposes `title`; `name` is the host label (or,
+    for a local tab, the same title), and is only the fallback."""
+    for key in ("title", "name"):
+        value = s.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _tab_title_matches(title: str, tag: str) -> bool:
+    """TRUE only for exactly `<prefix>-<tag>` or `<prefix>-<tag>-N` with N >= 2.
+
+    A fuzzy or prefix match is not enough: a user's tab, an older agent tab whose name
+    merely starts the same way, and another identity's tab must never look like ours."""
+    base = f"{_client_prefix()}-{tag}"
+    if title == base:
+        return True
+    return re.fullmatch(re.escape(base) + r"-([2-9]|[1-9][0-9]+)", title) is not None
+
+
+def _orphan_titles(live: set[str], tag: str) -> dict[str, dict]:
+    """This identity's records for tabs Termius no longer lists, keyed by title.
+
+    A reconnect gives a tab a new id and leaves its old record behind. Carrying that
+    record's `at` and primary flag onto the adopted tab keeps creation order and which
+    tab is primary stable across the reconnect."""
+    out: dict[str, dict] = {}
+    try:
+        files = list(LOCK_DIR.glob("*.opened"))
+    except OSError:
+        return out
+    for path in files:
+        if path.stem in live:
+            continue
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or rec.get("temp"):
+            continue
+        if _opened_tag(rec) != tag or _opened_client(rec) != _client_prefix():
+            continue
+        title = rec.get("title")
+        if not isinstance(title, str) or not _tab_title_matches(title.strip(), tag):
+            continue
+        title = title.strip()
+        prev = out.get(title)
+        if prev is None or _created_at(rec) < _created_at(prev):
+            out[title] = rec
+    return out
+
+
+def _adoptable(s: dict, tag: str) -> bool:
+    """A tab with this identity's exact title but no usable ownership record.
+
+    A `Local Terminal` (or any title that is not the exact pattern), another live
+    identity's recorded tab, and a tab another tag is using right now are excluded."""
+    opened = _read_opened(s["id"])
+    if opened is not None:
+        if opened.get("temp"):
+            return False
+        # Another (client prefix, tag) owns it: never taken, whatever the title says.
+        if _opened_tag(opened) and _opened_client(opened):
+            return False
+    claim = _read_claim(s["id"])
+    if claim and not _mine(claim, tag):
+        return False
+    return _tab_title_matches(_tab_title(s), tag)
+
+
+def _adopt_tab(s: dict, tag: str, title: str, source: dict | None,
+               fallback_at: float) -> None:
+    _mark_opened(s["id"], title=title, tag=tag)
+    opened = _read_opened(s["id"])
+    if opened is None:
+        return
+    if source is not None:
+        try:
+            opened["at"] = float(source["at"])
+        except (KeyError, TypeError, ValueError):
+            opened["at"] = fallback_at
+        if source.get("primary"):
+            opened["primary"] = True
+        for key in ("host_local_id", "label", "address"):
+            if source.get(key) is not None:
+                opened[key] = source[key]
+    else:
+        # Unknown creation time: keep the order Termius lists the tabs in, which is
+        # the order they were opened.
+        opened["at"] = fallback_at
+    _write_json(_opened_path(s["id"]), opened, ".otmp")
+
+
+def _adopt_titled_tabs(sessions: list[dict], tag: str) -> list[dict]:
+    """Adopt this identity's titled tabs whose id changed (record missing or stale).
+
+    Runs before reuse/cleanup so a reconnected tab is recognised instead of ignored.
+    Must be called before the marker sweep, which deletes the orphan records that
+    donate `at` / primary."""
+    live = {s["id"] for s in sessions}
+    orphans = _orphan_titles(live, tag)
+    adopted = []
+    for i, s in enumerate(sessions):
+        if _owns_tab(s, tag) or not _adoptable(s, tag):
+            continue
+        title = _tab_title(s)
+        source = _read_opened(s["id"]) or orphans.get(title)
+        _adopt_tab(s, tag, title, source, time.time() + i * 1e-6)
+        adopted.append(s)
+    return adopted
+
+
 def _forget_tab(tab_id: str) -> None:
     """Remove the per-tab state files after a successful close, so a later connect_host
     cannot reuse a dead tab or inherit its claim/shell/dirty state."""
@@ -815,10 +994,15 @@ async def _next_tab_title(p: Page, host: str | None = None,
     for s in await p.call("sessions"):
         opened = _read_opened(s["id"]) or {}
         title = opened.get("title")
-        if not isinstance(title, str) or not title:
-            continue
         if tag is None or _owns_tab(s, tag):
-            titles.add(title)
+            if isinstance(title, str) and title:
+                titles.add(title)
+            continue
+        # A live tab this identity would adopt (its record is missing after a reconnect)
+        # still occupies its title; picking it again would create two identical names.
+        visible = _tab_title(s)
+        if visible and _tab_title_matches(visible, tag):
+            titles.add(visible)
     title = base
     n = 2
     while title in titles:
@@ -964,15 +1148,26 @@ def _describe(c: dict) -> str:
             f"idle {int(time.time() - c['last'])}s of {CLAIM_IDLE}s")
 
 
-async def _close_tab_now(p: Page, s: dict, tag: str | None = None) -> None:
+async def _close_tab_now(p: Page, s: dict, tag: str | None = None,
+                         require_idle: bool = False) -> None:
     """Close one tab through Termius' own tab-bar callback, then forget its state.
     A claim by another tag refuses the close. `tag=None` is the temporary-tab path: any
-    claim at all refuses it, because a temporary tab belongs to no tag."""
+    claim at all refuses it, because a temporary tab belongs to no tag.
+
+    `require_idle` re-checks, inside the tab lock, that nothing is running and the tab
+    is not blocked; the automatic convergence uses it so a command that started between
+    the caller's look and this close is never pulled away."""
     async with _tab_lock(s):
         claim = _read_claim(s["id"])
         if claim and not _mine(claim, tag):
             raise RuntimeError(f"tab {s['name']} is claimed by {_describe(claim)}; refusing "
                                "to close it")
+        if require_idle:
+            reason = _dirty_reason(s["id"])
+            if reason:
+                raise RuntimeError(f"blocked: {reason}")
+            if not _at_prompt(await p.call("read", s["id"])):
+                raise RuntimeError("a command is running in it (not at a shell prompt)")
         await p.call("closeTab", s["id"])
     _forget_tab(s["id"])
 
@@ -985,6 +1180,7 @@ async def _close_tabs(sessions: list[dict], p: Page | None = None,
         async with Page() as page:
             return await _close_tabs(sessions, page, tag)
     closed, errors = 0, []
+    closed_ids: set[str] = set()
     for s in sessions:
         if not _owns_tab(s, tag):
             errors.append(f"{s['name']} ({s['id'][:8]}): not opened by this session "
@@ -996,7 +1192,48 @@ async def _close_tabs(sessions: list[dict], p: Page | None = None,
             errors.append(f"{s['name']} ({s['id'][:8]}): {e}")
         else:
             closed += 1
+            closed_ids.add(s["id"])
+    if tag and closed_ids:
+        try:
+            remaining = await p.call("sessions")
+        except Exception:
+            remaining = [x for x in sessions if x["id"] not in closed_ids]
+        _sync_primary(remaining, tag)     # closing the primary promotes the earliest
     return closed, errors
+
+
+async def _converge_extra_tabs(p: Page, sessions: list[dict], tag: str,
+                               keep: set[str]) -> tuple[list[dict], list[str]]:
+    """Close this tag's idle extra tabs, never touching `keep` (the primary and the tab
+    the caller just used). A tab that is disconnected, blocked, busy or held by another
+    live tag is left alone and reported with the reason."""
+    closed, kept = [], []
+    for s in sessions:
+        if s["id"] in keep or not _owns_tab(s, tag):
+            continue
+        if not s.get("connected"):
+            kept.append(f"{s['name']} ({s['id'][:8]}): not connected")
+            continue
+        try:
+            await _close_tab_now(p, s, tag, require_idle=True)
+        except Exception as e:
+            kept.append(f"{s['name']} ({s['id'][:8]}): {e}")
+        else:
+            closed.append(s)
+    return closed, kept
+
+
+def _convergence_note(adopted: list[dict], closed: list[dict],
+                      kept: list[str]) -> str:
+    bits = []
+    if adopted:
+        bits.append(f"re-adopted {len(adopted)} tab(s) after Termius changed their id")
+    if closed:
+        bits.append("closed " + str(len(closed)) + " extra idle tab(s): "
+                    + ", ".join(f"{s['name']} ({s['id'][:8]})" for s in closed))
+    if kept:
+        bits.append("left open: " + "; ".join(kept))
+    return ("; " + "; ".join(bits)) if bits else ""
 
 
 def _require_claim(s: dict, tag: str | None = None) -> None:
@@ -1543,6 +1780,8 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             with _claims_mutex():
                 _mark_opened(s["id"], target, title=title, tag=tag,
                              temp=(OWNER["token"] if temp else None))
+            if tag and not temp:
+                _sync_primary(seen, tag)  # the tag's first tab is its primary
             # New tab, so this is the one naming dispatch allowed by the "do not rewrite
             # a reused tab's title" rule. A failure here must not lose a connected tab.
             with contextlib.suppress(Exception):
@@ -1649,10 +1888,13 @@ HOSTS_MAX = 20
 
 
 async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
-                         protocol: str | None = None) -> dict | None:
+                         protocol: str | None = None,
+                         prefer: str | None = None) -> dict | None:
     """One of this tag's tabs at a prompt, not dirty and not held by another tag.
-    `protocol` optionally restricts to "local". Waits up to `wait` seconds for a busy
-    tab; never interrupts it. None means "open a new tab"."""
+    `protocol` optionally restricts to "local". `prefer` (the primary tab's id) is
+    tried first, absolutely; only when it is busy, dirty or held elsewhere are the
+    other tabs considered. Waits up to `wait` seconds for a busy tab; never interrupts
+    it. None means "open a new tab"."""
     own = [s for s in sessions
            if s.get("connected") and _owns_tab(s, tag)
            and (protocol is None or (s.get("protocol") or "").lower() == protocol)
@@ -1664,7 +1906,8 @@ async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
     usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]], tag)]
     if not usable:
         return None
-    usable.sort(key=lambda s: ((_read_opened(s["id"]) or {}).get("at", 0), s["id"]))
+    usable.sort(key=lambda s: (s["id"] != prefer,
+                               _created_at(_read_opened(s["id"])), s["id"]))
 
     async def pick_now() -> dict | None:
         for s in usable:
@@ -1696,9 +1939,9 @@ async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
     return None
 
 
-async def _idle_own_local_tab(p: Page, sessions: list[dict], wait: float,
-                              tag: str) -> dict | None:
-    return await _pick_idle_own(p, sessions, wait, tag, protocol="local")
+async def _idle_own_local_tab(p: Page, sessions: list[dict], wait: float, tag: str,
+                              prefer: str | None = None) -> dict | None:
+    return await _pick_idle_own(p, sessions, wait, tag, protocol="local", prefer=prefer)
 
 
 async def _idle_own_tab(p: Page, sessions: list[dict], wait: float,
@@ -1737,6 +1980,7 @@ async def _open_tagged_local(p: Page, tag: str) -> dict:
                            "session list; nothing was claimed")
     title = await _next_tab_title(p, tag=tag)
     _mark_opened(s["id"], title=title, tag=tag)
+    _sync_primary(sessions, tag)          # the first tab of a tag becomes primary
     if _claim_for_run(s, tag, True) is None:
         raise RuntimeError(f"the new tab {s['id'][:8]} was claimed by another tag "
                            "before this call could claim it")
@@ -1812,18 +2056,28 @@ def _temp_note(s: dict, temp: bool) -> str:
 @mcp.tool(annotations=EXEC)
 async def open_local_tab(new_tab: bool = False,
                          session_tag: str | None = None) -> str:
-    """Get a Local Terminal tab for this session_tag. By default it REUSES this tag's
-    existing Local Terminal tab when that tab is at a prompt (if it is busy, waits a
-    short bounded time and then opens another, never interrupting the running program).
-    `new_tab=true` forces a separate tab. The user's own Local Terminal is never reused,
-    claimed or touched.
+    """Get a Local Terminal tab for this session_tag. It REUSES this tag's primary tab
+    whenever that tab is at a prompt; only when the primary is busy, blocked or held by
+    another live tag are the tag's other tabs considered, and only when none is usable
+    is a tab opened. A busy tab is never interrupted. `new_tab=true` forces a separate
+    tab (a clean shell, or real parallel work). The user's own Local Terminal is never
+    reused, claimed or touched.
+
+    After a successful open (reuse or new) this tag's other NON-primary tabs that are
+    connected, idle at a prompt and not blocked are closed automatically. The returned
+    text says which tab was used, which were closed and which were left and why.
+
+    A tab whose visible title is exactly `<client>-<session_tag>` (or that plus `-2`,
+    `-3`, ...) but whose ownership record is missing -- Termius gives a tab a new id
+    when it reconnects -- is adopted back as this tag's tab, so a reconnect does not
+    leave an empty owned tab behind while a duplicate is opened next to it.
 
     `session_tag` is required: without one there is no identity under which a tab could
     be kept, so the call is refused rather than leaving an orphan. A new tab gets an
     automatic name `<client>-<session_tag>` (+2/+3 for further tabs); reuse does not
     rewrite a title. Reusing a shell keeps its working directory and variables -- that
-    is what makes it one continuous work tab. Pass `new_tab=true` for a clean shell.
-    The returned session id works with run_command / shell_info / rename_tab / close_tab."""
+    is what makes it one continuous work tab. The returned session id works with
+    run_command / shell_info / rename_tab / close_tab / close_extra_tabs."""
     tag = _sanitize_session_tag(session_tag)
     if not tag:
         raise RuntimeError(
@@ -1834,29 +2088,48 @@ async def open_local_tab(new_tab: bool = False,
             if p.windows > 1:
                 raise RuntimeError(_window_warning(p) + " Nothing was opened.")
             sessions = await p.call("sessions")
+            # Adoption runs before the sweep: the sweep deletes the old ids it migrates
+            # `at` / primary from, and a reconnected tab must be recognised, not ignored.
+            adopted = _adopt_titled_tabs(sessions, tag)
             _sweep_markers(sessions, tag=tag)
+            primary = _sync_primary(sessions, tag)
+            ordinal = sum(1 for s in sessions if _owns_tab(s, tag)) + 1
+            s = None
             if not new_tab:
-                s = await _idle_own_local_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
-                if s is not None:
-                    _touch_claim(s, tag)
-                    opened = _read_opened(s["id"]) or {}
-                    if not opened.get("title") and \
-                            (s.get("name") or "").startswith("Local Terminal"):
-                        title = await _next_tab_title(p, tag=tag)
-                        try:
-                            await _rename_tab(p, s, title)
-                        except Exception:
-                            pass
-                        else:
-                            s["name"] = title
-                    with contextlib.suppress(Exception):
-                        await _ensure_shell(p, s)
-                    return (f"[{s['name']}] reused existing tab {s['id'][:8]} — "
-                            f"connected. Claimed by session_tag {tag!r}; use "
-                            f"session='{s['id'][:8]}'.")
-            s = await _open_tagged_local(p, tag)
-    return (f"[{s['name']}] opened as tab {s['id'][:8]} — connected. Claimed by "
-            f"session_tag {tag!r}; use session='{s['id'][:8]}'.")
+                s = await _idle_own_local_tab(
+                    p, sessions, REUSED_PROMPT_WAIT, tag,
+                    prefer=primary["id"] if primary is not None else None)
+            if s is not None:
+                _touch_claim(s, tag)
+                opened = _read_opened(s["id"]) or {}
+                if not opened.get("title") and \
+                        (s.get("name") or "").startswith("Local Terminal"):
+                    title = await _next_tab_title(p, tag=tag)
+                    try:
+                        await _rename_tab(p, s, title)
+                    except Exception:
+                        pass
+                    else:
+                        s["name"] = title
+                with contextlib.suppress(Exception):
+                    await _ensure_shell(p, s)
+                which = ("primary tab" if primary is not None
+                         and s["id"] == primary["id"] else "non-primary tab")
+                head = (f"[{s['name']}] reused existing tab {s['id'][:8]} ({which}) — "
+                        f"connected. Claimed by session_tag {tag!r}; use "
+                        f"session='{s['id'][:8]}'.")
+            else:
+                s = await _open_tagged_local(p, tag)
+                head = (f"[{s['name']}] opened as tab {s['id'][:8]} — tab #{ordinal} "
+                        f"for session_tag {tag!r}, connected. Claimed by this session; "
+                        f"use session='{s['id'][:8]}'.")
+            sessions = await p.call("sessions")
+            primary = _sync_primary(sessions, tag)
+            keep = {s["id"]}
+            if primary is not None:
+                keep.add(primary["id"])
+            closed, kept = await _converge_extra_tabs(p, sessions, tag, keep)
+    return head + _convergence_note(adopted, closed, kept)
 
 
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
@@ -3000,7 +3273,8 @@ async def close_tab(session: str, session_tag: str | None = None) -> str:
     """Close one terminal tab that this session_tag opened. Tabs opened by the user or by
     another tag are refused with an explicit error; so is a tab another live tag has
     claimed. Closing also forgets this tag's ownership/claim/shell state for the tab.
-    `session_tag` is required."""
+    Closing the primary tab promotes the earliest remaining tab as the new primary (the
+    next open_local_tab reports it as such). `session_tag` is required."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "close_tab")
     async with _tag_lock(tag):
         async with Page() as p:
@@ -3009,6 +3283,9 @@ async def close_tab(session: str, session_tag: str | None = None) -> str:
                 raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this session "
                                    f"(session_tag {tag!r}); refusing to close it")
             await _close_tab_now(p, s, tag)
+            # Re-derive even when this was not the primary: the primary may have been
+            # closed by hand and a legacy state may never have carried the flag at all.
+            _sync_primary(await p.call("sessions"), tag)
     return f"[{s['name']}] closed tab {s['id'][:8]}"
 
 
@@ -3017,7 +3294,8 @@ async def close_all(session_tag: str | None = None) -> str:
     """Close every terminal tab this session_tag opened, and return how many were closed.
     Tabs the user opened, tabs another tag opened, and own tabs another live tag has
     claimed are never touched; the latter are reported as not closed. `session_tag` is
-    required: without it there is no way to know which tabs are yours."""
+    required: without it there is no way to know which tabs are yours.
+    `close_all` also closes the primary tab; use close_extra_tabs to keep it."""
     tag = _sanitize_session_tag(session_tag)
     if not tag:
         raise RuntimeError(
@@ -3028,6 +3306,8 @@ async def close_all(session_tag: str | None = None) -> str:
             if p.windows > 1:
                 raise RuntimeError(_window_warning(p) + " Nothing was closed.")
             sessions = await p.call("sessions")
+            if _adopt_titled_tabs(sessions, tag):
+                sessions = await p.call("sessions")
             owned = [s for s in sessions if _owns_tab(s, tag)]
             if not owned:
                 return (f"closed 0 tab(s): session_tag {tag!r} has no open tabs")
@@ -3035,6 +3315,40 @@ async def close_all(session_tag: str | None = None) -> str:
     out = f"closed {closed} tab(s)"
     if errors:
         out += f"; {len(errors)} not closed: " + " / ".join(errors)
+    return out
+
+
+@mcp.tool(annotations=EXEC)
+async def close_extra_tabs(session_tag: str | None = None) -> str:
+    """Close this session_tag's NON-primary tabs and keep its primary tab: the cleanup
+    call for the end of a task. Only a tab that is connected, sitting at a shell prompt
+    and not blocked is closed; a busy, blocked or disconnected tab, and one another live
+    tag has claimed, is left open and reported with the reason. Tabs a human opened and
+    tabs of another session_tag are never touched.
+
+    Use `close_extra_tabs` to leave one work tab behind; `close_all` closes the primary
+    too. If the tag's primary tab was closed by hand, the earliest remaining tab becomes
+    primary and is the one kept. `session_tag` is required."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "close_extra_tabs")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            if p.windows > 1:
+                raise RuntimeError(_window_warning(p) + " Nothing was closed.")
+            sessions = await p.call("sessions")
+            adopted = _adopt_titled_tabs(sessions, tag)
+            _sweep_markers(sessions, tag=tag)
+            if adopted:
+                sessions = await p.call("sessions")
+            primary = _sync_primary(sessions, tag)
+            if primary is None:
+                return f"closed 0 tab(s): session_tag {tag!r} has no open tabs"
+            closed, kept = await _converge_extra_tabs(p, sessions, tag, {primary["id"]})
+    out = (f"closed {len(closed)} extra tab(s); primary tab "
+           f"{primary['name']} ({primary['id'][:8]}) kept")
+    if adopted:
+        out += f"; re-adopted {len(adopted)} tab(s) after Termius changed their id"
+    if kept:
+        out += "; not closed: " + "; ".join(kept)
     return out
 
 

@@ -50,6 +50,11 @@
   to stdout, while the normal MCP launch branch keeps stdout protocol-only. Both plugins
   sync their copies from the shared source with `sync` / `sync:check` / `prepack` /
   `pretest`, so the policy cannot drift.
+- `close_extra_tabs(session_tag)`: closes this identity's non-primary tabs at the end of a
+  task and keeps the primary one. Only a tab that is connected, at a shell prompt, not
+  blocked and not claimed by another live tag is closed; every tab left open is reported
+  with its reason. `close_tab` closes one tab, `close_all` closes everything including the
+  primary, and `close_extra_tabs` sits between them.
 
 ### Changed
 - The DeepSeek Harness bundle is published to the public npm registry as `dsh-termius-mcp`
@@ -77,6 +82,20 @@
   `definitions` output shell `grep` cannot produce. Motivated by a real session in which the
   host `bash` tool absorbed 642 of 996 tool calls (332 of them `sed -n` source reads)
   because the shell tool's own description outranks a system-prompt policy.
+- Tab lifecycle management. Each `(client prefix, session_tag)` now keeps a persisted
+  PRIMARY tab (the first tab it created); `open_local_tab` prefers it absolutely and falls
+  back to another own tab only when the primary is busy, blocked or held by another live
+  tag. After every successful open (reuse or new) it closes the identity's other
+  non-primary tabs that are connected, idle at a prompt, not blocked and unclaimed;
+  `new_tab=true` still opens a clean or parallel tab but is converged the same way, so the
+  count no longer grows without bound. A tab whose id changed on a Termius reconnect (its
+  `.opened` record is gone) is adopted back when its visible title is exactly
+  `<prefix>-<session_tag>` or `<prefix>-<session_tag>-N` (N >= 2), inheriting the orphan
+  record's creation order and primary flag; user tabs, other identities' tabs and tabs
+  claimed by another live tag are never adopted. Old `.opened` records without a `primary`
+  field keep working: the earliest live tab is treated as primary. `POLICY.md` /
+  `SKILL.md` gained the matching tab discipline (use the primary tab, when `new_tab=true`
+  is justified, and `close_extra_tabs` at the end of a task).
 
 ## 0.14.0 - 2026-12-07
 

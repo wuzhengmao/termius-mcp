@@ -5,6 +5,10 @@
 - 每个 tab 工具都传 `session_tag`，值取当前工作区目录名（如 `D:\repo\default-workspace` → `default-workspace`）；省略它会在看不见的一次性临时 tab 里执行，跑完即关。
 - **本机的文件读写与检索同样不走终端**：读文件用宿主读文件工具（DSH：`ops_inspect_local_file`；Claude Code：`Read`），写改用 `write` / `edit`，**按内容搜索用 `ops_grep`**（Claude Code：`Grep`），**按路径找文件用 `ops_glob`**（Claude Code：`Glob`）。
 - **禁止用 shell 命令代替上一条**：本机不得用 `cat` / `sed` / `head` / `tail` / `awk` 读文件，不得用 `grep` / `rg` 搜内容，不得用 `find` / `ls` 找路径。`ops_grep` / `ops_glob` **不是 shell 命令、不受此限**——它们能给出 `scanComplete`、`matchedTotal`、`skipReasons`、`definitions`，而 shell 的 `grep` 会静默跳过编码不合法的文件，还让你以为搜全了。
+- **每个 `(client, tag)` 只保留一个主 tab**：第一个创建的 tab 就是主 tab，`open_local_tab` 默认复用主 tab；主 tab 被关掉后，现存最早的那个继任。不要为了「干净」反复新开 tab。
+- **`new_tab=true` 只在真正需要时用**：要一个干净 shell，或要并行跑一个长任务。开完会自动回收之前的非主空闲 tab，不要靠它堆 tab。
+- **任务收尾调 `close_extra_tabs(session_tag)`**：只保留主 tab，关掉本 tag 其余空闲 tab；忙的、脏的、别的 tag 持有一律不动。`close_all` 连主 tab 一起关，只在确实要全部结束时用。
+- **不要手改 agent tab 的标题**：Termius 重连后 tab id 会变，插件靠严格的 `<前缀>-<tag>` / `<前缀>-<tag>-N` 标题把它认领回来；改了标题就认领不到，会多开一个。用户手开的 `Local Terminal` 永远不认领。
 - 只有 Termius 本身不可用时才退回宿主 `bash` / `pwsh`；回答里要明确说明为什么退回。
 - 远程重启服务、删文件、改配置等破坏性操作，执行前先说明影响，等待用户确认。
 - 短命令用 `run_command`，多行或长命令用 `run_script`；不要用宿主 `ssh` / `scp` / `rsync`。
