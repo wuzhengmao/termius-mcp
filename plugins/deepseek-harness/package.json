@@ -1,6 +1,6 @@
 {
   "name": "dsh-termius-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Connects the Termius MCP server to DeepSeek Harness: registers the termius MCP server and the termius-remote-ops skill, provisioning its Python runtime on first run.",
   "license": "MIT",
@@ -16,6 +16,7 @@
     "runtime",
     "scripts",
     "SKILL.md",
+    "POLICY.md",
     "LICENSE",
     "cordis.patch.yml",
     "locale/*.json",

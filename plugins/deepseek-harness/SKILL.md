@@ -1,6 +1,6 @@
 ---
 name: termius-remote-ops
-description: "在 Termius 会话里操作远程主机：连服务器、跑命令、查日志、部署、传文件。Use when the task involves SSH to a remote host, checking remote logs, deploying to or running diagnostics on Linux servers, or inspecting saved hosts."
+description: "在 Termius 会话里操作远程主机和本机：连服务器、跑本机或远程命令（构建、测试、git、ls）、查日志、部署、传文件。Use when the task involves SSH to a remote host; running local shell commands such as builds, tests, git, or read-only checks; checking local or remote logs; deploying to or running diagnostics on Linux servers; or inspecting saved hosts. Prefer Termius when the user wants to see or take over what the agent is doing."
 ---
 
 # 用 Termius 会话操作远程主机

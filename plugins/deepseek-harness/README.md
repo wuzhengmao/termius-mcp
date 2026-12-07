@@ -1,22 +1,23 @@
 # dsh-termius-mcp
 
 把 [termius-mcp](https://github.com/wuzhengmao/termius-mcp) 接进 DeepSeek Harness 的 **DSH Bundle**。
-装一次，两样东西一起到位：
+装一次，三样东西一起到位：
 
 | 得到什么 | 怎么来的 |
 | --- | --- |
 | `termius-remote-ops` skill | 包内 `SKILL.md`，装载时通过 `ctx.skills.register()` 同步注册 |
+| 常驻 Termius 优先约定 | 包内 `POLICY.md`，装载时通过 `ctx.systemPrompt.section()` 注册为系统提示段，每轮都在；不依赖 skill 命中或 `AGENTS.md` |
 | `termius` MCP 服务器（`mcp__termius__*` 工具） | 先自动准备 Python 运行时，就绪后通过 `ctx.mcpManager.register()` 交给 DSH 托管 |
 
 **不需要**手动配 `MCP_HOST` / `MCP_PORT` / `PATH`，**不需要**预装 `uv`，**不需要**单独克隆仓库。
-`server.py`、`bridge.js` 与 `SKILL.md` 在打包时由 `scripts/sync-runtime.mjs` 从仓库源文件同步进包，随 npm 包一起分发，
+`server.py`、`bridge.js`、`SKILL.md` 与 `POLICY.md` 在打包时由 `scripts/sync-runtime.mjs` 从仓库源文件同步进包，随 npm 包一起分发，
 并与源文件逐字节一致（`npm run sync:check` 会校验）。
 
 ## 安装
 
 ```bash
 # 从 npm 安装（推荐；固定版本，升级时改版本号）
-dsh plugin add dsh-termius-mcp@0.2.0
+dsh plugin add dsh-termius-mcp@0.2.1
 
 # 本地开发
 dsh plugin add "file:D:/git/termius-mcp/plugins/deepseek-harness"
@@ -26,7 +27,7 @@ dsh plugin add "file:D:/git/termius-mcp/plugins/deepseek-harness"
 > 装不到对应版本时，对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.2.0 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.2.1 --registry=https://registry.npmjs.org
 > ```
 
 装完**重启 DSH**（或重载 profile），工具才会出现在会话里。
@@ -73,19 +74,20 @@ apply()
 plugins/deepseek-harness/
 ├── cordis.patch.yml      # bundle patch：insert 一行 Host 插件
 ├── package.json          # dsh.manifestVersion + dsh.bundle.patch
-├── lib/index.js          # apply：注册 skill + 引导并注册 MCP
+├── lib/index.js          # apply：注册 skill、常驻约定 + 引导并注册 MCP
 ├── lib/provision.mjs     # PEP 723 解析 / venv 定位 / 依赖安装（全部依赖注入，可离线测）
 ├── lib/skill.mjs         # 解析 SKILL.md frontmatter
 ├── runtime/server.py     # 构建产物：打包时从仓库根生成，不入 git
 ├── runtime/bridge.js     # 构建产物：打包时从仓库根生成，不入 git
 ├── SKILL.md              # ← skills/termius-remote-ops/SKILL.md 的副本
+├── POLICY.md             # ← skills/termius-remote-ops/POLICY.md 的副本
 ├── scripts/sync-runtime.mjs
 ├── locale/{zh,en}.json   # 插件目录里的标题与简介
 └── tests/                # node:test，全部离线
 ```
 
 `runtime/` 是构建产物，不需要手动维护：`npm test`、`npm pack` 与 `npm publish` 前会自动执行
-`scripts/sync-runtime.mjs`，从仓库根同步 `server.py` / `bridge.js`，并从 `skills/termius-remote-ops/` 同步 `SKILL.md`。
+`scripts/sync-runtime.mjs`，从仓库根同步 `server.py` / `bridge.js`，并从 `skills/termius-remote-ops/` 同步 `SKILL.md` 与 `POLICY.md`。
 改完这些文件后跑：
 
 ```bash

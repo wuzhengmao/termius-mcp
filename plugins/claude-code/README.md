@@ -1,15 +1,16 @@
 # termius-mcp · Claude Code 插件
 
 把 [termius-mcp](https://github.com/wuzhengmao/termius-mcp) 接进 Claude Code 的**插件包**。
-装一次，两样东西一起到位：
+装一次，三样东西一起到位：
 
 | 得到什么 | 怎么来的 |
 | --- | --- |
 | `termius-remote-ops` skill | 包内 `skills/termius-remote-ops/SKILL.md`，随插件自动发现 |
+| 常驻 Termius 优先约定 | 包内 `POLICY.md`，SessionStart 钩子通过 `additionalContext` 注入，每轮都在；不依赖 skill 命中或 `AGENTS.md` |
 | `termius` MCP 服务器（`mcp__termius__*` 工具） | `.mcp.json` 注册 stdio server；启动器首次运行时自动建 venv、装依赖 |
 
 **不需要**手动跑 `claude mcp add`，**不需要**预建 `.venv`，**不需要**单独下载 `server.py`。
-`server.py`、`bridge.js` 与 `SKILL.md` 在打包时由 `scripts/sync-runtime.mjs` 从仓库源文件同步进包，
+`server.py`、`bridge.js`、`SKILL.md` 与 `POLICY.md` 在打包时由 `scripts/sync-runtime.mjs` 从仓库源文件同步进包，
 并与源文件逐字节一致（`npm run sync:check` 会校验）。
 
 ## 安装
@@ -21,7 +22,7 @@
 /plugin install termius-mcp@termius-mcp
 ```
 
-marketplace 条目指向 npm 包 `cc-termius-mcp@0.1.0`，所以安装时从 npm 拉取固定版本。
+marketplace 条目指向 npm 包 `cc-termius-mcp@0.1.1`，所以安装时从 npm 拉取固定版本。
 升级时先更新 marketplace，再更新插件：
 
 ```
@@ -72,7 +73,7 @@ MCP 服务器在插件加载后由 Claude Code 拉起，首次启动要准备 Py
 ```
 Claude Code 加载插件
  ├─ skill          → skills/ 目录自动发现，不依赖 Python
- ├─ SessionStart   → node scripts/launch.mjs --check   （会话一开始就预热运行时）
+ ├─ SessionStart   → node scripts/launch.mjs --check   （会话一开始就预热运行时并注入常驻约定）
  └─ MCP server     → node scripts/launch.mjs
      ├─ parsePep723(runtime/server.py)   → requires-python / dependencies
      ├─ 探测 venv 解释器 → 已能 import 全部依赖就跳过
@@ -86,7 +87,7 @@ Claude Code 加载插件
 - venv 默认在 `~/.claude/termius-mcp/.venv`；设置 `TERMIUS_DATA_HOME` 可以换一个数据根目录
 - SessionStart hook 与 MCP 启动器共用一把文件锁（`<HOME>/.claude/termius-mcp/.install.lock`），
   不会有两个 pip 同时写同一个 venv；MCP 启动器被启动超时杀掉时，hook 会立即接管安装
-- 启动器失败时往 stderr 与日志写清原因并退出；skill 不受影响
+- MCP 启动器失败时往 stderr 与日志写清原因并以非 0 退出；SessionStart 的 `--check` 只预热，失败也只记日志、仍以 0 退出，不阻塞会话；skill 不受影响
 
 ## 文件结构
 
@@ -96,6 +97,7 @@ plugins/claude-code/
 ├── .mcp.json                   # termius stdio server，指向启动器
 ├── skills/
 │   └── termius-remote-ops/SKILL.md   # 构建产物：从仓库 skills/ 同步
+├── POLICY.md                   # 构建产物：从仓库 skills/ 同步
 ├── hooks/hooks.json            # SessionStart：会话开始时预热运行时
 ├── lib/provision.mjs           # PEP 723 解析 / venv 定位 / 依赖安装（全部依赖注入，可离线测）
 ├── lib/lock.mjs                # 跨进程安装锁
@@ -108,7 +110,7 @@ plugins/claude-code/
 └── README.md
 ```
 
-`runtime/` 与 `skills/termius-remote-ops/SKILL.md` 由 `scripts/sync-runtime.mjs` 从仓库根生成，
+`runtime/`、`skills/termius-remote-ops/SKILL.md` 与 `POLICY.md` 由 `scripts/sync-runtime.mjs` 从仓库源文件生成，
 **不入 git**：`npm test`、`npm pack` 和 `npm publish` 前都会自动同步，所以发布出去的 tarball
 始终与源文件逐字节一致。本地用 `--plugin-dir` 加载前先跑一次 `npm run sync`。
 
@@ -159,7 +161,7 @@ npm run verify        # 语法检查 + 副本一致性 + 全部单测
 3. 用户端先 `/plugin marketplace update termius-mcp`，再 `/plugin update termius-mcp@termius-mcp`。
 
 `npm publish` 会依次触发 `prepublishOnly` → `npm run verify`（`check && test && sync:check`）
-和 `prepack` → 同步 `runtime/` 与 `SKILL.md`，所以干净 checkout 也能直接发布。
+和 `prepack` → 同步 `runtime/`、`SKILL.md` 与 `POLICY.md`，所以干净 checkout 也能直接发布。
 workflow 用 `--provenance` 发布，依赖 `package.json` 的 `repository` 字段。
 
 `NPM_TOKEN` 必须是 npm 的 **Automation** token，或勾选了 **Bypass 2FA** 的 Granular token；

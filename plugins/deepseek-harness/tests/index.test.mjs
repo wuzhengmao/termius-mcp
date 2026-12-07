@@ -14,7 +14,7 @@ import { apply, inject, name } from '../lib/index.js'
 const noopTrace = () => {}
 
 /** 记录调用的假 ctx。 */
-function createContext() {
+function createContext(options = {}) {
   const disposers = []
   const skills = []
   const mcp = []
@@ -35,6 +35,7 @@ function createContext() {
       },
     },
     get(service) {
+      if (service === 'systemPrompt') return options.systemPrompt
       if (service !== 'mcpManager') return undefined
       return {
         register(serverName, entry) {
@@ -92,6 +93,47 @@ test('apply 同步注册 skill，且不返回任何值', () => {
   assert.equal(skills.length, 1)
   assert.equal(skills[0].name, 'termius-remote-ops')
   assert.ok(skills[0].content.length > 1000)
+})
+
+test('systemPrompt 服务存在时注册常驻约定段，name/order/text 正确', () => {
+  const sections = []
+  const systemPrompt = {
+    getSectionOrder(name) {
+      return name === 'TOOL_BASH' ? 1000 : 0
+    },
+    section(section) {
+      sections.push(section)
+      return () => {
+        const index = sections.indexOf(section)
+        if (index >= 0) sections.splice(index, 1)
+      }
+    },
+  }
+  const { ctx, skills, unload } = createContext({ systemPrompt })
+  apply(ctx, {
+    trace: noopTrace,
+    bootstrap: () => new Promise(() => {}) })
+
+  assert.equal(sections.length, 1)
+  const [section] = sections
+  assert.equal(section.name, 'termius-mcp:policy')
+  assert.equal(section.order, 950)
+  assert.equal(section.interpolate, false)
+  assert.match(section.text, /本机命令也走 Termius/)
+  assert.match(section.text, /session_tag/)
+  assert.match(section.text, /bash/)
+  assert.equal(skills.length, 1, 'skill 注册不受 systemPrompt 影响')
+
+  unload()
+  assert.equal(sections.length, 0)
+})
+
+test('没有 systemPrompt 服务时不抛错，skill 照常注册', () => {
+  const { ctx, skills } = createContext()
+  assert.doesNotThrow(() => apply(ctx, {
+    trace: noopTrace,
+    bootstrap: () => new Promise(() => {}) }))
+  assert.equal(skills.length, 1)
 })
 
 test('引导未完成时不得注册 MCP 服务器', async () => {

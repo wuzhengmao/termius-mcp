@@ -57,6 +57,20 @@ test('skill 副本与仓库 skills/ 源文件逐字节一致', () => {
   assert.equal(sha256(target), sha256(source), 'skills/termius-remote-ops/SKILL.md 与源文件不一致')
 })
 
+test('policy 副本与仓库 skills/ 源文件逐字节一致', () => {
+  const target = join(PACKAGE_ROOT, 'POLICY.md')
+  const source = join(REPO_ROOT, 'skills', 'termius-remote-ops', 'POLICY.md')
+  if (!existsSync(target)) {
+    const result = spawnSync(
+      process.execPath,
+      [join(PACKAGE_ROOT, 'scripts', 'sync-runtime.mjs')],
+      { stdio: 'inherit' },
+    )
+    assert.equal(result.status, 0, 'policy 副本缺失，且自动执行 sync-runtime.mjs 失败')
+  }
+  assert.equal(sha256(target), sha256(source), 'POLICY.md 与源文件不一致')
+})
+
 test('plugin.json 声明与目录结构一致', () => {
   const manifest = readJson(join(PACKAGE_ROOT, '.claude-plugin', 'plugin.json'))
   assert.equal(manifest.name, 'termius-mcp')

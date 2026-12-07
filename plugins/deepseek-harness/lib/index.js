@@ -1,9 +1,11 @@
 /**
  * dsh-termius-mcp · Host 半端入口（ESM）。
  *
- * 装好本包即自动获得两样东西，用户不需要配路径、不需要手动建 Python 环境：
+ * 装好本包即自动获得三样东西，用户不需要配路径、不需要手动建 Python 环境：
  *   1. `termius-remote-ops` skill —— `ctx.skills.register()`，在 apply 里**同步**完成；
- *   2. `termius` MCP 服务器 —— 先把 Python 运行时准备好（探测解释器 → 建 venv →
+ *   2. 常驻的 Termius 优先约定 —— 注册为系统提示段，每轮都在；宿主没有
+ *      `systemPrompt` 服务时只记 warn 并跳过，不影响其它功能；
+ *   3. `termius` MCP 服务器 —— 先把 Python 运行时准备好（探测解释器 → 建 venv →
  *      装依赖），就绪后 `ctx.mcpManager.register()` 交给 DSH 托管。
  *
  * 导出形态：**只有具名导出** `{ name, inject, apply }`。
@@ -40,6 +42,9 @@ export const inject = ['skills']
 /** MCP 服务器在 DSH 里的名字（工具前缀 `mcp__termius__*`）。 */
 const MCP_SERVER_NAME = 'termius'
 
+/** 常驻系统提示段的名字：带命名空间，避免与其它插件冲突。 */
+const POLICY_SECTION_NAME = 'termius-mcp:policy'
+
 /** 工具调用超时：Termius 里跑长命令（部署、构建）需要宽裕的时间。 */
 const TOOL_CALL_TIMEOUT_MS = 180_000
 
@@ -49,6 +54,7 @@ const STARTUP_TIMEOUT_MS = 120_000
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SERVER_PY = join(PACKAGE_ROOT, 'runtime', 'server.py')
 const SKILL_MD = join(PACKAGE_ROOT, 'SKILL.md')
+const POLICY_MD = join(PACKAGE_ROOT, 'POLICY.md')
 
 /**
  * 插件装配。
@@ -75,6 +81,9 @@ export function apply(ctx, config) {
       // 日志通道异常不影响装配
     }
   }
+
+  const configuredDshHome = typeof config?.dshHome === 'string' && config.dshHome !== '' ? config.dshHome : undefined
+  const trace = pickTrace(config) ?? createTracer(configuredDshHome ?? resolveDshHome())
 
   let disposed = false
   let mcpDispose = null
@@ -109,7 +118,40 @@ export function apply(ctx, config) {
     }
   })
 
-  // ── 2. MCP 服务器：后台引导，就绪后注册 ────────────────────────────────────
+  // ── 2. 常驻约定：注册为系统提示段，不依赖 skill 是否被命中 ──────────────────
+  ctx.effect(() => {
+    const prompt = ctx.get('systemPrompt')
+    if (prompt === undefined || prompt === null) {
+      log('warn', '没有找到 systemPrompt 服务，Termius 常驻约定未注册')
+      trace('缺少 systemPrompt，常驻约定未注册')
+      return () => {}
+    }
+
+    try {
+      const text = readFileSync(POLICY_MD, 'utf8')
+      if (text.trim() === '') {
+        log('warn', `Termius 常驻约定为空，跳过：${POLICY_MD}`)
+        return () => {}
+      }
+      const order = resolvePolicyOrder(prompt)
+      const dispose = prompt.section({
+        name: POLICY_SECTION_NAME,
+        order,
+        interpolate: false,
+        text,
+      })
+      log('info', `已注册系统提示段 name=${POLICY_SECTION_NAME} order=${order}`)
+      trace(`已注册系统提示段 name=${POLICY_SECTION_NAME} order=${order}`)
+      return () => {
+        if (typeof dispose === 'function') dispose()
+      }
+    } catch (error) {
+      log('warn', '注册 Termius 常驻约定失败', error)
+      return () => {}
+    }
+  })
+
+  // ── 3. MCP 服务器：后台引导，就绪后注册 ────────────────────────────────────
   void bootstrapMcpServer({
     ctx,
     log,
@@ -119,9 +161,28 @@ export function apply(ctx, config) {
       mcpDispose = dispose
     },
     ensureRuntime: pickBootstrap(config),
-    dshHome: typeof config?.dshHome === 'string' && config.dshHome !== '' ? config.dshHome : undefined,
-    trace: pickTrace(config),
+    dshHome: configuredDshHome,
+    trace,
   })
+}
+
+/**
+ * 常驻约定的位置：放在 `FILE_REFERENCE`（900）之后、第一个工具说明
+ * `TOOL_BASH`（1000）之前；用 getSectionOrder 取锚点，避免硬编码随 DSH 版本漂移。
+ *
+ * @param {{ getSectionOrder?: (name: string) => number }} prompt
+ * @returns {number}
+ */
+function resolvePolicyOrder(prompt) {
+  try {
+    const toolBash = typeof prompt.getSectionOrder === 'function'
+      ? prompt.getSectionOrder('TOOL_BASH')
+      : undefined
+    if (Number.isFinite(toolBash)) return toolBash - 50
+  } catch {
+    // 宿主没有该锚点时退回固定值
+  }
+  return 950
 }
 
 /**

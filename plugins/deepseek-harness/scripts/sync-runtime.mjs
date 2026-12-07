@@ -22,6 +22,7 @@ const FILES = [
   { source: 'server.py', target: 'runtime/server.py' },
   { source: 'bridge.js', target: 'runtime/bridge.js' },
   { source: 'skills/termius-remote-ops/SKILL.md', target: 'SKILL.md' },
+  { source: 'skills/termius-remote-ops/POLICY.md', target: 'POLICY.md' },
 ]
 
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
