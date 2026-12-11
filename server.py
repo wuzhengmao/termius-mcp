@@ -3590,6 +3590,8 @@ async def send_text(text: str, session: str | None = None,
                     data = await p.call("read", s["id"])
                     if _tmux_active_window(data) != tm.get("control_name"):
                         raise RuntimeError("无法确认已切回控制窗；文本没有键入。")
+                    if not _at_prompt(data):
+                        raise RuntimeError("控制窗当前不在 shell 提示符上；文本没有键入。")
                     await p.call("input", s["id"], text)
                     await asyncio.sleep(0.3)
                     data = await p.call("read", s["id"])
@@ -3674,6 +3676,8 @@ async def send_key(key: str, session: str | None = None,
                     data = await p.call("read", s["id"])
                     if _tmux_active_window(data) != tm.get("control_name"):
                         raise RuntimeError("无法确认已在控制窗；按键没有发送。")
+                    if key not in ("ctrl-c", "q", "esc") and not _at_prompt(data):
+                        raise RuntimeError("控制窗当前不在 shell 提示符上；按键没有发送。")
                     await p.call("input", s["id"], seq)
                     await asyncio.sleep(PAGER_WAIT)
                     data = await p.call("read", s["id"])
