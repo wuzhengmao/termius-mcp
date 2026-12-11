@@ -34,8 +34,8 @@ export const name = 'dsh-termius-mcp'
 
 /**
  * 硬依赖只有 skills：skill 注册是本包的主功能之一，skills 服务必须就绪。
- * mcpManager 走运行时 `ctx.get('mcpManager')` 探测——它在引导结束时必然已就绪，
- * 但不必为它阻塞插件装载。
+ * mcpManager 走运行时 `ctx.get('mcpManager')` 探测——它由别的插件装载，可能晚于
+ * 本包就绪，所以引导结束后轮询等待，但不必为它阻塞插件装载。
  */
 export const inject = ['skills']
 
@@ -51,6 +51,18 @@ const TOOL_CALL_TIMEOUT_MS = 180_000
 /** 首次启动要等 pip 装依赖，给足启动预算。 */
 const STARTUP_TIMEOUT_MS = 120_000
 
+/**
+ * 等 `mcpManager` 就绪的上限。
+ *
+ * `mcpManager` 由另一个插件（`@deepseek-ai/dsh-mcp-manager`）提供，DSH 的装载顺序
+ * 不由本包决定：Python 引导通常较慢，但 `apply` 阶段就可能先于 `mcpManager` 就绪，
+ * 取一次就判定「没有」会漏注册。因此这里轮询等待，超时才放弃。
+ */
+const MCP_MANAGER_WAIT_TIMEOUT_MS = 30_000
+
+/** `mcpManager` 的轮询间隔。 */
+const MCP_MANAGER_POLL_INTERVAL_MS = 100
+
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SERVER_PY = join(PACKAGE_ROOT, 'runtime', 'server.py')
 const SKILL_MD = join(PACKAGE_ROOT, 'SKILL.md')
@@ -60,7 +72,7 @@ const POLICY_MD = join(PACKAGE_ROOT, 'POLICY.md')
  * 插件装配。
  *
  * @param {import('@deepseek-ai/cordis').Context} ctx 宿主上下文
- * @param {{ bootstrap?: typeof ensureRuntime }} [config] patch 层配置；生产环境为空
+ * @param {{ bootstrap?: typeof ensureRuntime, mcpManagerWaitMs?: number }} [config] patch 层配置；生产环境为空
  * @returns {undefined} cordis 插件契约：不得返回普通对象
  */
 export function apply(ctx, config) {
@@ -161,9 +173,22 @@ export function apply(ctx, config) {
       mcpDispose = dispose
     },
     ensureRuntime: pickBootstrap(config),
+    mcpManagerWaitMs: pickManagerWaitMs(config),
     dshHome: configuredDshHome,
     trace,
   })
+}
+
+/**
+ * 等 `mcpManager` 的上限：只有测试通过 config 注入一个小值，生产环境恒为默认值。
+ *
+ * @param {{ mcpManagerWaitMs?: unknown }} [config]
+ * @returns {number}
+ */
+function pickManagerWaitMs(config) {
+  const candidate = config?.mcpManagerWaitMs
+  if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) return candidate
+  return MCP_MANAGER_WAIT_TIMEOUT_MS
 }
 
 /**
@@ -220,6 +245,7 @@ function pickTrace(config) {
  * @param {() => boolean} options.isDisposed
  * @param {(dispose: () => void) => void} options.onRegistered
  * @param {typeof ensureRuntime} [options.ensureRuntime] 引导实现，测试可替换
+ * @param {number} [options.mcpManagerWaitMs] 等 mcpManager 的上限，默认 30 秒
  * @returns {Promise<void>}
  */
 export async function bootstrapMcpServer(options) {
@@ -230,6 +256,7 @@ export async function bootstrapMcpServer(options) {
     isDisposed,
     onRegistered,
     ensureRuntime: bootstrap = ensureRuntime,
+    mcpManagerWaitMs = MCP_MANAGER_WAIT_TIMEOUT_MS,
     dshHome = resolveDshHome(),
     trace: injectedTrace,
   } = options
@@ -259,7 +286,7 @@ export async function bootstrapMcpServer(options) {
     }
     log('info', provisioned ? 'Python 运行时已就绪' : 'Python 运行时已存在，跳过安装')
 
-    const manager = ctx.get('mcpManager')
+    const manager = await waitForMcpManager(ctx, { signal, isDisposed, trace, timeoutMs: mcpManagerWaitMs })
     trace(`ctx.get('mcpManager') → ${describeValue(manager)}`)
     if (manager === undefined || manager === null) {
       log('warn', '没有找到 mcpManager 服务，Termius MCP 服务器未注册')
@@ -303,6 +330,53 @@ export async function bootstrapMcpServer(options) {
     }
     log('warn', 'Termius MCP 启动过程出现意外错误', error)
   }
+}
+
+/**
+ * 等 `mcpManager` 服务出现，最多等 `MCP_MANAGER_WAIT_TIMEOUT_MS`。
+ *
+ * 服务由别的插件提供，装载顺序不由本包决定，所以不能取一次就判定「没有」：
+ * 轮询等待，超时才返回 undefined。插件卸载（signal 中止 / isDisposed）时立刻返回。
+ *
+ * @param {{ get: (name: string) => unknown }} ctx 宿主上下文
+ * @param {object} options
+ * @param {AbortSignal} options.signal 插件生命周期信号
+ * @param {() => boolean} options.isDisposed 插件是否已卸载
+ * @param {number} [options.timeoutMs] 等待上限，默认 MCP_MANAGER_WAIT_TIMEOUT_MS
+ * @param {(message: string) => void} [options.trace] 诊断日志
+ * @returns {Promise<unknown>} 就绪的 mcpManager；超时则为 undefined
+ */
+export async function waitForMcpManager(ctx, options) {
+  const { signal, isDisposed, trace, timeoutMs = MCP_MANAGER_WAIT_TIMEOUT_MS } = options
+  const deadline = Date.now() + Math.max(0, timeoutMs)
+  let attempt = 0
+
+  while (!signal.aborted && !isDisposed()) {
+    const manager = ctx.get('mcpManager')
+    if (manager !== undefined && manager !== null) {
+      if (attempt > 0) trace?.(`mcpManager 在等待 ${attempt} 次后出现`)
+      return manager
+    }
+    if (Date.now() >= deadline) break
+    attempt += 1
+    await sleep(MCP_MANAGER_POLL_INTERVAL_MS)
+  }
+
+  return undefined
+}
+
+/**
+ * 轮询间隔的等待；定时器 unref()，别把进程吊着不退出。
+ *
+ * @param {number} ms 毫秒
+ * @returns {Promise<void>}
+ */
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    // Node 端 setTimeout 的 unref 是可选能力（浏览器/某些宿主没有）。
+    if (typeof timer === 'object' && timer !== null && typeof timer.unref === 'function') timer.unref()
+  })
 }
 
 /**

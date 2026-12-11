@@ -98,6 +98,17 @@
   is justified, and `close_extra_tabs` at the end of a task).
 
 ### Fixed
+- `plugins/deepseek-harness/` 现在轮询等待宿主的 `mcpManager`，不再取一次就放弃。
+  `mcpManager` 由别的插件（`@deepseek-ai/dsh-mcp-manager`）提供，而 DSH 不保证本包
+  `apply` 晚于它就绪：此前 `bootstrapMcpServer` 里一次性 `ctx.get('mcpManager')` 取不到
+  就静默 `return`，Python 运行时、skill 与系统提示段都注册成功了，唯独 MCP 服务器没注册，
+  工具因此完全不可见——日志里只留一行 `ctx.get('mcpManager') → undefined` 加
+  `缺少 mcpManager，未注册`，且同一时刻隔壁的 tmux 插件已经打出「等待 3 次后出现」。
+  新增 `waitForMcpManager()`：间隔 100 ms 轮询、上限 30 s，`signal.aborted` /
+  `isDisposed()` 时立刻返回，等到时 trace 出等待次数；轮询定时器 `unref()`，不拖住进程
+  退出。超时后仍是 warn + 返回，不抛错，插件其余部分不受影响。测试新增「服务晚于
+  `apply` 就绪时仍然注册」，原先「没有 `mcpManager` 时安静跳过」改用 20 ms 注入值，
+  不再白等 30 秒。
 - tab 卡进分页器（`git log` / `git diff` 底部的 `:`）不再死锁：POSIX shell 上执行的
   `run_command` / `run_script` 会给命令加 `PAGER=cat GIT_PAGER=cat LESS=FRX` 前缀
   （只对本条命令生效；sudo 与 cmd/PowerShell 路径不加）。命令

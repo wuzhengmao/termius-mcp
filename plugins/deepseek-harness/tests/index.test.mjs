@@ -37,6 +37,7 @@ function createContext(options = {}) {
     get(service) {
       if (service === 'systemPrompt') return options.systemPrompt
       if (service !== 'mcpManager') return undefined
+      if (options.noMcpManager === true) return undefined
       return {
         register(serverName, entry) {
           mcp.push({ serverName, entry })
@@ -216,13 +217,33 @@ test('意外异常同样不抛，skill 仍在', async () => {
 })
 
 test('没有 mcpManager 服务时安静跳过', async () => {
-  const { ctx, mcp, skills } = createContext()
-  const original = ctx.get
-  ctx.get = (service) => (service === 'mcpManager' ? undefined : original.call(ctx, service))
+  const { ctx, mcp, skills } = createContext({ noMcpManager: true })
   apply(ctx, {
     trace: noopTrace,
-    bootstrap: async () => READY })
-  await flush()
+    bootstrap: async () => READY,
+    mcpManagerWaitMs: 20,
+  })
+  // 等待上限 20ms + 一个 100ms 轮询间隔，确保超时路径已经走完。
+  await new Promise(resolve => setTimeout(resolve, 150))
   assert.equal(mcp.length, 0)
   assert.equal(skills.length, 1, 'skill 不依赖 mcpManager')
+})
+
+test('mcpManager 晚于 apply 就绪时仍然注册（装载顺序不由本包决定）', async () => {
+  const { ctx, mcp } = createContext()
+  const realGet = ctx.get.bind(ctx)
+  let ready = false
+  ctx.get = service => (service === 'mcpManager' && !ready ? undefined : realGet(service))
+
+  apply(ctx, {
+    trace: noopTrace,
+    bootstrap: async () => READY,
+  })
+  await flush()
+  assert.equal(mcp.length, 0, '服务还没出现时不注册，也不报错')
+
+  ready = true
+  await new Promise(resolve => setTimeout(resolve, 250))
+  assert.equal(mcp.length, 1, '服务就绪后自动注册，无需重启 DSH')
+  assert.equal(mcp[0].serverName, 'termius')
 })
