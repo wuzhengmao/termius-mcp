@@ -5897,8 +5897,9 @@ def _tmux_package_install_cmd(path: str) -> str:
         return f"rpm -Uvh {q} || dnf install -y {q}"
     if low.endswith((".tar.gz", ".tgz", ".tar.xz")):
         flag = "xJf" if low.endswith(".tar.xz") else "xzf"
-        return (f"d=$(mktemp -d); tar {flag} {q} -C \"$d\"; "
-                "cd \"$d\"/*; "
+        # 不出现双引号：这段最终会进 cmd 的外层双引号命令。
+        return (f"d=$(mktemp -d); tar {flag} {q} -C $d; "
+                "cd $d/*; "
                 "if [ -x ./configure ]; then ./configure && make && make install; "
                 "else make && make install; fi")
     return f"dpkg -i {q} || rpm -Uvh {q}"
