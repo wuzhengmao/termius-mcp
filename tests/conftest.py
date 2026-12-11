@@ -44,6 +44,15 @@ TOOL_NAMES = (
 
 
 @pytest.fixture(autouse=True)
+def _tmux_off(monkeypatch):
+    """Existing tests model plain tabs. Auto tmux hosting is opt-in there; the tmux
+    suite sets TERMIUS_TMUX=auto itself. This keeps every pre-tmux assertion about
+    exactly what was typed intact."""
+    monkeypatch.setenv("TERMIUS_TMUX", "off")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _default_session_tag(monkeypatch, request):
     """The pre-tag suite exercises one persistent agent identity. Give it one.
 

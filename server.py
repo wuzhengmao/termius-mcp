@@ -211,6 +211,31 @@ Shells
   interpreter is named. `sudo=true` needs a POSIX shell.
 - shell_info shows what a tab was identified as; reset_shell forgets it and probes again
   (useful after changing the shell inside a tab, e.g. typing `bash` or `wsl.exe`).
+
+tmux hosting
+- connect_host, open_local_tab and run_on_host probe tmux after the shell is up. With
+  tmux present the tab is attached to one session per host (`agent`, or `agent-<tag>`
+  when another session_tag owns `agent`). One host, one tab, one CONTROL window. Commands
+  from run_command / run_bash / run_script / run_on_host run in TASK panes: up to 4 per
+  window in the order left/right, then right top/bottom, then left top/bottom; a fifth
+  concurrent task opens another window.
+- Your keystrokes go ONLY to the control window. Every typing tool first switches back
+  to it with the tmux prefix read from tmux itself and confirms the status-bar marker;
+  when it cannot confirm, it returns an error and types nothing. You can keep working
+  while the human looks at any task pane; the next command switches back on its own.
+- DO NOT type tmux commands yourself: no `tmux attach`, `tmux new-session`, `send-keys`,
+  `capture-pane` or manual window/pane management. Use the tools; the server owns the
+  layout and the pane pool.
+- A tmux tab is attached, so it looks "busy" and shows pane borders/status bar; that is
+  normal. Completion is decided by the exit-code marker, never by a prompt. Seeing the
+  status bar does NOT mean a command has not finished.
+- A task still running at `timeout` returns the output produced so far and KEEPS its
+  pane. Interrupt it with send_key('ctrl-c', pane='%N'), inspect the pool with
+  tmux_status, and reclaim idle panes now with tmux_reclaim. Idle panes are reused and
+  expire after TERMIUS_TMUX_IDLE_TTL (default 10 minutes).
+- No tmux: the tab stays in plain mode and the result says so. Ask the human before
+  calling install_tmux (it installs into WSL on Windows and accepts an offline package).
+  TERMIUS_TMUX=off disables automatic probing and attaching entirely.
 """
 
 mcp = FastMCP("termius", instructions=INSTRUCTIONS)
@@ -471,18 +496,21 @@ PAGER_SCREEN_TAIL = 20
 
 
 @contextlib.asynccontextmanager
-async def _tab_lock(s: dict):
+async def _tab_lock(s: dict, wait: float | None = None):
     """One input call per tab at a time. Every KiroCrew session spawns its own MCP
     process, so an asyncio.Lock would only cover one of them: use flock on a file per
     tab id, which the kernel releases even if the process dies mid-call. Wait briefly
     (a short send_key finishing), then refuse rather than queue behind a long command.
-    Humans typing in Termius are not covered -- this only serialises MCP callers."""
+    Humans typing in Termius are not covered -- this only serialises MCP callers.
+
+    `wait` overrides LOCK_WAIT for the few tmux orchestration bursts (pane allocation)
+    that legitimately take longer than a single typed command."""
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", s["id"])
     fd = os.open(LOCK_DIR / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + LOCK_WAIT
+        deadline = loop.time() + (LOCK_WAIT if wait is None else wait)
         while True:
             if _try_lock(fd):
                 break
@@ -916,13 +944,14 @@ def _forget_tab(tab_id: str) -> None:
     """Remove the per-tab state files after a successful close, so a later connect_host
     cannot reuse a dead tab or inherit its claim/shell/dirty state."""
     for path in (_opened_path(tab_id), _claim_path(tab_id), _dirty_path(tab_id),
-                 _shell_path(tab_id)):
+                 _shell_path(tab_id), _tmux_path(tab_id)):
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
     with contextlib.suppress(OSError):
         safe = re.sub(r"[^A-Za-z0-9_-]", "_", tab_id)
         _unlink_if_unlocked(LOCK_DIR / f"{safe}.lock")
     _LAST_ROW.pop(tab_id, None)
+    _LAST_RECLAIM.pop(tab_id, None)
 
 
 def _write_opened_title(tab_id: str, title: str) -> None:
@@ -1204,8 +1233,22 @@ async def _close_tab_now(p: Page, s: dict, tag: str | None = None,
             reason = _dirty_reason(s["id"])
             if reason:
                 raise RuntimeError(f"blocked: {reason}")
-            if not _at_prompt(await p.call("read", s["id"])):
+            tm = _read_tmux(s["id"])
+            if tm:
+                try:
+                    busy = await _tmux_busy_panes(p, s, tm, locked=True)
+                except Exception as e:
+                    raise RuntimeError(f"tmux 状态无法确认（{e}）") from e
+                if busy:
+                    raise RuntimeError("a task is still running in tmux pane(s) "
+                                       + ", ".join(x["id"] for x in busy))
+            elif not _at_prompt(await p.call("read", s["id"])):
                 raise RuntimeError("a command is running in it (not at a shell prompt)")
+        tm = _read_tmux(s["id"])
+        if tm:
+            # 关闭前收敛：空闲 pane 清掉；还有任务在跑就保留会话（不杀 busy）。
+            with contextlib.suppress(Exception):
+                await _tmux_cleanup(p, s, tm, kill_session=True, locked=True)
         await p.call("closeTab", s["id"])
     _forget_tab(s["id"])
 
@@ -1317,7 +1360,7 @@ def _sweep_markers(sessions: list[dict], partial: bool = False,
     try:
         live = {s["id"] for s in sessions}
         stale = [f for f in LOCK_DIR.iterdir()
-                 if f.suffix in (".opened", ".claim", ".lock", ".dirty", ".shell")
+                 if f.suffix in (".opened", ".claim", ".lock", ".dirty", ".shell", ".tmux")
                  and TAB_STEM.match(f.stem) and f.stem not in live]
     except OSError:
         return
@@ -1574,7 +1617,7 @@ async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str 
             data = await p.call("read", s["id"])
         except Exception:
             continue
-        if _at_prompt(data):
+        if _tab_accepts_input(s, data):
             claimed = _claim_for_run(s, tag, claim)
             if claimed is not None:
                 return s, claimed
@@ -1591,7 +1634,7 @@ async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str 
             data = await p.call("read", s["id"])
         except Exception:
             break
-        if _at_prompt(data):
+        if _tab_accepts_input(s, data):
             claimed = _claim_for_run(s, tag, claim)
             if claimed is not None:
                 return s, claimed
@@ -1732,7 +1775,7 @@ def _said_nothing(s: dict) -> str:
 async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                        new_tab: bool = False, probe: bool = True,
                        ready: bool = False, tag: str | None = None,
-                       temp: bool = False) -> dict:
+                       temp: bool = False, tmux: bool = False) -> dict:
     """Get a CLAIMED tab for a saved host and return the parts (never a message):
     {kind: dry-reuse|dry-open|reused|opened, s, label, hostkey, facts, ...}.
     connect_host turns this into text; run_on_host uses the tab directly.
@@ -1775,8 +1818,15 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                     reuse, new_claim = _reuse_tab(existing, target, res["label"],
                                                   claim=not dry_run, tag=tag)
                 if reuse:
+                    tm_state = _read_tmux(reuse["id"])
                     return {"kind": "dry-reuse" if dry_run else "reused", "s": reuse,
-                            "label": res["label"], "new_claim": new_claim}
+                            "label": res["label"], "new_claim": new_claim,
+                            "tmux": ({"enabled": True, "version": tm_state.get("version"),
+                                      "state": tm_state, "note": "已在 tmux 模式"}
+                                     if tm_state else
+                                     {"enabled": _tmux_enabled(), "version": None,
+                                      "state": None,
+                                      "note": "复用的 tab 不重复探测 tmux"})}
             if dry_run:
                 return {"kind": "dry-open", "label": res["label"], "address": res["address"]}
             res = await p.call("connectHost", host, False)
@@ -1852,14 +1902,20 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
         # Outside the connect lock (another connect need not wait for this), inside the
         # claim: only a tab that reached a shell can answer.
         facts, facts_err, trouble = None, None, None
+        tmux_info = None
         if s["connected"]:
             if probe:
                 facts, facts_err = await _probe_host(p, s)
+            # tmux 探测/attach 放在普通探测之后：先拿到主机事实，再切换承载方式。
+            # probe=false 的 connect_host 明确要求不键入任何东西，此时不自动探测。
+            if tmux:
+                tmux_info = await _tmux_after_connect(p, s, tag, temp=temp)
         else:
             trouble = await _connect_trouble(p, s)
     return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
             "hostkey_err": hostkey_err, "facts": facts, "facts_err": facts_err,
-            "trouble": trouble, "temp": temp, "prompt_error": prompt_error}
+            "trouble": trouble, "temp": temp, "prompt_error": prompt_error,
+            "tmux": tmux_info}
 
 
 @mcp.tool(annotations=EXEC)
@@ -1876,7 +1932,10 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
     refused -- use run_on_host for a temporary, self-closing connection.
     The new tab is probed and its OS / kernel / arch / shell / iproute2 version
     reported, so commands can be written for the userland that is really there
-    (`probe=false` skips it). `dry_run=true` resolves the host and opens nothing.
+    (`probe=false` skips it). When tmux is installed the tab is attached to this host's
+    agent session and later commands run in task panes; the result says which mode is
+    active, and a host without tmux stays in plain mode. `dry_run=true` resolves the
+    host and opens nothing.
     Reuse, host-key and credential rules: see this server's instructions.
     To run one command on one or several hosts, prefer run_on_host."""
     tag = _sanitize_session_tag(session_tag)
@@ -1886,7 +1945,7 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
             "一次性连接请改用 run_on_host，它会在执行后立即关闭临时 tab。")
     async with _tag_lock(tag):
         r = await _connect_tab(host, dry_run=dry_run, wait=wait, new_tab=new_tab,
-                               probe=probe, tag=tag)
+                               probe=probe, tag=tag, tmux=probe)
     if r["kind"] == "dry-reuse":
         return (f"dry run ok: would reuse tab {r['s']['id'][:8]} "
                 f"({r['label']}); nothing was opened or claimed.")
@@ -1901,7 +1960,8 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
     if r["kind"] == "reused":
         return (f"[{s['name']}] reused existing tab {s['id'][:8]} - connected. "
                 f"Claimed by this session; use session='{s['id'][:8]}'. "
-                "Pass new_tab=true to open a separate tab instead.")
+                "Pass new_tab=true to open a separate tab instead."
+                + _tmux_note(r.get("tmux")))
     hostkey, facts = r["hostkey"], r["facts"]
     state = "connected"
     if not s["connected"]:
@@ -1919,7 +1979,8 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
     elif r["hostkey_err"]:
         note = f" Host-key prompt left unanswered: {r['hostkey_err']}"
     return (f"[{s['name']}] opened as tab {s['id'][:8]} — {state}.{note} Claimed by this "
-            f"session; use session='{s['id'][:8]}'.")
+            f"session; use session='{s['id'][:8]}'."
+            + _tmux_note(r.get("tmux")))
 
 
 HOSTS_MAX = 20
@@ -1957,7 +2018,7 @@ async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
                 data = await p.call("read", s["id"])
             except Exception:
                 continue
-            if not _at_prompt(data):
+            if not _tab_accepts_input(s, data):
                 continue
             if _claim_for_run(s, tag, True) is None:
                 continue
@@ -2036,6 +2097,9 @@ async def _open_tagged_local(p: Page, tag: str) -> dict:
         await _rename_tab(p, s, title)
     with contextlib.suppress(Exception):
         await _ensure_shell(p, s)
+    # 新 tab 已到干净提示符：有 tmux 就自动承载。失败只记录在状态文件之外，不影响返回。
+    with contextlib.suppress(Exception):
+        await _tmux_after_connect(p, s, tag)
     return s
 
 
@@ -2123,7 +2187,9 @@ async def open_local_tab(new_tab: bool = False,
     be kept, so the call is refused rather than leaving an orphan. A new tab gets an
     automatic name `<client>-<session_tag>` (+2/+3 for further tabs); reuse does not
     rewrite a title. Reusing a shell keeps its working directory and variables -- that
-    is what makes it one continuous work tab. The returned session id works with
+    is what makes it one continuous work tab. When tmux is present a new tab is attached
+    to this host's agent session (the result says so); commands then run in task panes
+    while the tab shows the control window. The returned session id works with
     run_command / shell_info / rename_tab / close_tab / close_extra_tabs."""
     tag = _sanitize_session_tag(session_tag)
     if not tag:
@@ -2142,6 +2208,7 @@ async def open_local_tab(new_tab: bool = False,
             primary = _sync_primary(sessions, tag)
             ordinal = sum(1 for s in sessions if _owns_tab(s, tag)) + 1
             s = None
+            tmux_info = None
             if not new_tab:
                 s = await _idle_own_local_tab(
                     p, sessions, REUSED_PROMPT_WAIT, tag,
@@ -2160,6 +2227,13 @@ async def open_local_tab(new_tab: bool = False,
                         s["name"] = title
                 with contextlib.suppress(Exception):
                     await _ensure_shell(p, s)
+                state = _read_tmux(s["id"])
+                if state:
+                    tmux_info = {"enabled": True, "version": state.get("version"),
+                                 "state": state, "note": "已在 tmux 模式"}
+                else:
+                    tmux_info = {"enabled": _tmux_enabled(), "version": None,
+                                 "state": None, "note": "复用的 tab 不重复探测 tmux"}
                 which = ("primary tab" if primary is not None
                          and s["id"] == primary["id"] else "non-primary tab")
                 head = (f"[{s['name']}] reused existing tab {s['id'][:8]} ({which}) — "
@@ -2167,6 +2241,7 @@ async def open_local_tab(new_tab: bool = False,
                         f"session='{s['id'][:8]}'.")
             else:
                 s = await _open_tagged_local(p, tag)
+                tmux_info = await _tmux_after_connect(p, s, tag)
                 head = (f"[{s['name']}] opened as tab {s['id'][:8]} — tab #{ordinal} "
                         f"for session_tag {tag!r}, connected. Claimed by this session; "
                         f"use session='{s['id'][:8]}'.")
@@ -2176,14 +2251,15 @@ async def open_local_tab(new_tab: bool = False,
             if primary is not None:
                 keep.add(primary["id"])
             closed, kept = await _converge_extra_tabs(p, sessions, tag, keep)
-    return head + _convergence_note(adopted, closed, kept)
+    return head + _convergence_note(adopted, closed, kept) + _tmux_note(tmux_info)
 
 
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                         claimed: dict, opened: list[dict] | None = None,
                         tag: str | None = None) -> tuple[dict, dict]:
     r = await _connect_tab(name, probe=False, ready=True,
-                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag)
+                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag,
+                           tmux=True)
     s = r["s"]
     # Only a claim THIS call created may be released at the end. Releasing one the caller
     # already held (connect_host, then run_on_host on the same host) would take the tab
@@ -2202,10 +2278,16 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
         opened.append(s)
     async with Page() as p:
         live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
-        async with _tab_lock(live):
+        if _read_tmux(live["id"]):
+            # tmux 模式：锁只在控制窗键入命令的那一小段持有，任务 pane 之间可并行。
             _require_claim(live, tag)
-            out = await _exec(p, live, command, timeout, sudo=sudo)
+            out = await _tmux_exec(p, live, command, timeout, sudo=sudo, tag=tag)
             _touch_claim(live, tag)
+        else:
+            async with _tab_lock(live):
+                _require_claim(live, tag)
+                out = await _exec(p, live, command, timeout, sudo=sudo)
+                _touch_claim(live, tag)
     return out, s
 
 
@@ -2222,7 +2304,7 @@ async def _run_one_temp_host(name: str, command: str, timeout: int,
                              sudo: bool) -> tuple[dict, dict, str]:
     """Connect temporarily, run one command, and close the tab even on failure."""
     r = await _connect_tab(name, probe=False, ready=True, temp=True,
-                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tmux=True)
     s = r["s"]
     out, err, note = None, None, ""
     async with Page() as p:
@@ -2233,8 +2315,11 @@ async def _run_one_temp_host(name: str, command: str, timeout: int,
             if r.get("prompt_error"):
                 raise RuntimeError(r["prompt_error"])
             live = await _live_temp_tab(p, s)
-            async with _tab_lock(live):
-                out = await _exec(p, live, command, timeout, sudo=sudo)
+            if _read_tmux(live["id"]):
+                out = await _tmux_exec(p, live, command, timeout, sudo=sudo)
+            else:
+                async with _tab_lock(live):
+                    out = await _exec(p, live, command, timeout, sudo=sudo)
         except Exception as e:
             err = e
         finally:
@@ -2280,7 +2365,8 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     `sudo=true` as in run_command. `keep=true` leaves tagged tabs claimed for follow-up.
     `close_after=true` closes the tagged tab(s) THIS call newly opened after every round;
     a tab that was reused is never closed, and a tab that never connected is left open
-    for diagnosis."""
+    for diagnosis. When the tab is in tmux mode the command runs in a task pane, so a
+    timed-out host keeps its pane and is reported as still running."""
     names = _host_names(hosts)
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
@@ -2427,7 +2513,8 @@ def _one_line(value: str | None, what: str) -> str | None:
 @contextlib.asynccontextmanager
 async def _target(host: str | None, session: str | None, timeout: int, keep: bool = False,
                   tag: str | None = None, temp: bool = False,
-                  create_local: bool = False, ready: bool = False):
+                  create_local: bool = False, ready: bool = False,
+                  tmux: bool = False):
     """Yield (page, tab) for a saved host, a tab this tag claimed, or a tag's own idle
     tab when neither is named.
 
@@ -2446,7 +2533,8 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
         if temp:
             if host is not None:
                 r = await _connect_tab(host, probe=False, temp=True, ready=ready,
-                                       wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+                                       wait=min(CONNECT_WAIT_MAX, max(10, timeout)),
+                                       tmux=tmux)
                 s = r["s"]
                 if not s["connected"] or r.get("prompt_error"):
                     reason = (r.get("trouble") if not s["connected"] else None) \
@@ -2457,8 +2545,11 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                 async with Page() as p:
                     try:
                         live = await _live_temp_tab(p, s)
-                        async with _tab_lock(live):
-                            yield p, live
+                        if tmux and _read_tmux(live["id"]):
+                            yield p, live       # tmux 模式：不跨整个任务持锁
+                        else:
+                            async with _tab_lock(live):
+                                yield p, live
                     except BaseException as e:
                         note = await _close_temp(p, s)
                         if "未能关闭" in note:
@@ -2469,9 +2560,14 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
             else:
                 async with Page() as p:
                     s = await _open_temp_local(p)
+                    if tmux:
+                        await _tmux_after_connect(p, s, None, temp=True)
                     try:
-                        async with _tab_lock(s):
+                        if tmux and _read_tmux(s["id"]):
                             yield p, s
+                        else:
+                            async with _tab_lock(s):
+                                yield p, s
                     except BaseException as e:
                         note = await _close_temp(p, s)
                         if "未能关闭" in note:
@@ -2483,7 +2579,8 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
 
         if host is not None:
             r = await _connect_tab(host, probe=False, tag=tag,
-                                   wait=min(CONNECT_WAIT_MAX, max(10, timeout)))
+                                   wait=min(CONNECT_WAIT_MAX, max(10, timeout)),
+                                   tmux=tmux)
             # Same rule as run_on_host: release only a claim this call created. Set
             # before the connected check, so a tab that never comes up does not leave
             # this call's claim sitting on it for the next quarter of an hour.
@@ -2503,10 +2600,15 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                     tid = s["id"]
             else:
                 s = await _resolve(p, tid[:8] if tid else session, strict=True, tag=tag)
-            async with _tab_lock(s):
+            if tmux and _read_tmux(s["id"]):
                 _require_claim(s, tag)
                 yield p, s
                 _touch_claim(s, tag)
+            else:
+                async with _tab_lock(s):
+                    _require_claim(s, tag)
+                    yield p, s
+                    _touch_claim(s, tag)
     finally:
         if not temp and tid and not keep:
             with _claims_mutex():
@@ -3114,7 +3216,9 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     reused (or a tagged Local Terminal is opened), and `host=`/`session=` work as before.
     Without it, a temporary tab is opened (remote when `host=` is given, local otherwise)
     and closed immediately after the script finishes or fails. `session=` and `keep=true`
-    need a tag because an untagged call may not keep or close a tab it did not create."""
+    need a tag because an untagged call may not keep or close a tab it did not create.
+    In tmux mode the script is uploaded to a temporary file and run in a task pane (never
+    pasted through send-keys as a multi-line string)."""
     if (script is None) == (local_path is None):
         raise ValueError("pass exactly one of script= or local_path=")
     _one_line(args, "args")
@@ -3144,44 +3248,50 @@ async def run_script(script: str | None = None, local_path: str | None = None,
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
     async with _tag_lock(tag):
         async with _target(host, session, timeout, keep, tag=tag, temp=not tag,
-                           create_local=True, ready=True) as (p, s):
-            shell = await _ensure_shell(p, s)
-            kind = shell.get("kind")
-            if kind == "posix":
-                try:
-                    await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
-                    if shebang and not interpreter:
-                        await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
-                    out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
-                                      timeout, sudo=sudo, tag=tag)
-                finally:
-                    # Covers a failed upload too: the script is the caller's text, and leaving
-                    # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
-                    # tab must not turn the original "marker never came back" error into a
-                    # second, less useful one.
-                    with contextlib.suppress(Exception):
-                        await _exec(p, s, f"rm -f {q}", min(timeout, 30))
-            elif kind == "powershell" and (s.get("protocol") or "").lower() == "local" \
-                    and (interpreter or shebang):
-                if sudo:
-                    raise ValueError("sudo=true is only supported on a POSIX shell; this tab "
-                                     "is powershell")
-                out = await _run_script_local(p, s, text, args, interpreter, timeout)
-            elif kind == "powershell" and (s.get("protocol") or "").lower() == "local":
-                raise ValueError(
-                    "run_script needs a POSIX shell, or an explicit interpreter= to run a "
-                    "script on this local PowerShell tab (interpreter=\"powershell\", "
-                    "\"bash\", \"python3\", ...). A script with a #! line names its own "
-                    "interpreter and needs no interpreter=. Nothing is guessed here: a "
-                    "script run under the wrong language would answer something else.")
-            elif kind == "powershell":
-                raise ValueError("run_script cannot run on a REMOTE PowerShell tab: the "
-                                 "script would have to be uploaded to that host first. Use "
-                                 "put_file for the file and run_command to run it.")
+                           create_local=True, ready=True, tmux=True) as (p, s):
+            tm = _read_tmux(s["id"])
+            if tm:
+                # tmux 模式：上传成临时文件再执行，绝不用 send-keys 拼多行脚本。
+                out = await _tmux_run_script(p, s, tm, text, args, interpreter,
+                                             timeout, sudo)
             else:
-                raise ValueError(f"run_script runs POSIX scripts on a POSIX shell and "
-                                 f"PowerShell scripts on a local PowerShell tab; this tab is "
-                                 f"{_shell_name(shell)}")
+                shell = await _ensure_shell(p, s)
+                kind = shell.get("kind")
+                if kind == "posix":
+                    try:
+                        await _put_bytes(p, s, text.encode(), remote, min(timeout, 120))
+                        if shebang and not interpreter:
+                            await _step(p, s, f"chmod 700 {q}", timeout, "chmod")
+                        out = await _exec(p, s, f"{runner}{(' ' + args) if args else ''}",
+                                          timeout, sudo=sudo, tag=tag)
+                    finally:
+                        # Covers a failed upload too: the script is the caller's text, and leaving
+                        # it in /tmp on the host is exactly what this tool exists to avoid. A blocked
+                        # tab must not turn the original "marker never came back" error into a
+                        # second, less useful one.
+                        with contextlib.suppress(Exception):
+                            await _exec(p, s, f"rm -f {q}", min(timeout, 30))
+                elif kind == "powershell" and (s.get("protocol") or "").lower() == "local" \
+                        and (interpreter or shebang):
+                    if sudo:
+                        raise ValueError("sudo=true is only supported on a POSIX shell; this tab "
+                                         "is powershell")
+                    out = await _run_script_local(p, s, text, args, interpreter, timeout)
+                elif kind == "powershell" and (s.get("protocol") or "").lower() == "local":
+                    raise ValueError(
+                        "run_script needs a POSIX shell, or an explicit interpreter= to run a "
+                        "script on this local PowerShell tab (interpreter=\"powershell\", "
+                        "\"bash\", \"python3\", ...). A script with a #! line names its own "
+                        "interpreter and needs no interpreter=. Nothing is guessed here: a "
+                        "script run under the wrong language would answer something else.")
+                elif kind == "powershell":
+                    raise ValueError("run_script cannot run on a REMOTE PowerShell tab: the "
+                                     "script would have to be uploaded to that host first. Use "
+                                     "put_file for the file and run_command to run it.")
+                else:
+                    raise ValueError(f"run_script runs POSIX scripts on a POSIX shell and "
+                                     f"PowerShell scripts on a local PowerShell tab; this tab is "
+                                     f"{_shell_name(shell)}")
     note = _temp_note(s, not tag)
     return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
 
@@ -3438,6 +3548,10 @@ async def read_terminal(session: str | None = None, lines: int = 40,
             data = await p.call("read", s["id"])
         warn = _window_warning(p)
     text = _clean(data["lines"])
+    tm = _read_tmux(s["id"])
+    active = _tmux_active_window(data) if tm else None
+    if tm:
+        text = _tmux_strip(text)
     limit = MAX_LINES if scrollback else max(1, min(lines, MAX_LINES))
     if not scrollback:
         cursor_line = text[-1] if text else ""
@@ -3448,7 +3562,8 @@ async def read_terminal(session: str | None = None, lines: int = 40,
         _LAST_ROW[s["id"]] = (data.get("cursor_row", 0), cursor_line)
     if new_only and not text:
         return f"[{s['name']}] (nothing new since the last read)"
-    return f"[{s['name']}]\n" + _cap(text, limit) + (f"\n{warn}" if warn else "")
+    head = f"[{s['name']}]" + (f" (tmux window: {active})" if active else "")
+    return head + "\n" + _cap(text, limit) + (f"\n{warn}" if warn else "")
 
 
 @mcp.tool(annotations=TYPE)
@@ -3456,13 +3571,30 @@ async def send_text(text: str, session: str | None = None,
                     session_tag: str | None = None) -> str:
     """Type literal text at the cursor WITHOUT pressing Enter (nothing runs).
     Use send_key('enter') to submit, or run_command to execute and collect output.
-    `session_tag` is required and the tab must be claimed by that tag."""
+    `session_tag` is required and the tab must be claimed by that tag.
+
+    In tmux mode the text is typed into the CONTROL window (after switching back to it
+    and confirming); to write into a task pane, use run_command with pane targeting."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "send_text")
     if "\r" in text or "\n" in text:
         raise ValueError("send_text must not contain newlines; use run_command to execute.")
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, strict=True, tag=tag)
+            tm = _read_tmux(s["id"])
+            if tm:
+                tm = await _tmux_ensure_attached(p, s, tm)
+                async with _tab_lock(s):
+                    _require_claim(s, tag)
+                    await _tmux_enter_control(p, s, tm)
+                    data = await p.call("read", s["id"])
+                    if _tmux_active_window(data) != tm.get("control_name"):
+                        raise RuntimeError("无法确认已切回控制窗；文本没有键入。")
+                    await p.call("input", s["id"], text)
+                    await asyncio.sleep(0.3)
+                    data = await p.call("read", s["id"])
+                return (f"[{s['name']}]\n"
+                        + "\n".join(_tmux_strip(_clean(data["lines"]))[-3:]))
             async with _tab_lock(s):
                 _require_claim(s, tag)
                 _raise_if_dirty(s)
@@ -3474,15 +3606,21 @@ async def send_text(text: str, session: str | None = None,
 
 @mcp.tool(annotations=TYPE)
 async def send_key(key: str, session: str | None = None,
-                   session_tag: str | None = None) -> str:
+                   session_tag: str | None = None,
+                   pane: str | None = None) -> str:
     """Send one control key: enter, tab, esc, backspace, ctrl-c, ctrl-d, ctrl-u, ctrl-l,
     ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
     `session_tag` is required and the tab must be claimed by that tag.
 
-    A blocked tab accepts ctrl-c, q and esc: q/esc leave a pager or a dialog and ctrl-c
-    interrupts a program. If the key does not bring back a clean prompt, q and ctrl-c are
-    tried automatically, and a tab this session_tag opened is closed if neither works.
-    The result always says what actually happened."""
+    In tmux mode the client is first switched back to the control window and confirmed.
+    ctrl-c / q / esc then go to the TASK pane that is running (or to `pane='%N'` when
+    given), not to whichever window the human is looking at; other keys go to the control
+    window. A tmux tab is never closed because a prompt could not be matched.
+
+    In plain mode a blocked tab accepts ctrl-c, q and esc: q/esc leave a pager or a dialog
+    and ctrl-c interrupts a program. If the key does not bring back a clean prompt, q and
+    ctrl-c are tried automatically, and a tab this session_tag opened is closed if neither
+    works. The result always says what actually happened."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "send_key")
     key = key.lower()
     seq = KEYS.get(key)
@@ -3491,6 +3629,56 @@ async def send_key(key: str, session: str | None = None,
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, strict=True, tag=tag)
+            tm = _read_tmux(s["id"])
+            if tm:
+                tm = await _tmux_ensure_attached(p, s, tm)
+                _require_claim(s, tag)
+                # 先无条件回控制窗并确认；之后才决定按键投给谁。
+                await _tmux_enter_control(p, s, tm)
+                if pane:
+                    windows, panes = await _tmux_live(p, s, tm)
+                    hit = next((x for x in panes if x["id"] == pane), None)
+                    if hit is None:
+                        raise RuntimeError(f"tmux pane {pane} 不存在；按键没有发送。")
+                    target = pane
+                elif key in ("ctrl-c", "q", "esc"):
+                    busy = await _tmux_busy_panes(p, s, tm)
+                    if len(busy) > 1:
+                        ids = ", ".join(x["id"] for x in busy)
+                        raise RuntimeError(
+                            f"{len(busy)} 个任务 pane 正在运行（{ids}）；请用 "
+                            "send_key(..., pane='%N') 指定要中断的那个。按键没有发送。")
+                    target = busy[0]["id"] if busy else None
+                else:
+                    target = None
+                if target:
+                    await _tmux_send_key(p, s, tm, target, key)
+                    await asyncio.sleep(PAGER_WAIT)
+                    out = await _tmux_control(
+                        p, s, tm,
+                        f"tmux display-message -p -t {shlex.quote(target)} "
+                        "'#{pane_current_command}|#{pane_in_mode}'")
+                    state = (out["body"][-1] if out["body"] else "").strip()
+                    cmd, _, mode = state.partition("|")
+                    note = f"\n(sent {key} to tmux pane {target})"
+                    if cmd in TMUX_SHELLS and mode.strip() == "0":
+                        await _tmux_mark_idle(p, s, tm, target)
+                        note += " (pane is idle again)"
+                    else:
+                        note += " (pane is still running)"
+                    lines = await _tmux_capture(p, s, tm, target)
+                    return (f"[{s['name']}]\n"
+                            + "\n".join(_tmux_strip(_clean(lines))[-5:]) + note)
+                async with _tab_lock(s):
+                    await _tmux_enter_control(p, s, tm)
+                    data = await p.call("read", s["id"])
+                    if _tmux_active_window(data) != tm.get("control_name"):
+                        raise RuntimeError("无法确认已在控制窗；按键没有发送。")
+                    await p.call("input", s["id"], seq)
+                    await asyncio.sleep(PAGER_WAIT)
+                    data = await p.call("read", s["id"])
+                return (f"[{s['name']}]\n"
+                        + "\n".join(_tmux_strip(_clean(data["lines"]))[-5:]))
             async with _tab_lock(s):
                 _require_claim(s, tag)
                 info = _dirty_info(s["id"])
@@ -3760,7 +3948,7 @@ async def _answer_sudo(p: Page, s: dict) -> None:
 
 async def _run_locked(p: Page, s: dict, command: str, timeout: int,
                       sudo_mark: str | None = None, rc_re: re.Pattern | None = None,
-                      prompt_only: bool = False):
+                      prompt_only: bool = False, marker_only: bool = False):
     if not s["connected"]:
         raise RuntimeError(f"session {s['name']} is disconnected")
     before = await p.call("read", s["id"])
@@ -3851,7 +4039,12 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
         # exactly like one that returned -- and then the next command is typed into a
         # program that is still in the foreground. Nothing legitimate loses its marker
         # now that a swallowing comment is refused up front.
-        if cur and (rc_re is None or any(rc_re.match(ln.strip()) for ln in cur)) \
+        if marker_only:
+            # tmux 控制窗：提示符匹配会被状态栏/边框干扰（坑 B），完成判据只认 marker。
+            if cur and rc_re is not None and any(rc_re.match(ln.strip()) for ln in cur):
+                status = "done"
+                break
+        elif cur and (rc_re is None or any(rc_re.match(ln.strip()) for ln in cur)) \
                 and (tail == prompt or (_at_prompt(data) and stable >= 4)):
             status = "done"
             break
@@ -4344,6 +4537,1085 @@ async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False
     return out
 
 
+# ---------- tmux hosting ------------------------------------------------------
+# 一个主机一个 tab：tab 常驻 attach 到 tmux 会话，人随时能看见 agent 在干什么。
+# 会话的第一个窗口是控制窗（单 pane、永不分割），agent 的键入只落在控制窗；任务用
+# 其它窗口的 pane 承载，命令一律通过 `tmux send-keys -t <pane>` 定向投递。
+#
+# 两个必须绕开的坑：
+#   A. 用户切到任务窗时，直接 input() 会静默落进那个窗口的当前 pane。所以每次键入前
+#      无条件切回控制窗，并读屏确认；确认不了就报错，绝不盲打。
+#   B. tmux 的窗格边框 / 状态栏让 _at_prompt() 认不出提示符。所以 tmux 模式下完成判据
+#      只认结束标记（_run_locked(marker_only=True) / capture-pane 里的 kcrc 行），
+#      关 tab 前的空闲判断也不看提示符。
+TMUX_CONTROL_NAME = "control"
+TMUX_TASK_NAME = "task"
+TMUX_SESSION_DEFAULT = "agent"
+TMUX_STATUS_SENTINEL = "[[KCTMUX]]"
+# 当前窗口的可解析标记。活跃窗口名会出现在状态栏，读屏即可知道 client 停在哪个窗口。
+TMUX_CURRENT_FORMAT = ">>KC:#{window_name}<<"
+TMUX_INACTIVE_FORMAT = "KC:#{window_name}"
+TMUX_MAX_PANES = 4
+TMUX_PROBE_TIMEOUT = 12
+TMUX_SHELL_TIMEOUT = 8
+TMUX_SWITCH_WAIT = 2.5
+TMUX_ATTACH_WAIT = 12.0
+TMUX_POLL = float(os.environ.get("TERMIUS_TMUX_POLL", "0.35"))
+# 空闲 pane 保留多久再回收；默认 10 分钟。
+TMUX_IDLE_TTL = float(os.environ.get("TERMIUS_TMUX_IDLE_TTL", "600"))
+TMUX_RECLAIM_EVERY = 30.0
+# pane 前台是这些命令时，才算“空闲、可以接新任务”。
+TMUX_SHELLS = {"bash", "zsh", "sh", "fish", "dash", "ksh", "mksh", "ash", "busybox"}
+
+
+def _tmux_enabled() -> bool:
+    """TERMIUS_TMUX=off disables automatic probing/attaching (plain mode everywhere).
+    The install tool and an existing tmux state stay usable; only auto-entry is off."""
+    return os.environ.get("TERMIUS_TMUX", "auto").strip().lower() not in (
+        "off", "0", "no", "false", "disable", "disabled")
+
+
+def _tmux_path(tab_id: str) -> Path:
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".tmux")
+
+
+def _read_tmux(tab_id: str) -> dict | None:
+    try:
+        info = json.loads(_tmux_path(tab_id).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(info, dict) or not info.get("session"):
+        return None
+    return info
+
+
+def _write_tmux(tab_id: str, info: dict) -> None:
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _write_json(_tmux_path(tab_id), info, ".ttmp")
+
+
+def _clear_tmux(tab_id: str) -> None:
+    _tmux_path(tab_id).unlink(missing_ok=True)
+
+
+def _tmux_key_bytes(name: str) -> bytes | None:
+    """tmux 的键名转成要发给终端的字节。prefix 必须从 show-options 读，不能假设 C-b。"""
+    name = (name or "").strip()
+    if name.lower() in ("c-space", "space"):
+        return b"\x00"
+    m = re.fullmatch(r"C-(.)", name, re.IGNORECASE)
+    if m:
+        ch = m.group(1)
+        if ch.isalpha():
+            return bytes([ord(ch.lower()) - 96])
+        special = {"@": 0, "[": 27, "\\": 28, "]": 29, "^": 30, "_": 31, "?": 127}
+        if ch in special:
+            return bytes([special[ch]])
+        return None
+    if len(name) == 1:
+        return name.encode()
+    return None
+
+
+def _tmux_parse_prefix(body: list[str]) -> str | None:
+    """`tmux show-options -g prefix` 的输出里取键名（例如 C-b）。"""
+    for ln in body or []:
+        m = re.match(r"prefix\s+(\S+)", ANSI.sub("", ln).strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def _tmux_parse_probe(lines: list[str]) -> dict | None:
+    for ln in reversed(lines or []):
+        ln = ANSI.sub("", ln).strip()
+        m = re.match(r"KCTMUX v=(\S*)\|in=(\S*)$", ln)
+        if not m:
+            continue
+        version = m.group(1).replace("_", " ").strip()
+        return {"version": None if version in ("", "none") else version,
+                "inside": m.group(2) == "1"}
+    return None
+
+
+def _tmux_probe_script() -> str:
+    """一行、无引号依赖的探测：tmux 版本，以及当前 shell 是否已经在某个 tmux 里。
+    版本里的空格换成下划线，避免命令替换按词拆分；`none` 表示没装。"""
+    return ("printf 'KCTMUX v=%s|in=%s\\n' "
+            "$( { tmux -V 2>/dev/null || echo none; } | tr ' ' '_') "
+            "${TMUX:+1}")
+
+
+def _tmux_host_cmd(shell_kind: str, script: str) -> str:
+    """把一段 POSIX 脚本交给 tab 自己的 shell 执行。Windows 上进 WSL，不装原生 tmux。
+    script 只使用单引号，这样 PowerShell / cmd 的引号处理都不用猜。"""
+    if shell_kind == "fish":
+        return f"sh -c {shlex.quote(script)}"
+    if shell_kind == "powershell":
+        return f"wsl.exe -e sh -c {_ps_quote(script)}"
+    if shell_kind == "cmd":
+        return f'wsl.exe -e sh -c "{script}"'
+    return script
+
+
+def _tmux_owner(tag: str | None, temp: bool) -> str:
+    if temp or not tag:
+        return f"tmp/{OWNER['token'][:8]}"
+    return f"{_client_prefix()}/{tag}"
+
+
+def _tmux_slug(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", str(value)).strip("-")[:24] or "x"
+
+
+def _tmux_session_candidates(tag: str | None, temp: bool,
+                             preferred: str | None = None) -> list[str]:
+    """默认会话名 agent；已被别的 session_tag / 别的身份占着时退到 agent-<tag>。"""
+    if temp or not tag:
+        return [f"agent-tmp-{OWNER['token'][:8]}"]
+    tagbit = _tmux_slug(tag)
+    out = []
+    if preferred:
+        out.append(preferred)
+    for name in (TMUX_SESSION_DEFAULT, f"agent-{tagbit}",
+                 f"agent-{tagbit}-{OWNER['token'][:4]}"):
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _tmux_parse_windows(lines: list[str]) -> list[dict]:
+    out = []
+    for ln in lines or []:
+        parts = ANSI.sub("", ln).strip().split("|", 3)
+        if len(parts) < 3:
+            continue
+        kind = parts[3].strip() if len(parts) == 4 else ""
+        out.append({"id": parts[0].strip(), "index": parts[1].strip(),
+                    "name": parts[2].strip(), "kind": kind})
+    return out
+
+
+def _tmux_parse_panes(lines: list[str]) -> list[dict]:
+    out = []
+    for ln in lines or []:
+        parts = ANSI.sub("", ln).strip().split("|", 11)
+        if len(parts) < 12:
+            continue
+        try:
+            since = float(parts[6] or 0)
+        except ValueError:
+            since = 0.0
+        out.append({
+            "window": parts[0].strip(), "id": parts[1].strip(),
+            "index": parts[2].strip(), "cmd": parts[3].strip(),
+            "mode": parts[4].strip(), "state": parts[5].strip(),
+            "since": since, "task": parts[7].strip(),
+            "left": int(parts[8] or 0), "top": int(parts[9] or 0),
+            "width": int(parts[10] or 0), "height": int(parts[11] or 0),
+        })
+    return out
+
+
+def _tmux_task_windows(windows: list[dict]) -> list[dict]:
+    return [w for w in windows if w.get("kind") == TMUX_TASK_NAME]
+
+
+def _tmux_plan_pane(windows: list[dict], panes: list[dict]) -> dict:
+    """pane 分配顺序：复用空闲 → 左右 → 右侧上下 → 左侧上下 → 第 5 个开新窗口。
+
+    纯函数，便于单测。panes 里 state=idle 且前台是 shell、不在 copy-mode 的才算空闲；
+    state 为空的 pane 不是本服务器创建的，不碰。窗口内 pane 数到 4 就开新窗口。"""
+    tasks = {w["id"] for w in _tmux_task_windows(windows)}
+    idle = sorted((p for p in panes
+                   if p["window"] in tasks and p["state"] == "idle"
+                   and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"),
+                  key=lambda p: (p["since"] or 0, p["id"]))
+    if idle:
+        p = idle[0]
+        return {"action": "reuse", "pane": p["id"], "window": p["window"]}
+    writable = []
+    for w in _tmux_task_windows(windows):
+        mine = [p for p in panes if p["window"] == w["id"]]
+        if not mine or any(p["state"] == "" for p in mine):
+            continue                    # 用户手工开的 pane：不往里塞，也不拆它
+        if len(mine) < TMUX_MAX_PANES:
+            writable.append((w, mine))
+    if not writable:
+        return {"action": "new-window"}
+    # 优先把已有窗口填满（2×2 顺序），再考虑下一个窗口。
+    w, mine = sorted(writable, key=lambda item: (-len(item[1]),
+                                                 int(item[0].get("index") or 0)))[0]
+    if len(mine) == 1:
+        target, direction = mine[0]["id"], "-h"
+    elif len(mine) == 2:
+        # 右侧那一格（left 最大），上下拆
+        target, direction = sorted(mine, key=lambda p: (p["left"], p["top"]))[-1]["id"], "-v"
+    else:
+        # 左侧那一格（left 最小），上下拆
+        target, direction = sorted(mine, key=lambda p: (p["left"], p["top"]))[0]["id"], "-v"
+    return {"action": "split", "window": w["id"], "target": target,
+            "dir": direction}
+
+
+def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
+                       ttl: float) -> list[str]:
+    """该销毁哪些 pane：空闲超过 TTL，或同窗口超过 4 个时多出来的空闲 pane。
+    只看 state=idle、前台是 shell、不在 copy-mode 的 pane；正在跑任务的一律不碰。"""
+    tasks = {w["id"] for w in _tmux_task_windows(windows)}
+    idle = [p for p in panes
+            if p["window"] in tasks and p["state"] == "idle"
+            and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"]
+    kill: list[str] = []
+    for p in sorted(idle, key=lambda p: (p["since"] or 0, p["id"])):
+        if now - (p["since"] or 0) > ttl:
+            kill.append(p["id"])
+    for w in _tmux_task_windows(windows):
+        mine = [p for p in panes if p["window"] == w["id"]]
+        excess = len(mine) - TMUX_MAX_PANES
+        if excess <= 0:
+            continue
+        spare = sorted((p for p in mine
+                        if p["state"] == "idle" and p["cmd"] in TMUX_SHELLS
+                        and p["mode"] == "0"),
+                       key=lambda p: (p["since"] or 0, p["id"]))
+        for p in spare[:excess]:
+            if p["id"] not in kill:
+                kill.append(p["id"])
+    return kill
+
+
+def _tmux_status_line(read: dict) -> str | None:
+    """真正的 tmux 状态栏行：status-left 固定以 [[KCTMUX]] 开头。只认行首，
+    避免把控制窗里刚键入的 `set-option ... '[[KCTMUX]]'` 回显误当成状态栏。"""
+    for ln in reversed(read.get("lines") or []):
+        text = ANSI.sub("", ln)
+        if text.startswith(TMUX_STATUS_SENTINEL):
+            return text
+    return None
+
+
+def _tmux_active_window(read: dict) -> str | None:
+    """状态栏上的 >>KC:<窗口名><< 就是这个 client 当前所在的窗口。只解析状态栏行，
+    不会匹配到历史里的命令回显。"""
+    line = _tmux_status_line(read)
+    if not line:
+        return None
+    m = re.search(r">>KC:([^<]*)<<", line)
+    return m.group(1).strip() if m else None
+
+
+def _tmux_strip(lines: list[str]) -> list[str]:
+    """去掉 tmux 状态栏和窗格边框，命令输出要干净地回给 agent。"""
+    out = []
+    border = re.compile(r"^[│─┌┐└┘├┤┬┴┼╭╮╰╯║═╔╗╚╝╠╣╦╩╬ ]+$")
+    status = re.compile(r"^(?:>>KC:[^<]+<<|KC:[^ ]+)(?:[ ]*"
+                        r"(?:>>KC:[^<]+<<|KC:[^ ]+))*$")
+    for ln in lines or []:
+        text = ANSI.sub("", ln)
+        if TMUX_STATUS_SENTINEL in text:
+            continue
+        if text.strip() and (border.match(text.strip()) or status.match(text.strip())):
+            continue
+        out.append(ln)
+    return out
+
+
+def _tab_accepts_input(s: dict, data: dict) -> bool:
+    """这个 tab 现在能不能接新命令。tmux 模式下状态栏标记在就说明 attach 正常：
+    agent 会先切回控制窗，所以用户此刻停在哪个任务窗都不影响（坑 A 的处理）。"""
+    if _read_tmux(s["id"]):
+        return bool(_tmux_status_line(data))
+    return _at_prompt(data)
+
+
+def _tmux_extract(lines: list[str], start_mark: str,
+                  end_re: re.Pattern) -> tuple[list[str], int] | None:
+    """从 capture-pane 里取 [start_mark, end_mark] 之间的输出。结束判据只认 marker。"""
+    clean = [ANSI.sub("", ln).rstrip() for ln in lines or []]
+    for i in range(len(clean) - 1, -1, -1):
+        m = end_re.match(clean[i].strip())
+        if not m:
+            continue
+        start = None
+        for j in range(i - 1, -1, -1):
+            if clean[j].strip() == start_mark:
+                start = j
+                break
+        body = clean[(start + 1 if start is not None else 0):i]
+        while body and not body[-1].strip():
+            body.pop()
+        return body, int(m.group(1))
+    return None
+
+
+def _tmux_wrap(command: str, mark: str) -> tuple[str, str]:
+    """发送进 pane 的一行：开始标记 + 带 kcrc 结束标记的命令。
+    完成判据只看结束标记，不看提示符（坑 B）。"""
+    start = f"KCS-{mark}"
+    return start, f"printf '\\n{start}\\n'; " + _with_rc_posix(command, mark)
+
+
+def _tmux_scrollback_capture(extra: int = 0) -> str:
+    """capture-pane 的取行范围。默认取最近 400 行足够找到结束标记；取最终输出时放宽。"""
+    return f"-S -{400 + extra}"
+
+
+async def _tmux_plain_run(p: Page, s: dict, shell: dict, script: str,
+                          timeout: int) -> dict:
+    """在 tab 自己的 shell 里跑一段 POSIX 脚本（Windows 上经 WSL）。"""
+    return await _run_one(p, s, _tmux_host_cmd(shell.get("kind") or "posix", script),
+                          timeout, shell=shell)
+
+
+async def _tmux_pick_session(p: Page, s: dict, shell: dict, tag: str | None,
+                             temp: bool, preferred: str | None = None
+                             ) -> tuple[str, bool, str]:
+    """(会话名, 已存在, owner)。默认 agent；被别的身份占着时换 agent-<tag>。"""
+    owner = _tmux_owner(tag, temp)
+    candidates = _tmux_session_candidates(tag, temp, preferred)
+    for sess in candidates:
+        q = shlex.quote(sess)
+        script = (f"tmux has-session -t {q} 2>/dev/null && "
+                  f"tmux display-message -p -t {q} '#{{@agent_owner}}' "
+                  "|| echo KCNOSESSION")
+        out = await _tmux_plain_run(p, s, shell, script, TMUX_SHELL_TIMEOUT)
+        text = [ANSI.sub("", ln).strip() for ln in out["body"] if ln.strip()]
+        if any("KCNOSESSION" in ln for ln in text):
+            return sess, False, owner
+        who = text[-1] if text else ""
+        if who == owner:
+            return sess, True, owner
+    return candidates[-1], False, owner
+
+
+async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
+                          owner: str, exists: bool) -> dict:
+    """建/复用会话，设置状态栏标记和窗口选项，返回控制窗信息。"""
+    q = shlex.quote(sess)
+    if not exists:
+        out = await _tmux_plain_run(
+            p, s, shell,
+            f"tmux new-session -d -s {q} -n {TMUX_CONTROL_NAME}", TMUX_SHELL_TIMEOUT)
+        if out["status"] != "done" or out["rc"] != 0:
+            raise RuntimeError(f"tmux 会话 {sess} 创建失败："
+                               + (" / ".join(out["body"][-2:]) or "no output"))
+    options = [
+        ("renumber-windows", "off"),
+        ("status", "on"),
+        ("status-left", TMUX_STATUS_SENTINEL),
+        ("status-right", ""),
+        ("window-status-current-format", TMUX_CURRENT_FORMAT),
+        ("window-status-format", TMUX_INACTIVE_FORMAT),
+        ("automatic-rename", "off"),
+        ("@agent_owner", owner),
+        ("@agent_owned", "1"),
+    ]
+    for name, value in options:
+        out = await _tmux_plain_run(
+            p, s, shell,
+            f"tmux set-option -t {q} {shlex.quote(name)} {shlex.quote(value)}",
+            TMUX_SHELL_TIMEOUT)
+        if out["status"] != "done" or out["rc"] != 0:
+            if name in ("window-status-current-format", "status-left",
+                        "window-status-format", "@agent_owner"):
+                raise RuntimeError(f"tmux set-option {name} 失败："
+                                   + (" / ".join(out["body"][-2:]) or "no output"))
+    out = await _tmux_plain_run(p, s, shell, "tmux show-options -g prefix",
+                                TMUX_SHELL_TIMEOUT)
+    prefix = _tmux_parse_prefix(out["body"])
+    if not prefix or _tmux_key_bytes(prefix) is None:
+        raise RuntimeError("读不到可用的 tmux prefix（tmux show-options -g prefix）；"
+                           "无法安全地切回控制窗，因此不进入 tmux 模式。")
+    fmt = "#{window_id}|#{window_index}|#{window_name}|#{@agent_window}"
+    out = await _tmux_plain_run(
+        p, s, shell,
+        f"tmux list-windows -t {q} -F '{fmt}'", TMUX_SHELL_TIMEOUT)
+    windows = _tmux_parse_windows(out["body"])
+    control = next((w for w in windows if w["name"] == TMUX_CONTROL_NAME), None)
+    if control is None:
+        out = await _tmux_plain_run(
+            p, s, shell,
+            f"tmux new-window -t {q} -n {TMUX_CONTROL_NAME} -P -F '#{{window_id}}'",
+            TMUX_SHELL_TIMEOUT)
+        if out["status"] != "done" or out["rc"] != 0 or not out["body"]:
+            raise RuntimeError("tmux 控制窗创建失败："
+                               + (" / ".join(out["body"][-2:]) or "no output"))
+        out = await _tmux_plain_run(
+            p, s, shell, f"tmux list-windows -t {q} -F '{fmt}'", TMUX_SHELL_TIMEOUT)
+        windows = _tmux_parse_windows(out["body"])
+        control = next((w for w in windows if w["name"] == TMUX_CONTROL_NAME), None)
+    if control is None:
+        raise RuntimeError("tmux 会话里找不到控制窗；不进入 tmux 模式。")
+    wid = shlex.quote(control["id"])
+    for name, value in (("automatic-rename", "off"), ("@agent_window", "control")):
+        await _tmux_plain_run(
+            p, s, shell,
+            f"tmux set-option -w -t {wid} {shlex.quote(name)} {shlex.quote(value)}",
+            TMUX_SHELL_TIMEOUT)
+    out = await _tmux_plain_run(p, s, shell,
+                                f"tmux list-panes -t {wid} -F '#{{pane_id}}'",
+                                TMUX_SHELL_TIMEOUT)
+    panes = [ANSI.sub("", ln).strip() for ln in out["body"] if ln.strip()]
+    if panes:
+        await _tmux_plain_run(
+            p, s, shell,
+            f"tmux set-option -p -t {shlex.quote(panes[0])} @agent_state control",
+            TMUX_SHELL_TIMEOUT)
+    return {"session": sess, "owner": owner, "prefix": prefix,
+            "control_name": TMUX_CONTROL_NAME, "control_window": control["id"],
+            "control_index": int(control["index"] or 0),
+            "created": not exists}
+
+
+async def _tmux_attach(p: Page, s: dict, shell: dict, tm: dict) -> bool:
+    """把 tab 常驻 attach 到会话。attach 之后 tab 的前台进程不再返回，这是正常状态。"""
+    data = await p.call("read", s["id"])
+    if _tmux_status_line(data):
+        return True
+    if not _at_prompt(data):
+        raise RuntimeError("tab 当前不在干净 shell 提示符上，无法安全 attach tmux；"
+                           "没有键入任何东西。")
+    sess = shlex.quote(tm["session"])
+    if shell.get("kind") in ("powershell", "cmd"):
+        cmd = f"wsl.exe -e env TMUX= tmux attach -t {sess}"
+    else:
+        cmd = f"env TMUX= tmux attach -t {sess}"
+    await p.call("input", s["id"], cmd)
+    await asyncio.sleep(0.15)
+    await p.call("input", s["id"], "\r")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TMUX_ATTACH_WAIT
+    while loop.time() < deadline:
+        await asyncio.sleep(0.3)
+        data = await p.call("read", s["id"])
+        if _tmux_status_line(data):
+            return True
+    return False
+
+
+async def _tmux_enter_mode(p: Page, s: dict, tag: str | None, temp: bool,
+                           preferred: str | None = None) -> dict:
+    """探测 tmux → 建/复用会话 → attach。失败时不静默：返回 error 供上层说明。"""
+    shell = await _ensure_shell(p, s)
+    out = await _tmux_plain_run(p, s, shell, _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
+    info = _tmux_parse_probe(out["body"])
+    if out["status"] != "done" or info is None:
+        raise RuntimeError("tmux 探测没有返回可解析的结果"
+                           + (f"（status={out['status']}）" if out["status"] != "done"
+                              else ""))
+    if not info["version"]:
+        return {"version": None, "state": None,
+                "note": "该主机没有 tmux；plain 模式照常可用，需要时先征得用户同意再装。"}
+    if info["inside"]:
+        return {"version": info["version"], "state": None,
+                "error": "tab 已经在另一个 tmux client 里（不是本服务器启动的）；"
+                         "为避免把按键打进用户的 pane，没有接管。请先 detach 或换一个 tab。"}
+    sess, exists, owner = await _tmux_pick_session(p, s, shell, tag, temp, preferred)
+    tm = await _tmux_configure(p, s, shell, sess, owner, exists)
+    if not await _tmux_attach(p, s, shell, tm):
+        if not exists:
+            with contextlib.suppress(Exception):
+                await _tmux_plain_run(p, s, shell,
+                                      f"tmux kill-session -t {shlex.quote(sess)}",
+                                      TMUX_SHELL_TIMEOUT)
+        raise RuntimeError("tmux 会话已建好，但 attach 后读不到状态栏标记；"
+                           "没有把它当成 tmux 模式，也没有继续键入。"
+                           "read_terminal 可查看 tab 现在停在什么界面。")
+    tm.update({"version": info["version"], "tag": tag, "temp": bool(temp),
+               "wsl": shell.get("kind") in ("powershell", "cmd"), "at": time.time()})
+    _write_tmux(s["id"], tm)
+    return {"version": info["version"], "state": tm, "note": ""}
+
+
+async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
+                              temp: bool = False) -> dict:
+    """连接/打开 tab 后的自动承载。任何失败都只报告，不让连接本身失败。"""
+    if not _tmux_enabled():
+        return {"enabled": False, "note": "TERMIUS_TMUX=off：tmux 自动承载已关闭"}
+    state = _read_tmux(s["id"])
+    if state:
+        return {"enabled": True, "version": state.get("version"), "state": state,
+                "note": "已在 tmux 模式"}
+    try:
+        data = await p.call("read", s["id"])
+        if _tmux_status_line(data):
+            return {"enabled": True, "version": None, "state": None,
+                    "error": "tab 已经在一个不由本服务器管理的 tmux client 里；没有接管。"}
+        info = await _tmux_enter_mode(p, s, tag, temp)
+        info["enabled"] = True
+        return info
+    except Exception as e:                  # 连接成功不能因为 tmux 失败而变成失败
+        return {"enabled": True, "version": None, "state": None, "error": str(e)}
+
+
+def _tmux_note(info: dict | None) -> str:
+    """connect_host / open_local_tab 返回给 agent 的一句话。"""
+    if not info or not info.get("enabled"):
+        return ""                      # TERMIUS_TMUX=off 属于配置细节，不反复播报
+    if info.get("error"):
+        return (" tmux: " + info["error"] + " 本次按 plain 模式继续。")
+    if info.get("state"):
+        st = info["state"]
+        return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
+                f"控制窗序号 {st['control_index']}；任务在 pane 里并行执行，"
+                "agent 的键入只会落在控制窗。")
+    note = (info.get("note") or "").strip()
+    if note:
+        return " " + note
+    if info.get("version"):
+        return f" tmux={info['version']} 已安装但本次没有承载。"
+    return " tmux=not installed；plain 模式照常可用。"
+
+
+async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
+    """记录在，但 tab 可能因为 Termius 重连 / attach 被中断而回到普通 shell。
+    只有确认停在干净提示符上才重新 attach，否则报错，绝不盲打。"""
+    data = await p.call("read", s["id"])
+    if _tmux_status_line(data):
+        return tm
+    if not _at_prompt(data):
+        raise RuntimeError(f"tab {s['name']} 记录为 tmux 模式，但当前既没有 tmux 状态栏，"
+                           "也不在干净提示符上；没有键入任何东西。"
+                           "read_terminal 查看后重试，或重新 connect_host。")
+    shell = await _ensure_shell(p, s)
+    async with _tab_lock(s):
+        data = await p.call("read", s["id"])
+        if _tmux_status_line(data):
+            return tm
+        if not _at_prompt(data):
+            raise RuntimeError("tab 在重新 attach 前被别的输入占用了；没有键入。")
+        sess, exists, owner = await _tmux_pick_session(
+            p, s, shell, tm.get("tag"), bool(tm.get("temp")), tm["session"])
+        fresh = await _tmux_configure(p, s, shell, sess, owner, exists)
+        if not await _tmux_attach(p, s, shell, fresh):
+            raise RuntimeError("重新 attach tmux 失败（读不到状态栏标记）；"
+                               "没有继续键入。")
+    tm.update(fresh)
+    tm.update({"version": tm.get("version"), "at": time.time()})
+    _write_tmux(s["id"], tm)
+    return tm
+
+
+async def _tmux_command_mode(p: Page, s: dict, tm: dict, command: str) -> None:
+    """prefix + ':' 打开 tmux 自己的命令行。按键被 tmux 捕获，不会落进任何 pane，
+    所以即使当前窗口正跑着 vim/构建，这条通道也是安全的。"""
+    prefix = _tmux_key_bytes(tm.get("prefix") or "")
+    if not prefix:
+        raise RuntimeError("没有可用的 tmux prefix；不键入。")
+    await p.call("input", s["id"], prefix)
+    await asyncio.sleep(0.05)
+    await p.call("input", s["id"], ":")
+    await asyncio.sleep(0.05)
+    await p.call("input", s["id"], command)
+    await asyncio.sleep(0.05)
+    await p.call("input", s["id"], "\r")
+
+
+async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> None:
+    """无条件切回控制窗并读屏确认。确认不了就报错；绝不把命令盲打进当前 pane。"""
+    data = await p.call("read", s["id"])
+    if _tmux_active_window(data) == tm.get("control_name"):
+        return
+    if not _tmux_status_line(data):
+        raise RuntimeError("tab 已不在 tmux 界面里（状态栏标记消失）；没有键入任何东西。")
+    loop = asyncio.get_running_loop()
+    index = tm.get("control_index")
+    used_index = isinstance(index, int) and 0 <= index <= 9
+    if used_index:
+        prefix = _tmux_key_bytes(tm.get("prefix") or "")
+        if not prefix:
+            raise RuntimeError("tmux prefix 无法解析；没有键入任何东西。")
+        await p.call("input", s["id"], prefix)
+        await asyncio.sleep(0.05)
+        await p.call("input", s["id"], str(index))
+    else:
+        await _tmux_command_mode(
+            p, s, tm, f"select-window -t {tm['session']}:{tm['control_name']}")
+    deadline = loop.time() + TMUX_SWITCH_WAIT
+    while loop.time() < deadline:
+        await asyncio.sleep(0.1)
+        data = await p.call("read", s["id"])
+        if _tmux_active_window(data) == tm.get("control_name"):
+            return
+    if used_index:
+        # 序号可能过期（renumber 被外部改过）：走 tmux 命令行重新选一次。
+        await _tmux_command_mode(
+            p, s, tm, f"select-window -t {tm['session']}:{tm['control_name']}")
+        deadline = loop.time() + TMUX_SWITCH_WAIT
+        while loop.time() < deadline:
+            await asyncio.sleep(0.1)
+            data = await p.call("read", s["id"])
+            if _tmux_active_window(data) == tm.get("control_name"):
+                return
+    seen = _tmux_active_window(data) or "unknown"
+    raise RuntimeError(f"无法确认已切回控制窗（状态栏当前显示 {seen!r}）；"
+                       "没有向任何 pane 键入命令。请人工确认 tab 后重试。")
+
+
+async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
+                               timeout: int = TMUX_SHELL_TIMEOUT) -> dict:
+    """在控制窗里跑一条 tmux 命令。调用方必须已持有 tab 锁。
+
+    用「开始标记 + kcrc 结束标记」从整屏提取输出，不靠提示符、也不靠 echo 行号：
+    换行/滚动/状态栏都不会影响完成判据（坑 B）。"""
+    await _tmux_enter_control(p, s, tm)
+    data = await p.call("read", s["id"])
+    if _tmux_active_window(data) != tm.get("control_name"):
+        raise RuntimeError("控制窗确认失败；没有键入。")
+    if not _at_prompt(data):
+        raise RuntimeError("控制窗当前不在 shell 提示符上（有程序在里面运行？）；"
+                           "没有键入。任务 pane 不受影响。")
+    await asyncio.sleep(SETTLE)
+    again = await p.call("read", s["id"])
+    # 状态栏可能因任务 pane 的活动标记而变，比较时先去掉它。
+    if _tmux_strip(_clean(again["lines"])) != _tmux_strip(_clean(data["lines"])) \
+            or again["cursor_row"] != data["cursor_row"] or not _at_prompt(again):
+        raise RuntimeError("控制窗画面仍在变化；没有键入。")
+    mark = _rc_mark()
+    start = f"KCS-{mark}"
+    wrapped = f"printf '\\n{start}\\n'; " + _with_rc_posix(script, mark)
+    await p.call("input", s["id"], wrapped)
+    await asyncio.sleep(0.1)
+    await p.call("input", s["id"], "\r")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        await asyncio.sleep(0.25)
+        data = await p.call("read", s["id"])
+        got = _tmux_extract(_clean(data["lines"]), start, _rc_re(mark))
+        if got is not None:
+            body, rc = got
+            return {"status": "done", "rc": rc, "body": _tmux_strip(body)}
+    raise RuntimeError(f"tmux 控制命令未完成（{timeout}s 内没等到结束标记）；"
+                       "没有继续键入。用 read_terminal / tmux_status 查看控制窗。")
+
+
+async def _tmux_control(p: Page, s: dict, tm: dict, script: str,
+                        timeout: int = TMUX_SHELL_TIMEOUT) -> dict:
+    """控制窗命令的公共入口：锁只在“往控制窗打字”这一小段持有。
+    tmux 模式没有跨任务的长锁，等一会儿比直接失败更合适（并发任务会短时争用）。"""
+    async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
+        return await _tmux_control_locked(p, s, tm, script, timeout)
+
+
+TMUX_WIN_FMT = ("#{window_id}|#{window_index}|#{window_name}|#{@agent_window}")
+TMUX_PANE_FMT = ("#{window_id}|#{pane_id}|#{pane_index}|#{pane_current_command}|"
+                 "#{pane_in_mode}|#{@agent_state}|#{@agent_since}|#{@agent_task}|"
+                 "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}")
+
+
+async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], list[dict]]:
+    """一次控制窗命令取回窗口和 pane 两张表：分配/回收要尽快，锁只占这一小段。"""
+    q = shlex.quote(tm["session"])
+    script = (f"tmux list-windows -t {q} -F '{TMUX_WIN_FMT}'; "
+              "printf '\\nKCLIST\\n'; "
+              f"tmux list-panes -s -t {q} -F '{TMUX_PANE_FMT}'")
+    out = await _tmux_control_locked(p, s, tm, script)
+    body = out["body"]
+    cut = next((i for i, ln in enumerate(body) if ln.strip() == "KCLIST"), None)
+    if cut is None:
+        return _tmux_parse_windows(body), []
+    return _tmux_parse_windows(body[:cut]), _tmux_parse_panes(body[cut + 1:])
+
+
+async def _tmux_live(p: Page, s: dict, tm: dict) -> tuple[list[dict], list[dict]]:
+    async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
+        return await _tmux_live_locked(p, s, tm)
+
+
+async def _tmux_wait_pane_ready(p: Page, s: dict, tm: dict, pane: str,
+                                timeout: float = 6.0) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    q = shlex.quote(pane)
+    while loop.time() < deadline:
+        out = await _tmux_control_locked(
+            p, s, tm, f"tmux display-message -p -t {q} "
+                      "'#{pane_current_command}|#{pane_in_mode}'")
+        line = (out["body"][-1] if out["body"] else "").strip()
+        cmd, _, mode = line.partition("|")
+        if cmd in TMUX_SHELLS and mode.strip() == "0":
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def _tmux_alloc_locked(p: Page, s: dict, tm: dict) -> tuple[str, str]:
+    """分配 pane：空闲复用 → 左右 → 右侧上下 → 左侧上下 → 第 5 个开新窗口。
+    创建与“标记 busy”合并成一条控制窗命令，尽量缩短串行分配的时间。"""
+    windows, panes = await _tmux_live_locked(p, s, tm)
+    control = next((w for w in windows if w["id"] == tm.get("control_window")), None)
+    if control is not None:
+        tm["control_index"] = int(control["index"] or 0)
+        _write_tmux(s["id"], tm)
+    plan = _tmux_plan_pane(windows, panes)
+    task_id = f"task-{uuid.uuid4().hex[:8]}"
+    now = int(time.time())
+
+    def busy_marks(expr: str) -> str:
+        # expr 是 pane id 的 shell 表达式（"$p" 或字面量）
+        return "; ".join([
+            f"tmux set-option -p -t {expr} @agent_state busy",
+            f"tmux set-option -p -t {expr} @agent_since {now}",
+            f"tmux set-option -p -t {expr} @agent_task {shlex.quote(task_id)}",
+            f"tmux set-option -p -t {expr} @agent_rc ''",
+            f"tmux select-pane -t {expr} -T {shlex.quote('busy ' + task_id)}",
+        ])
+
+    pane = ""
+    if plan["action"] == "reuse":
+        pane = plan["pane"]
+        out = await _tmux_control_locked(
+            p, s, tm, busy_marks(shlex.quote(pane)))
+        del out
+    elif plan["action"] == "split":
+        out = await _tmux_control_locked(
+            p, s, tm,
+            f"p=$(tmux split-window -d {plan['dir']} -t {shlex.quote(plan['target'])} "
+            "-P -F '#{pane_id}'); "
+            f"tmux set-option -w -t {shlex.quote(plan['window'])} automatic-rename off; "
+            + busy_marks('"$p"') + "; printf 'KCPANE=%s\\n' \"$p\"")
+        pane = next((ln.split("=", 1)[1].strip() for ln in out["body"]
+                     if ln.startswith("KCPANE=")), "")
+    else:
+        out = await _tmux_control_locked(
+            p, s, tm,
+            f"w=$(tmux new-window -d -t {shlex.quote(tm['session'])} -n {TMUX_TASK_NAME} "
+            "-P -F '#{window_id}'); "
+            "tmux set-option -w -t \"$w\" automatic-rename off; "
+            f"tmux set-option -w -t \"$w\" @agent_window {TMUX_TASK_NAME}; "
+            "p=$(tmux list-panes -t \"$w\" -F '#{pane_id}' | head -1); "
+            + busy_marks('"$p"') + "; printf 'KCWIN=%s KCPANE=%s\\n' \"$w\" \"$p\"")
+        pane = ""
+        for ln in out["body"]:
+            m = re.search(r"KCPANE=(\S+)", ln)
+            if m:
+                pane = m.group(1)
+                break
+    if not pane:
+        raise RuntimeError("tmux 没有给出可用的任务 pane；任务未执行。")
+    return pane, task_id
+
+
+async def _tmux_mark_idle(p: Page, s: dict, tm: dict, pane: str,
+                          rc: int | None = None) -> None:
+    try:
+        qp = shlex.quote(pane)
+        now = int(time.time())
+        script = (f"tmux set-option -p -t {qp} @agent_state idle; "
+                  f"tmux set-option -p -t {qp} @agent_since {now}; "
+                  f"tmux set-option -p -t {qp} @agent_task ''; "
+                  f"tmux set-option -p -t {qp} @agent_rc "
+                  f"{shlex.quote('' if rc is None else str(rc))}; "
+                  f"tmux select-pane -t {qp} -T idle")
+        await _tmux_control(p, s, tm, script)
+    except Exception:
+        return                      # 状态标记失败不能把任务结果吃掉
+
+
+async def _tmux_send_literal(p: Page, s: dict, tm: dict, pane: str, text: str) -> None:
+    qp = shlex.quote(pane)
+    out = await _tmux_control(
+        p, s, tm, f"tmux send-keys -t {qp} -l -- {shlex.quote(text)}")
+    if out["rc"] not in (0, None):
+        raise RuntimeError(f"tmux send-keys 失败（exit={out['rc']}）；任务未执行。")
+    out = await _tmux_control(p, s, tm, f"tmux send-keys -t {qp} Enter")
+    if out["rc"] not in (0, None):
+        raise RuntimeError(f"tmux send-keys Enter 失败（exit={out['rc']}）。")
+
+
+async def _tmux_send_key(p: Page, s: dict, tm: dict, pane: str, key: str) -> None:
+    names = {"enter": "Enter", "tab": "Tab", "esc": "Escape", "backspace": "BSpace",
+             "ctrl-c": "C-c", "ctrl-d": "C-d", "ctrl-u": "C-u", "ctrl-l": "C-l",
+             "ctrl-z": "C-z", "ctrl-r": "C-r", "up": "Up", "down": "Down",
+             "right": "Right", "left": "Left"}
+    name = names.get(key.lower(), key)
+    await _tmux_control(p, s, tm,
+                        f"tmux send-keys -t {shlex.quote(pane)} {shlex.quote(name)}")
+
+
+async def _tmux_capture(p: Page, s: dict, tm: dict, pane: str,
+                        extra: int = 0) -> list[str]:
+    # 不用 -J：老一些的 tmux 没有它；结束标记本身是短行，不会被换行拆开。
+    out = await _tmux_control(
+        p, s, tm,
+        f"tmux capture-pane -p -t {shlex.quote(pane)} "
+        f"{_tmux_scrollback_capture(extra)}", timeout=TMUX_SHELL_TIMEOUT)
+    return out["body"]
+
+
+async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
+                          timeout: int, sudo: bool = False) -> dict:
+    """把包装后的命令 send-keys 进 pane，轮询 capture-pane 等结束标记。
+    超时保留 pane 不回收，返回已经产出的输出。"""
+    mark = _rc_mark()
+    start = f"KCS-{mark}"
+    sent = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    last: list[str] = []
+    try:
+        if sudo:
+            await _tmux_sudo(p, s, tm, pane, timeout)
+            command = _sudo_wrap(command)
+        else:
+            command = _pager_guard(command, {"kind": "posix"}, False)
+        start, wrapped = _tmux_wrap(command, mark)
+        await _tmux_send_literal(p, s, tm, pane, wrapped)
+        sent = True
+        while loop.time() < deadline:
+            lines = await _tmux_capture(p, s, tm, pane)
+            last = lines
+            got = _tmux_extract(lines, start, _rc_re(mark))
+            if got is not None:
+                body, rc = got
+                if len(_tmux_strip(body)) > 200:
+                    # 输出可能超过轮询窗口：再用更大的 scrollback 取一次。
+                    more = await _tmux_capture(p, s, tm, pane, extra=3600)
+                    again = _tmux_extract(more, start, _rc_re(mark))
+                    if again is not None:
+                        body, rc = again
+                await _tmux_mark_idle(p, s, tm, pane, rc)
+                return {"status": "done", "rc": rc,
+                        "body": _tmux_strip(_clean(body)), "pane": pane}
+            elapsed = timeout - max(0.0, deadline - loop.time())
+            await asyncio.sleep(TMUX_POLL if elapsed < 5 else
+                                (1.0 if elapsed < 30 else 2.0))
+    except SudoRefused:
+        raise
+    except Exception:
+        if not sent and not sudo:
+            await _tmux_mark_idle(p, s, tm, pane)
+        raise
+    # 超时：pane 保留 busy，让人/agent 接手；输出原样带回。
+    tail = last
+    found = _tmux_extract(tail, start, _rc_re(mark))
+    body = found[0] if found else tail
+    return {"status": "running", "rc": None,
+            "body": _tmux_strip(_clean(body)), "pane": pane,
+            "note": (f"(仍在 tmux pane {pane} 中运行；该 pane 保留不回收。"
+                     f"send_key('ctrl-c', pane='{pane}') 可中断，"
+                     "tmux_status 查看 pane 池。)")}
+
+
+async def _tmux_sudo(p: Page, s: dict, tm: dict, pane: str, timeout: int) -> None:
+    """在目标 pane 里做 sudo -v，需要密码时把 client 临时切到该 pane，
+    让 Termius 的渲染器把保存的密码打进 sudo 提示（密码不经过本进程/模型）。"""
+    mark = f"kcsudo-{uuid.uuid4().hex[:8]}"
+    start = f"KCS-{mark}"
+    wrapped = (f"printf '\\n{start}\\n'; "
+               f"SUDO_PROMPT={shlex.quote(mark)} sudo -v; "
+               f"printf '\\n{mark}=%s\\n' $?")
+    await _tmux_send_literal(p, s, tm, pane, wrapped)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(5, min(timeout, 60))
+    asked = 0
+    while loop.time() < deadline:
+        await asyncio.sleep(0.3)
+        lines = await _tmux_capture(p, s, tm, pane)
+        got = _tmux_extract(lines, start, _rc_re(mark))
+        if got is not None:
+            _, rc = got
+            if rc == 0:
+                return
+            raise SudoRefused(
+                f"sudo 授权失败（exit={rc}）：{s['name']}。密码不会再试，"
+                "也不会重复键入。若主机要的是 OTP，请人工在 Termius 里回答。")
+        prompts = sum(1 for ln in lines if ANSI.sub("", ln).strip() == mark)
+        if prompts > asked:
+            if asked:
+                with contextlib.suppress(Exception):
+                    await _tmux_send_key(p, s, tm, pane, "ctrl-c")
+                raise SudoRefused("sudo 再次要密码，说明 Termius 保存的密码被拒绝；"
+                                  "已中断，不会重复键入。")
+            # 把 client 切到这个 pane，让渲染器把密码打进 sudo 的提示。
+            # 这一段必须独占 tab 锁：否则另一个任务的编排命令可能在
+            # select-window 与 typeHostPassword 之间把 client 切回控制窗，
+            # 密码就会被打进控制窗的 shell（灾难性误投）。
+            async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
+                panes_out = await _tmux_control_locked(
+                    p, s, tm,
+                    f"tmux display-message -p -t {shlex.quote(pane)} '#{{window_id}}'")
+                win = panes_out["body"][-1].strip() if panes_out["body"] else ""
+                if not win:
+                    raise RuntimeError("无法定位任务 pane 所在窗口，密码没有键入。")
+                # 一条命令完成 select-window + select-pane；执行后 client 会离开
+                # 控制窗，所以不等待 marker，而是直接读屏确认 sudo 提示已可见。
+                await p.call("input", s["id"],
+                             f"tmux select-window -t {shlex.quote(win)}; "
+                             f"tmux select-pane -t {shlex.quote(pane)}")
+                await asyncio.sleep(0.1)
+                await p.call("input", s["id"], "\r")
+                saw = False
+                switch_deadline = loop.time() + TMUX_SWITCH_WAIT + 1.0
+                while loop.time() < switch_deadline:
+                    await asyncio.sleep(0.1)
+                    data = await p.call("read", s["id"])
+                    if any(ANSI.sub("", ln).strip() == mark
+                           for ln in data.get("lines") or []):
+                        saw = True
+                        break
+                if not saw:
+                    with contextlib.suppress(Exception):
+                        await _tmux_enter_control(p, s, tm)
+                    raise RuntimeError("切到任务 pane 后看不到 sudo 提示；密码没有键入。")
+                await p.call("typeHostPassword", s["id"])
+                asked = prompts
+                # 立刻回到控制窗并确认；确认不了就明确报错。
+                await _tmux_enter_control(p, s, tm)
+            await asyncio.sleep(0.5)
+    raise SudoRefused(f"sudo 授权没有在 {timeout}s 内完成；密码未被重复键入。")
+
+
+_LAST_RECLAIM: dict[str, float] = {}
+
+
+async def _tmux_exec(p: Page, s: dict, command: str, timeout: int,
+                     sudo: bool = False, tag: str | None = None) -> dict:
+    """tmux 模式下的 run_command：分配 pane → send-keys → 轮询 capture-pane → 归还。"""
+    tm = _read_tmux(s["id"])
+    if tm is None:
+        raise RuntimeError("tab 不在 tmux 模式")
+    tm = await _tmux_ensure_attached(p, s, tm)
+    async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
+        pane, _task = await _tmux_alloc_locked(p, s, tm)
+    try:
+        return await _tmux_pane_exec(p, s, tm, pane, command, timeout, sudo=sudo)
+    finally:
+        with contextlib.suppress(Exception):
+            await _tmux_reclaim_maybe(p, s, tm)
+
+
+async def _tmux_reclaim_now(p: Page, s: dict, tm: dict) -> list[str]:
+    windows, panes = await _tmux_live(p, s, tm)
+    killed = []
+    for pane in _tmux_reclaim_plan(windows, panes, time.time(), TMUX_IDLE_TTL):
+        try:
+            await _tmux_control(p, s, tm,
+                                f"tmux kill-pane -t {shlex.quote(pane)}")
+        except Exception:
+            continue
+        killed.append(pane)
+    return killed
+
+
+async def _tmux_reclaim_maybe(p: Page, s: dict, tm: dict) -> list[str]:
+    now = time.time()
+    if now - _LAST_RECLAIM.get(s["id"], 0) < TMUX_RECLAIM_EVERY:
+        return []
+    _LAST_RECLAIM[s["id"]] = now
+    return await _tmux_reclaim_now(p, s, tm)
+
+
+async def _tmux_busy_panes(p: Page, s: dict, tm: dict,
+                           locked: bool = False) -> list[dict]:
+    if locked:
+        _windows, panes = await _tmux_live_locked(p, s, tm)
+    else:
+        _windows, panes = await _tmux_live(p, s, tm)
+    return [p for p in panes if p["state"] == "busy"]
+
+
+async def _tmux_cleanup(p: Page, s: dict, tm: dict,
+                        kill_session: bool = False, locked: bool = False) -> dict:
+    """归还/回收：空闲 pane 可以销毁；busy 的、用户手工开的 pane 一律不碰。
+    tab 关闭时 kill_session=true；只要还有 busy 就不杀会话，让任务继续跑。"""
+    ctl = _tmux_control_locked if locked else _tmux_control
+    try:
+        if locked:
+            windows, panes = await _tmux_live_locked(p, s, tm)
+        else:
+            windows, panes = await _tmux_live(p, s, tm)
+    except Exception as e:
+        return {"error": str(e) or e.__class__.__name__}
+    busy = [p for p in panes if p["state"] == "busy"]
+    foreign = [p for p in panes if p["state"] == ""]
+    killed = []
+    for item in panes:
+        if item["state"] != "idle":
+            continue
+        try:
+            await ctl(p, s, tm, f"tmux kill-pane -t {shlex.quote(item['id'])}")
+        except Exception:
+            continue
+        killed.append(item["id"])
+    session_killed = False
+    if kill_session and not busy and not foreign:
+        with contextlib.suppress(Exception):
+            await ctl(p, s, tm,
+                      f"tmux kill-session -t {shlex.quote(tm['session'])}")
+            session_killed = True
+            _clear_tmux(s["id"])
+    return {"killed": killed, "busy": [p["id"] for p in busy],
+            "foreign": [p["id"] for p in foreign],
+            "session_killed": session_killed}
+
+
+def _wsl_path(path: Path) -> str:
+    """本机 Windows 路径 → WSL 里能访问的路径。只用于 Windows 的 tmux 承载。"""
+    posix = path.resolve().as_posix()
+    m = re.fullmatch(r"([A-Za-z]):/(.*)", posix)
+    if m:
+        return f"/mnt/{m.group(1).lower()}/{m.group(2)}"
+    return posix
+
+
+async def _tmux_run_script(p: Page, s: dict, tm: dict, text: str, args: str,
+                           interpreter: str | None, timeout: int,
+                           sudo: bool) -> dict:
+    """tmux 模式下的 run_script：先上传成临时文件，再在 pane 里执行。
+    多行脚本绝不拼进 send-keys 的字符串。"""
+    shebang = text.startswith("#!")
+    words = shlex.split(interpreter) if interpreter else ([] if shebang else ["sh"])
+    if interpreter is not None and not words:
+        raise ValueError("interpreter is empty")
+    stage: Path | None = None
+    remote: str | None = None
+    local: Path | None = None
+    try:
+        if (s.get("protocol") or "").lower() == "ssh":
+            stage = _stage_content(text.encode())
+            remote = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.sh"
+            size = stage.stat().st_size
+            got = await _sftp_call(
+                p, s, "sftpPut",
+                (str(stage.resolve()), remote, 0o700, size, timeout),
+                max(20, min(timeout, 120)), f"SFTP upload of the script to {remote}")
+            if got.get("size") != size:
+                raise RuntimeError(f"脚本上传不完整（{got.get('size')} != {size} 字节）；"
+                                   "没有执行。")
+            run_path = remote
+        else:
+            XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(dir=XFER_DIR, prefix=".kc-tmux-", suffix=".sh")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            os.chmod(name, 0o700)
+            local = Path(name)
+            run_path = _wsl_path(local) if tm.get("wsl") else local.as_posix()
+        if shebang and not interpreter:
+            command = shlex.quote(run_path)
+        else:
+            command = " ".join(shlex.quote(w) for w in words) + " " + shlex.quote(run_path)
+        if args:
+            command += " " + args
+        return await _tmux_exec(p, s, command, timeout, sudo=sudo)
+    finally:
+        # 脚本是调用方的文本，任务结束后不留在主机上。POSIX 下删除正在执行的脚本是
+        # 安全的（解释器持有 inode）；上传失败也会走到这里。
+        if remote:
+            with contextlib.suppress(Exception):
+                await _sftp_call(p, s, "sftpUnlink", (remote, timeout),
+                                 max(10, min(timeout, 60)), "removing the temp script")
+        if local is not None:
+            with contextlib.suppress(OSError):
+                local.unlink(missing_ok=True)
+        if stage is not None:
+            with contextlib.suppress(OSError):
+                stage.unlink(missing_ok=True)
+
+
 def _rc_bit(out: dict) -> str:
     """The exit code and, when it did not finish, why."""
     bit = f" exit={out['rc']}" if out["rc"] is not None else " exit=?"
@@ -4355,6 +5627,11 @@ def _rc_bit(out: dict) -> str:
     elif status == "closed":
         bit += (" status=closed (the tab was closed because it could not be recovered; "
                 "the output ends here)")
+    elif status == "running":
+        pane = out.get("pane")
+        bit += (f" status=running (still running in tmux pane {pane or '?'}; the tab "
+                "stays usable and other panes keep working. send_key('ctrl-c', "
+                f"pane='{pane}') interrupts it, tmux_status shows the pool)")
     elif status != "done":
         bit += (f" status={status} (NOT necessarily finished; the tab is blocked until "
                 "send_key('ctrl-c') or send_key('q') escapes it)")
@@ -4395,6 +5672,9 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     tab this session_tag opened is closed if neither q nor ctrl-c recovers it. On an own
     PowerShell/cmd tab the pager-disabling variables are set once in the tab's own
     environment, so the caller's command line itself stays clean.
+    In tmux mode the command runs in a task pane (up to 4 per window, then a new window),
+    so several calls can run at once. Completion is the exit-code marker, not a prompt; a
+    timeout keeps the pane and reports status=running with its id.
     For a whole script or a file, use run_script / put_file instead of pasting one line."""
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
@@ -4408,10 +5688,14 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
             if p.windows > 1:
                 raise RuntimeError(_window_warning(p) + " Nothing was run.")
             s = await _open_temp_local(p)
+            await _tmux_after_connect(p, s, None, temp=True)
             out, close_note, err = None, "", None
             try:
-                async with _tab_lock(s):
-                    out = await _exec(p, s, command, timeout, sudo=sudo)
+                if _read_tmux(s["id"]):
+                    out = await _tmux_exec(p, s, command, timeout, sudo=sudo)
+                else:
+                    async with _tab_lock(s):
+                        out = await _exec(p, s, command, timeout, sudo=sudo)
             except Exception as e:
                 err = e
             finally:
@@ -4423,26 +5707,31 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
             return _fmt_result(s["name"], out, MAX_LINES) + (
                 f"\n{_temp_note(s, True)}" if _temp_note(s, True) else "")
 
-    async with _tag_lock(tag):
-        async with Page() as p:
+    async with Page() as p:
+        tm = None
+        out = None
+        async with _tag_lock(tag):
             if session is not None:
                 s = await _resolve(p, session, strict=True, tag=tag)
-                async with _tab_lock(s):
-                    _require_claim(s, tag)
-                    out = await _exec(p, s, command, timeout, sudo=sudo, tag=tag,
-                                      setup_pager_env=True)
-                    _touch_claim(s, tag)
             else:
                 sessions = await p.call("sessions")
                 _sweep_markers(sessions, tag=tag)
                 s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
                 if s is None:
                     s = await _open_tagged_local(p, tag)
+            tm = _read_tmux(s["id"])
+            if tm is None:
                 async with _tab_lock(s):
                     _require_claim(s, tag)
                     out = await _exec(p, s, command, timeout, sudo=sudo, tag=tag,
                                       setup_pager_env=True)
                     _touch_claim(s, tag)
+            else:
+                # 选 tab / 认领在 tag 锁内完成；真正的长任务在锁外跑，pane 之间可并行。
+                _require_claim(s, tag)
+        if tm is not None:
+            out = await _tmux_exec(p, s, command, timeout, sudo=sudo, tag=tag)
+            _touch_claim(s, tag)
     return _fmt_result(s["name"], out, MAX_LINES)
 
 
@@ -4489,10 +5778,14 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
             if p.windows > 1:
                 raise RuntimeError(_window_warning(p) + " Nothing was run.")
             s = await _open_temp_local(p)
+            await _tmux_after_connect(p, s, None, temp=True)
             out, note, err = None, "", None
             try:
-                async with _tab_lock(s):
-                    out, note = await _run_bash_locked(p, s, command, timeout, sudo)
+                if _read_tmux(s["id"]):
+                    out = await _tmux_exec(p, s, command, timeout, sudo=sudo)
+                else:
+                    async with _tab_lock(s):
+                        out, note = await _run_bash_locked(p, s, command, timeout, sudo)
             except Exception as e:
                 err = e
             finally:
@@ -4505,26 +5798,30 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
             tail = "\n".join(x for x in (note, temp_note) if x)
             return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{tail}" if tail else "")
 
-    async with _tag_lock(tag):
-        async with Page() as p:
+    async with Page() as p:
+        tm = None
+        out, note = None, ""
+        async with _tag_lock(tag):
             if session is not None:
                 s = await _resolve(p, session, strict=True, tag=tag)
-                async with _tab_lock(s):
-                    _require_claim(s, tag)
-                    out, note = await _run_bash_locked(p, s, command, timeout, sudo,
-                                                       tag=tag)
-                    _touch_claim(s, tag)
             else:
                 sessions = await p.call("sessions")
                 _sweep_markers(sessions, tag=tag)
                 s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
                 if s is None:
                     s = await _open_tagged_local(p, tag)
+            tm = _read_tmux(s["id"])
+            if tm is None:
                 async with _tab_lock(s):
                     _require_claim(s, tag)
                     out, note = await _run_bash_locked(p, s, command, timeout, sudo,
                                                        tag=tag)
                     _touch_claim(s, tag)
+            else:
+                _require_claim(s, tag)
+        if tm is not None:
+            out = await _tmux_exec(p, s, command, timeout, sudo=sudo, tag=tag)
+            _touch_claim(s, tag)
     return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
 
 
@@ -4556,11 +5853,22 @@ async def reset_shell(session: str | None = None, detect: bool = True,
                       session_tag: str | None = None) -> str:
     """Forget a tab's cached shell identification and (default) probe it again now.
     detect=true types the probe, so the tab must be claimed by this tag; detect=false
-    only forgets the answer, and the next command probes it. `session_tag` is required."""
+    only forgets the answer, and the next command probes it. `session_tag` is required.
+
+    In tmux mode detect=true is refused: the probe would be typed into whichever window
+    the human is looking at. The cached answer from before attach is still valid;
+    detach / reconnect the tab if it really must be re-probed."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "reset_shell")
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, strict=True, tag=tag)
+            tm = _read_tmux(s["id"])
+            if tm and detect:
+                raise RuntimeError(
+                    "tab 在 tmux 模式下，不能直接重新探测 shell：探测命令可能打进"
+                    "用户正在看的任务 pane。缓存的 shell 识别仍然有效；如确需重测，"
+                    "请先在该 tab 里 detach tmux，或关闭后重新 connect_host。"
+                    "detect=false 仍然可以只清除缓存。")
             if not detect:
                 _clear_shell(s["id"])
                 return (f"[{s['name']}] shell identification forgotten; it will be probed "
@@ -4577,6 +5885,326 @@ async def reset_shell(session: str | None = None, detect: bool = True,
                 f"Evidence: {info.get('evidence') or '(none)'}")
     return (f"[{s['name']}] shell={_shell_name(info)} (kind={info['kind']}); cached; "
             f"evidence: {info.get('evidence') or '(none)'}")
+
+
+def _tmux_package_install_cmd(path: str) -> str:
+    """离线安装包对应的安装命令（在目标主机上以 root 运行）。"""
+    q = shlex.quote(path)
+    low = path.lower()
+    if low.endswith(".deb"):
+        return f"apt-get install -y {q} || dpkg -i {q}"
+    if low.endswith(".rpm"):
+        return f"rpm -Uvh {q} || dnf install -y {q}"
+    if low.endswith((".tar.gz", ".tgz", ".tar.xz")):
+        flag = "xJf" if low.endswith(".tar.xz") else "xzf"
+        return (f"d=$(mktemp -d); tar {flag} {q} -C \"$d\"; "
+                "cd \"$d\"/*; "
+                "if [ -x ./configure ]; then ./configure && make && make install; "
+                "else make && make install; fi")
+    return f"dpkg -i {q} || rpm -Uvh {q}"
+
+
+async def _tmux_install_script(p: Page, s: dict, skind: str, script: str,
+                               timeout: int) -> dict:
+    """在普通 shell 里跑安装脚本。Windows 走 WSL（不装原生 tmux）。"""
+    cmd = _tmux_host_cmd(skind, script)
+    return await _exec(p, s, cmd, timeout, sudo=False, tag=None)
+
+
+@mcp.tool(annotations=READ)
+async def tmux_status(session: str | None = None,
+                      session_tag: str | None = None) -> str:
+    """Show this tab's tmux hosting state: session name, control window, and every pane
+    with its state (control / idle / busy), foreground command, idle time and last exit
+    code. Use it to see whether a timed-out task is still running and whether the pane
+    pool converged (no leaked panes). A plain tab reports that it has no tmux state.
+    `session_tag` is required so another tag's tab cannot be inspected."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_status")
+    async with Page() as p:
+        s = await _resolve(p, session, tag=tag)
+        tm = _read_tmux(s["id"])
+        if tm is None:
+            data = await p.call("read", s["id"])
+            if _tmux_status_line(data):
+                return (f"[{s['name']}] tab 在一个不由本服务器管理的 tmux client 里；"
+                        "没有可报告的 pane 池。")
+            return f"[{s['name']}] plain 模式：该 tab 没有 tmux 承载。"
+        try:
+            tm = await _tmux_ensure_attached(p, s, tm)
+            windows, panes = await _tmux_live(p, s, tm)
+            active = _tmux_active_window(await p.call("read", s["id"]))
+        except Exception as e:
+            return f"[{s['name']}] tmux 状态无法读取：{e}"
+    lines = [f"[{s['name']}] tmux={tm.get('version') or '?'} session={tm['session']} "
+             f"control={tm.get('control_window')} (index {tm.get('control_index')}) "
+             f"active={active or '?'}"]
+    for w in windows:
+        kind = w.get("kind") or "other"
+        lines.append(f"  window {w['id']} #{w['index']} {w['name']} ({kind})")
+    if not panes:
+        lines.append("  (no panes)")
+    for x in panes:
+        idle = (f"{int(time.time() - x['since'])}s"
+                if x["state"] == "idle" and x["since"] else "-")
+        copy_mode = "yes" if x["mode"] == "1" else "no"
+        bits = [f"  pane {x['id']} win={x['window']} state={x['state'] or 'foreign'}",
+                f"cmd={x['cmd'] or '?'}", f"copy-mode={copy_mode}"]
+        if idle != "-":
+            bits.append(f"idle={idle}")
+        if x.get("task"):
+            bits.append(f"task={x['task']}")
+        lines.append(" ".join(bits))
+    return "\n".join(lines)
+
+
+@mcp.tool(annotations=EXEC)
+async def tmux_reclaim(session: str | None = None,
+                       session_tag: str | None = None,
+                       close_session: bool = False) -> str:
+    """Reclaim idle task panes now: kill panes idle longer than TERMIUS_TMUX_IDLE_TTL
+    and surplus idle panes above 4 per window. Busy panes, panes in copy-mode and panes
+    a human opened are never killed. `close_session=true` also kills the tmux session
+    when nothing is running (and no foreign pane remains)."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_reclaim")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, strict=True, tag=tag)
+            tm = _read_tmux(s["id"])
+            if tm is None:
+                return f"[{s['name']}] plain 模式：没有可回收的 tmux pane。"
+            tm = await _tmux_ensure_attached(p, s, tm)
+            rec = await _tmux_cleanup(p, s, tm, kill_session=close_session)
+    if rec.get("error"):
+        return f"[{s['name']}] tmux 回收失败：{rec['error']}"
+    killed = ", ".join(rec["killed"]) or "none"
+    busy = ", ".join(rec["busy"]) or "none"
+    text = f"[{s['name']}] reclaimed {len(rec['killed'])} pane(s): {killed}; busy left: {busy}"
+    if rec["foreign"]:
+        text += "; foreign panes left: " + ", ".join(rec["foreign"])
+    if close_session:
+        text += "; session killed" if rec["session_killed"] else \
+            "; session kept (busy or foreign panes remain)"
+    return text
+
+
+@mcp.tool(annotations=EXEC)
+async def install_tmux(host: str | None = None, session: str | None = None,
+                       package_path: str | None = None,
+                       package_url: str | None = None,
+                       session_tag: str | None = None,
+                       timeout: int = 300) -> str:
+    """Install tmux on a host or a local tab -- ONLY when the human has agreed first.
+    This tool never installs by itself without being called.
+
+    Default is the non-interactive awslabs script
+    (bash <(curl -s https://raw.githubusercontent.com/awslabs/cli-agent-orchestrator/
+    main/tmux-install.sh)); it needs tmux >= 3.3, uses sudo apt-get/yum/dnf/brew and
+    falls back to a source build. The saved Termius password is used for `sudo`; without
+    a saved password or with passwordless sudo unavailable the failure is reported, not
+    hidden. On Windows the install runs inside WSL, never natively.
+    Offline: pass `package_path` (a local .deb/.rpm/.tar.gz) or `package_url` (fetched on
+    the host), and it is uploaded/installed instead of using the script.
+    Target: `host=` a saved host, or `session=` a claimed tab; with a tag and neither,
+    this tag's idle tab is used. After a successful install tmux is probed again, the
+    session is created/attached, and the tab continues in tmux mode without a reconnect."""
+    _one_line(package_path, "package_path")
+    _one_line(package_url, "package_url")
+    if package_path and package_url:
+        raise ValueError("pass at most one of package_path= / package_url=")
+    tag = _sanitize_session_tag(session_tag)
+    if session is not None and not tag:
+        raise RuntimeError("install_tmux 的 session= 需要 session_tag。")
+    if host is None and session is None and not tag:
+        raise ValueError("pass host=, session=, or session_tag=")
+    timeout = max(60, min(int(timeout), 600))
+    temp = host is not None and not tag
+    created_claim: str | None = None
+    temp_tab: dict | None = None
+    result = ""
+    try:
+        async with _tag_lock(tag):
+            r = None
+            if host is not None:
+                r = await _connect_tab(host, probe=False, tag=tag, temp=temp, ready=True)
+                s = r["s"]
+                if not s["connected"]:
+                    raise RuntimeError(f"tab {s['id'][:8]} opened but never connected: "
+                                       + (r.get("trouble") or "read_terminal to see why"))
+                if temp:
+                    temp_tab = s
+                elif r.get("new_claim"):
+                    created_claim = s["id"]
+            async with Page() as p:
+                if host is None:
+                    if session is not None:
+                        s = await _resolve(p, session, strict=True, tag=tag)
+                    else:
+                        sessions = await p.call("sessions")
+                        s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
+                        if s is None:
+                            s = await _open_tagged_local(p, tag)
+                    _require_claim(s, tag)
+                tm = _read_tmux(s["id"])
+                if tm:
+                    result = (f"[{s['name']}] 已经是 tmux 模式（"
+                              f"{tm.get('version') or '?'}），没有重复安装。")
+                else:
+                    data = await p.call("read", s["id"])
+                    if _tmux_status_line(data):
+                        result = (f"[{s['name']}] tab 已在一个不由本服务器管理的 tmux "
+                                  "client 里；没有安装，也没有接管。")
+                    else:
+                        shell = await _ensure_shell(p, s)
+                        probe = await _tmux_plain_run(p, s, shell, _tmux_probe_script(),
+                                                      TMUX_PROBE_TIMEOUT)
+                        info = _tmux_parse_probe(probe["body"])
+                        if info and info["version"]:
+                            attach = await _tmux_after_connect(p, s, tag, temp=temp)
+                            result = (f"[{s['name']}] tmux {info['version']} 已经存在，"
+                                      "没有重复安装。" + _tmux_note(attach))
+                        else:
+                            result = await _install_tmux_now(
+                                p, s, shell, tag, temp, package_path, package_url,
+                                timeout)
+    finally:
+        if temp_tab is not None:
+            async with Page() as p:
+                note = await _close_temp(p, temp_tab)
+            if note:
+                result += "\n" + note
+        if created_claim:
+            with _claims_mutex():
+                if _mine(_read_claim(created_claim), tag):
+                    _claim_path(created_claim).unlink(missing_ok=True)
+    return result
+
+
+async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
+                            temp: bool, package_path: str | None,
+                            package_url: str | None, timeout: int) -> str:
+    """真正的安装步骤。失败必须把原因说清楚，不能假装成功。"""
+    skind = shell.get("kind") or "posix"
+    if skind in ("powershell", "cmd"):
+        return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
+                                          timeout, where="WSL")
+    if skind == "fish":
+        # fish 标签不能用 _exec(sudo=True)。走与 WSL 相同的 NOPASSWD 路径：
+        # 脚本经 sh -c 执行，tmux 自己也支持 fish 作为控制窗 shell。
+        return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
+                                          timeout, where="当前 fish shell")
+    cleanup: list[str] = []
+    try:
+        if package_path:
+            src = Path(package_path)
+            if not src.is_file():
+                raise ValueError(f"package_path is not a file: {package_path}")
+            suffix = "".join(src.suffixes) or ".bin"
+            remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
+            if (s.get("protocol") or "").lower() == "ssh":
+                size = src.stat().st_size
+                got = await _sftp_call(
+                    p, s, "sftpPut", (str(src.resolve()), remote, None, size, timeout),
+                    timeout, "uploading the tmux package")
+                if got.get("size") != size:
+                    raise RuntimeError("安装包上传不完整；没有执行安装。")
+            else:
+                remote = str(src.resolve())
+            cleanup.append(remote)
+            install = _tmux_package_install_cmd(remote)
+        elif package_url:
+            suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(package_url).suffix) or ".bin"
+            remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
+            got = await _exec(p, s, f"curl -fsSL -o {shlex.quote(remote)} "
+                                    f"{shlex.quote(package_url)}", timeout, tag=tag)
+            if got["status"] != "done" or got["rc"] != 0:
+                raise RuntimeError("下载安装包失败："
+                                   + (" / ".join(got["body"][-2:]) or "no output"))
+            cleanup.append(remote)
+            install = _tmux_package_install_cmd(remote)
+        else:
+            url = ("https://raw.githubusercontent.com/awslabs/cli-agent-orchestrator/"
+                   "main/tmux-install.sh")
+            install = f"bash -c 'bash <(curl -s {url})'"
+        async with _tab_lock(s):
+            pre = await _exec(p, s, "command -v curl >/dev/null 2>&1 || "
+                                   "command -v wget >/dev/null 2>&1", 15, tag=tag)
+            if pre["rc"] != 0:
+                raise RuntimeError("主机上没有 curl / wget，无法下载安装脚本；"
+                                   "请改用 package_path 离线安装包。")
+            try:
+                out = await _exec(p, s, install, timeout, sudo=True, tag=tag)
+            except SudoRefused as e:
+                raise RuntimeError(
+                    f"安装需要 sudo，但无法用 Termius 保存的密码授权：{e}。"
+                    "没有安装；请让用户配置 NOPASSWD 或人工执行安装。") from e
+            if out["status"] != "done" or out["rc"] != 0:
+                tail = " / ".join(out["body"][-5:]) or "(no output)"
+                reason = {
+                    100: "没有 sudo 权限或 sudo 被拒绝",
+                    127: "安装器/发行版命令不存在",
+                }.get(out["rc"], "安装器返回失败")
+                raise RuntimeError(f"tmux 安装失败（{reason}，exit={out['rc']}）：{tail}")
+        probe = await _tmux_plain_run(p, s, shell, _tmux_probe_script(),
+                                      TMUX_PROBE_TIMEOUT)
+        info = _tmux_parse_probe(probe["body"])
+        if not info or not info["version"]:
+            raise RuntimeError("安装命令返回成功，但重新探测仍然找不到 tmux；"
+                               "没有把它当成已安装，也没有进入 tmux 模式。")
+        ver = info["version"]
+        if temp:
+            return f"[{s['name']}] tmux {ver} 安装完成；临时 tab 随后关闭。"
+        attach = await _tmux_after_connect(p, s, tag, temp=temp)
+        note = _tmux_note(attach)
+        return f"[{s['name']}] tmux {ver} 安装完成，重新探测成功。{note}"
+    finally:
+        for path in cleanup:
+            with contextlib.suppress(Exception):
+                await _exec(p, s, f"rm -f {shlex.quote(path)}", 20, tag=tag)
+
+
+async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str | None,
+                               package_url: str | None, timeout: int,
+                               where: str) -> str:
+    """没有 Termius sudo 预授权的目标（WSL、fish 标签）：要求 sudo 免密。
+    Windows 只装进 WSL，不装原生 tmux。"""
+    if package_path:
+        src = Path(package_path)
+        if not src.is_file():
+            raise ValueError(f"package_path is not a file: {package_path}")
+        path = _wsl_path(src) if skind in ("powershell", "cmd") else str(src.resolve())
+        install = _tmux_package_install_cmd(path)
+    elif package_url:
+        suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(package_url).suffix) or ".bin"
+        remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
+        install = (f"curl -fsSL -o {shlex.quote(remote)} "
+                   f"{shlex.quote(package_url)} && "
+                   + _tmux_package_install_cmd(remote))
+    else:
+        url = ("https://raw.githubusercontent.com/awslabs/cli-agent-orchestrator/"
+               "main/tmux-install.sh")
+        install = f"bash -c 'bash <(curl -s {url})'"
+    # 安装步骤统一以 root 运行（要求 NOPASSWD）；否则脚本内部再 sudo
+    # 会在这里非交互地卡住。
+    script = ("sudo -n true || { echo KCSUDOFAIL; exit 1; }; "
+              "sudo -n -- sh -c " + shlex.quote(install))
+    out = await _tmux_install_script(p, s, skind, script, timeout)
+    body = "\n".join(out["body"])
+    if "KCSUDOFAIL" in body:
+        raise RuntimeError(f"{where} 里的 sudo 需要密码，安装器无法非交互运行；"
+                           "没有安装。请配置 NOPASSWD 后重试。")
+    if out["status"] != "done" or out["rc"] != 0:
+        raise RuntimeError(f"{where} 里安装 tmux 失败（exit="
+                           f"{out['rc']}）：" + (" / ".join(out["body"][-5:])
+                                                 or "no output"))
+    probe = await _tmux_plain_run(p, s,
+                                  {"kind": skind, "family": skind, "version": "local"},
+                                  _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
+    info = _tmux_parse_probe(probe["body"])
+    if not info or not info["version"]:
+        raise RuntimeError(f"{where} 安装命令返回成功，但重新探测仍找不到 tmux。")
+    attach = await _tmux_after_connect(p, s, None, temp=False)
+    return (f"[{s['name']}] {where} 里 tmux {info['version']} 安装完成。"
+            + _tmux_note(attach))
 
 
 if __name__ == "__main__":
