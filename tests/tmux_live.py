@@ -215,11 +215,24 @@ async def main() -> int:
     print("session:", ctl["session"], "control index:", ctl["control_index"])
 
     # 2) 四个任务并发 → 2×2
-    results = await asyncio.gather(*[
-        server.run_command(f"sleep 8; echo TASK{i}_DONE", session=TAB[:8],
-                           timeout=30, session_tag=TAG)
-        for i in range(1, 5)
-    ])
+    tasks = [asyncio.create_task(server.run_command(
+        f"sleep 15; echo TASK{i}_DONE", session=TAB[:8], timeout=40, session_tag=TAG))
+        for i in range(1, 5)]
+
+    def sleeping_panes() -> int:
+        n = 0
+        for p in pane_list():
+            if p["name"] != "task":
+                continue
+            cmd = inner("display-message", "-p", "-t", p["pane"],
+                        "#{pane_current_command}").strip()
+            n += cmd == "sleep"
+        return n
+
+    await wait_for(lambda: sleeping_panes() == 4, timeout=25,
+                   what="four task panes running at the same time")
+    print("concurrent running sleeps:", sleeping_panes())
+    results = await asyncio.gather(*tasks)
     for i, out in enumerate(results, 1):
         print(f"task {i}:", out.splitlines()[0])
         assert f"TASK{i}_DONE" in out and "exit=0" in out, out
@@ -235,11 +248,11 @@ async def main() -> int:
     # 2b) 四个任务都在跑时，第 5 个任务开新窗口
     async def fifth():
         await asyncio.sleep(0.8)
-        return await server.run_command("sleep 8; echo TASK5_DONE", session=TAB[:8],
-                                        timeout=30, session_tag=TAG)
+        return await server.run_command("sleep 15; echo TASK5_DONE", session=TAB[:8],
+                                        timeout=40, session_tag=TAG)
 
     five = await asyncio.gather(
-        *[server.run_command(f"sleep 8; echo AGAIN{i}", session=TAB[:8], timeout=30,
+        *[server.run_command(f"sleep 15; echo AGAIN{i}", session=TAB[:8], timeout=40,
                              session_tag=TAG) for i in range(1, 5)],
         fifth())
     assert "TASK5_DONE" in five[-1], five[-1]
