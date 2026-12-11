@@ -511,6 +511,7 @@ async def _tab_lock(s: dict, wait: float | None = None):
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (LOCK_WAIT if wait is None else wait)
+        delay = 0.01
         while True:
             if _try_lock(fd):
                 break
@@ -518,9 +519,30 @@ async def _tab_lock(s: dict, wait: float | None = None):
                 raise RuntimeError(f"session {s['name']} is busy with another input call "
                                    "(run_command / send_key / send_text); nothing was sent. "
                                    "Check with read_terminal and retry.")
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(delay)
+            delay = min(0.1, delay * 2)
         try:
             yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.asynccontextmanager
+async def _tab_lock_try(s: dict):
+    """非阻塞版 _tab_lock：拿不到就 yield False，让轮询器跳过这一轮。
+    轮询命令等的锁常常被分配/完成命令占着；排队后再执行一条已经过时的轮询只会
+    把后面的命令继续往后推。"""
+    LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", s["id"])
+    fd = os.open(LOCK_DIR / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if not _try_lock(fd):
+            yield False
+            return
+        try:
+            yield True
         finally:
             _unlock(fd)
     finally:
@@ -542,13 +564,15 @@ async def _tag_lock(tag: str):
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + LOCK_WAIT
+        delay = 0.01
         while True:
             if _try_lock(fd):
                 break
             if loop.time() >= deadline:
                 raise RuntimeError(f"session_tag {tag!r} is busy with another call; "
                                    "nothing was sent. Retry when it finishes.")
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(delay)
+            delay = min(0.1, delay * 2)
         try:
             yield
         finally:
@@ -3659,7 +3683,7 @@ async def send_key(key: str, session: str | None = None,
                     out = await _tmux_control(
                         p, s, tm,
                         f"tmux display-message -p -t {shlex.quote(target)} "
-                        "'#{pane_current_command}|#{pane_in_mode}'")
+                        "'#{pane_current_command}|#{pane_in_mode}'", readonly=True)
                     state = (out["body"][-1] if out["body"] else "").strip()
                     cmd, _, mode = state.partition("|")
                     note = f"\n(sent {key} to tmux pane {target})"
@@ -4564,12 +4588,23 @@ TMUX_PROBE_TIMEOUT = 12
 TMUX_SHELL_TIMEOUT = 8
 TMUX_SWITCH_WAIT = 2.5
 TMUX_ATTACH_WAIT = 12.0
-TMUX_POLL = float(os.environ.get("TERMIUS_TMUX_POLL", "0.35"))
+# 轮询从 TMUX_POLL_FAST 起指数退避，封顶 TMUX_POLL（tests/tmux_live.py 会把它调小）。
+# 短命令第一次判定只需一个很短的 sleep；长命令到封顶后也不再频繁占用控制窗。
+TMUX_POLL = float(os.environ.get("TERMIUS_TMUX_POLL", "0.5"))
+TMUX_POLL_FAST = float(os.environ.get("TERMIUS_TMUX_POLL_FAST", "0.04"))
+# 控制窗里“正文”与 Enter 之间的最小间隔；命令本身已经按顺序送达 CDP。
+TMUX_TYPE_GAP = float(os.environ.get("TERMIUS_TMUX_TYPE_GAP", "0.02"))
+# 控制命令的结束标记会先于提示符重绘出现；等一瞬间提示符，不算放松安全判据。
+TMUX_PROMPT_WAIT = 0.5
 # 空闲 pane 保留多久再回收；默认 10 分钟。
 TMUX_IDLE_TTL = float(os.environ.get("TERMIUS_TMUX_IDLE_TTL", "600"))
 TMUX_RECLAIM_EVERY = 30.0
 # pane 前台是这些命令时，才算“空闲、可以接新任务”。
 TMUX_SHELLS = {"bash", "zsh", "sh", "fish", "dash", "ksh", "mksh", "ash", "busybox"}
+
+
+def _tmux_next_poll(delay: float) -> float:
+    return min(TMUX_POLL, max(TMUX_POLL_FAST, delay * 2))
 
 
 def _tmux_enabled() -> bool:
@@ -4628,6 +4663,21 @@ def _tmux_parse_prefix(body: list[str]) -> str | None:
         if m:
             return m.group(1)
     return None
+
+
+def _tmux_section(lines: list[str], start: str, end: str | None = None) -> list[str]:
+    """取 printf 分隔的段落（KCPREFIX / KCWINDOWS 之间的内容）。"""
+    out, on = [], False
+    for ln in lines or []:
+        text = ANSI.sub("", ln).strip()
+        if text == start:
+            on = True
+            continue
+        if end is not None and text == end:
+            break
+        if on and text:
+            out.append(text)
+    return out
 
 
 def _tmux_parse_probe(lines: list[str]) -> dict | None:
@@ -4855,9 +4905,13 @@ def _tmux_extract(lines: list[str], start_mark: str,
 
 def _tmux_wrap(command: str, mark: str) -> tuple[str, str]:
     """发送进 pane 的一行：开始标记 + 带 kcrc 结束标记的命令。
-    完成判据只看结束标记，不看提示符（坑 B）。"""
+    完成判据只看结束标记，不看提示符（坑 B）。kcrc 打印完再置一个 @agent_done
+    提示，供共享 poller 用一条 list-panes 轮询；它只是提示，真正的完成仍由
+    capture-pane 里的 kcrc 标记确认。"""
     start = f"KCS-{mark}"
-    return start, f"printf '\\n{start}\\n'; " + _with_rc_posix(command, mark)
+    return start, (f"printf '\\n{start}\\n'; " + _with_rc_posix(command, mark)
+                   + '; tmux set-option -p -t "$TMUX_PANE" @agent_done 1 '
+                     "2>/dev/null")
 
 
 def _tmux_scrollback_capture(extra: int = 0) -> str:
@@ -4865,45 +4919,90 @@ def _tmux_scrollback_capture(extra: int = 0) -> str:
     return f"-S -{400 + extra}"
 
 
+async def _tmux_run_marked(p: Page, s: dict, command: str, timeout: int) -> dict:
+    """tmux 初始化专用：先做和 _run_locked 一样的“提示符 + 画面稳定”检查，完成判据
+    改用「开始标记 + kcrc 结束标记」，不再等命令行回显逐帧稳定。初始化命令的输出
+    解析都自带 KCPREFIX/KCWINDOWS 之类的段落标记，不依赖回显后的行号。"""
+    before = await p.call("read", s["id"])
+    if not _at_prompt(before):
+        raise RuntimeError("cursor is not at a shell prompt (a command is still running "
+                           "in this tab, or text is already typed); nothing was sent.")
+    await asyncio.sleep(SETTLE)
+    again = await p.call("read", s["id"])
+    if again["lines"] != before["lines"] \
+            or again["cursor_row"] != before["cursor_row"] or not _at_prompt(again):
+        raise RuntimeError("the screen is still changing, so something is still running "
+                           "in this tab; nothing was sent.")
+    mark = _rc_mark()
+    start = f"KCS-{mark}"
+    wrapped = f"printf '\\n{start}\\n'; " + _with_rc_posix(command, mark)
+    await p.call("input", s["id"], wrapped)
+    await asyncio.sleep(TMUX_TYPE_GAP)
+    await p.call("input", s["id"], "\r")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    delay = TMUX_POLL_FAST
+    while loop.time() < deadline:
+        await asyncio.sleep(delay)
+        data = await p.call("read", s["id"])
+        got = _tmux_extract(_clean(data["lines"]), start, _rc_re(mark))
+        if got is not None:
+            body, rc = got
+            return {"status": "done", "rc": rc, "body": body}
+        delay = _tmux_next_poll(delay)
+    return {"status": "timeout", "rc": None, "body": []}
+
+
 async def _tmux_plain_run(p: Page, s: dict, shell: dict, script: str,
                           timeout: int) -> dict:
-    """在 tab 自己的 shell 里跑一段 POSIX 脚本（Windows 上经 WSL）。"""
-    return await _run_one(p, s, _tmux_host_cmd(shell.get("kind") or "posix", script),
-                          timeout, shell=shell)
+    """在 tab 自己的 shell 里跑一段 POSIX 脚本（Windows 上经 WSL）。
+    POSIX tab 用 marker 判完成（快）；其他 shell 走原来的通用路径。"""
+    kind = shell.get("kind") or "posix"
+    cmd = _tmux_host_cmd(kind, script)
+    if kind == "posix":
+        return await _tmux_run_marked(p, s, cmd, timeout)
+    return await _run_one(p, s, cmd, timeout, shell=shell)
 
 
 async def _tmux_pick_session(p: Page, s: dict, shell: dict, tag: str | None,
                              temp: bool, preferred: str | None = None
                              ) -> tuple[str, bool, str]:
-    """(会话名, 已存在, owner)。默认 agent；被别的身份占着时换 agent-<tag>。"""
+    """(会话名, 已存在, owner)。默认 agent；被别的身份占着时换 agent-<tag>。
+    所有候选放在一条普通 shell 命令里检查，避免每个被占用的候选各付一次
+    SETTLE + 轮询（实测每个约 0.8s）。"""
     owner = _tmux_owner(tag, temp)
     candidates = _tmux_session_candidates(tag, temp, preferred)
-    for sess in candidates:
-        q = shlex.quote(sess)
-        script = (f"tmux has-session -t {q} 2>/dev/null && "
-                  f"tmux display-message -p -t {q} '#{{@agent_owner}}' "
-                  "|| echo KCNOSESSION")
-        out = await _tmux_plain_run(p, s, shell, script, TMUX_SHELL_TIMEOUT)
-        text = [ANSI.sub("", ln).strip() for ln in out["body"] if ln.strip()]
-        if any("KCNOSESSION" in ln for ln in text):
-            return sess, False, owner
-        who = text[-1] if text else ""
-        if who == owner:
-            return sess, True, owner
+    qowner = shlex.quote(owner)
+    names = " ".join(shlex.quote(c) for c in candidates)
+    last = shlex.quote(candidates[-1])
+    script = (
+        f"sel=''; ex=0; for s in {names}; do "
+        "if tmux has-session -t \"$s\" 2>/dev/null; then "
+        "who=$(tmux display-message -p -t \"$s\" '#{@agent_owner}' 2>/dev/null) "
+        "|| who=KCNOSESSION; "
+        "if [ \"$who\" = KCNOSESSION ]; then sel=$s; ex=0; break; fi; "
+        f"if [ \"$who\" = {qowner} ]; then sel=$s; ex=1; break; fi; "
+        "else sel=$s; ex=0; break; fi; done; "
+        f"[ -n \"$sel\" ] || {{ sel={last}; ex=0; }}; "
+        "printf 'KCSESS|%s|%s\\n' \"$sel\" \"$ex\"")
+    out = await _tmux_plain_run(p, s, shell, script, TMUX_SHELL_TIMEOUT)
+    text = [ANSI.sub("", ln).strip() for ln in out["body"]]
+    for ln in reversed(text):
+        if ln.startswith("KCSESS|"):
+            parts = ln.split("|")
+            if len(parts) >= 3:
+                return parts[1], parts[2] == "1", owner
     return candidates[-1], False, owner
 
 
 async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
                           owner: str, exists: bool) -> dict:
-    """建/复用会话，设置状态栏标记和窗口选项，返回控制窗信息。"""
+    """建/复用会话，设置状态栏标记和窗口选项，返回控制窗信息。
+
+    建会话、9 条 set-option、prefix、控制窗窗口选项和 pane 标记合并成一条普通 shell
+    命令：旧实现每条各付一次 SETTLE + 轮询，实测 13 条串行要 6~8 秒，是
+    open_local_tab 慢的主因。"""
     q = shlex.quote(sess)
-    if not exists:
-        out = await _tmux_plain_run(
-            p, s, shell,
-            f"tmux new-session -d -s {q} -n {TMUX_CONTROL_NAME}", TMUX_SHELL_TIMEOUT)
-        if out["status"] != "done" or out["rc"] != 0:
-            raise RuntimeError(f"tmux 会话 {sess} 创建失败："
-                               + (" / ".join(out["body"][-2:]) or "no output"))
     options = [
         ("renumber-windows", "off"),
         ("status", "on"),
@@ -4915,57 +5014,50 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         ("@agent_owner", owner),
         ("@agent_owned", "1"),
     ]
-    for name, value in options:
-        out = await _tmux_plain_run(
-            p, s, shell,
-            f"tmux set-option -t {q} {shlex.quote(name)} {shlex.quote(value)}",
-            TMUX_SHELL_TIMEOUT)
-        if out["status"] != "done" or out["rc"] != 0:
-            if name in ("window-status-current-format", "status-left",
-                        "window-status-format", "@agent_owner"):
-                raise RuntimeError(f"tmux set-option {name} 失败："
-                                   + (" / ".join(out["body"][-2:]) or "no output"))
-    out = await _tmux_plain_run(p, s, shell, "tmux show-options -g prefix",
-                                TMUX_SHELL_TIMEOUT)
-    prefix = _tmux_parse_prefix(out["body"])
+    critical = {"window-status-current-format", "status-left",
+                "window-status-format", "@agent_owner"}
+    fmt = "#{window_id}|#{window_index}|#{window_name}|#{@agent_window}"
+    parts = []
+    if not exists:
+        parts.append(f"tmux new-session -d -s {q} -n {TMUX_CONTROL_NAME} "
+                     "|| printf 'KCNEWFAIL\\n'")
+    parts += [
+        f"tmux set-option -t {q} {shlex.quote(name)} {shlex.quote(value)} "
+        f"|| printf 'KCFAIL:%s\\n' {shlex.quote(name)}"
+        for name, value in options]
+    parts += [
+        "printf '\\nKCPREFIX\\n'; tmux show-options -g prefix",
+        "wid=$(tmux list-windows -t " + q + " -F '#{window_id}|#{window_name}' "
+        "2>/dev/null | awk -F'|' '$2==\"control\"{print $1; exit}'); "
+        "[ -n \"$wid\" ] || wid=$(tmux new-window -t " + q + " -n control "
+        "-P -F '#{window_id}'); "
+        "[ -n \"$wid\" ] || printf 'KCNOWIN\\n'; "
+        "tmux set-option -w -t \"$wid\" automatic-rename off 2>/dev/null; "
+        "tmux set-option -w -t \"$wid\" @agent_window control 2>/dev/null; "
+        "p=$(tmux list-panes -t \"$wid\" -F '#{pane_id}' 2>/dev/null | head -1); "
+        "[ -n \"$p\" ] && tmux set-option -p -t \"$p\" @agent_state control "
+        "2>/dev/null; "
+        f"printf '\\nKCWINDOWS\\n'; tmux list-windows -t {q} -F '{fmt}'; true",
+    ]
+    out = await _tmux_plain_run(p, s, shell, "; ".join(parts), TMUX_SHELL_TIMEOUT)
+    body = [ANSI.sub("", ln).strip() for ln in out["body"]]
+    if any(ln == "KCNOWIN" for ln in body):
+        raise RuntimeError("tmux 控制窗创建失败："
+                           + (" / ".join(body[-2:]) or "no output"))
+    failed = {ln.split(":", 1)[1] for ln in body if ln.startswith("KCFAIL:")}
+    bad = sorted(failed & critical)
+    if bad:
+        raise RuntimeError(f"tmux set-option {bad[0]} 失败："
+                           + (" / ".join(body[-2:]) or "no output"))
+    prefix = _tmux_parse_prefix(_tmux_section(body, "KCPREFIX", "KCWINDOWS"))
     if not prefix or _tmux_key_bytes(prefix) is None:
         raise RuntimeError("读不到可用的 tmux prefix（tmux show-options -g prefix）；"
                            "无法安全地切回控制窗，因此不进入 tmux 模式。")
-    fmt = "#{window_id}|#{window_index}|#{window_name}|#{@agent_window}"
-    out = await _tmux_plain_run(
-        p, s, shell,
-        f"tmux list-windows -t {q} -F '{fmt}'", TMUX_SHELL_TIMEOUT)
-    windows = _tmux_parse_windows(out["body"])
+    windows = _tmux_parse_windows(_tmux_section(body, "KCWINDOWS"))
     control = next((w for w in windows if w["name"] == TMUX_CONTROL_NAME), None)
     if control is None:
-        out = await _tmux_plain_run(
-            p, s, shell,
-            f"tmux new-window -t {q} -n {TMUX_CONTROL_NAME} -P -F '#{{window_id}}'",
-            TMUX_SHELL_TIMEOUT)
-        if out["status"] != "done" or out["rc"] != 0 or not out["body"]:
-            raise RuntimeError("tmux 控制窗创建失败："
-                               + (" / ".join(out["body"][-2:]) or "no output"))
-        out = await _tmux_plain_run(
-            p, s, shell, f"tmux list-windows -t {q} -F '{fmt}'", TMUX_SHELL_TIMEOUT)
-        windows = _tmux_parse_windows(out["body"])
-        control = next((w for w in windows if w["name"] == TMUX_CONTROL_NAME), None)
-    if control is None:
-        raise RuntimeError("tmux 会话里找不到控制窗；不进入 tmux 模式。")
-    wid = shlex.quote(control["id"])
-    for name, value in (("automatic-rename", "off"), ("@agent_window", "control")):
-        await _tmux_plain_run(
-            p, s, shell,
-            f"tmux set-option -w -t {wid} {shlex.quote(name)} {shlex.quote(value)}",
-            TMUX_SHELL_TIMEOUT)
-    out = await _tmux_plain_run(p, s, shell,
-                                f"tmux list-panes -t {wid} -F '#{{pane_id}}'",
-                                TMUX_SHELL_TIMEOUT)
-    panes = [ANSI.sub("", ln).strip() for ln in out["body"] if ln.strip()]
-    if panes:
-        await _tmux_plain_run(
-            p, s, shell,
-            f"tmux set-option -p -t {shlex.quote(panes[0])} @agent_state control",
-            TMUX_SHELL_TIMEOUT)
+        raise RuntimeError("tmux 会话里找不到控制窗；不进入 tmux 模式。"
+                           + (" " + " / ".join(body[-2:]) if body else ""))
     return {"session": sess, "owner": owner, "prefix": prefix,
             "control_name": TMUX_CONTROL_NAME, "control_window": control["id"],
             "control_index": int(control["index"] or 0),
@@ -4986,15 +5078,19 @@ async def _tmux_attach(p: Page, s: dict, shell: dict, tm: dict) -> bool:
     else:
         cmd = f"env TMUX= tmux attach -t {sess}"
     await p.call("input", s["id"], cmd)
-    await asyncio.sleep(0.15)
+    await asyncio.sleep(TMUX_TYPE_GAP)
     await p.call("input", s["id"], "\r")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TMUX_ATTACH_WAIT
+    delay = TMUX_POLL_FAST
     while loop.time() < deadline:
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(delay)
         data = await p.call("read", s["id"])
-        if _tmux_status_line(data):
+        # 状态栏会先于控制窗提示符出现；两者都就绪才算 attach 完成，否则第一条
+        # 控制命令会在“提示符还没画出来”的瞬间被安全判据拒绝。
+        if _tmux_status_line(data) and _at_prompt(data):
             return True
+        delay = _tmux_next_poll(delay)
     return False
 
 
@@ -5116,11 +5212,13 @@ async def _tmux_command_mode(p: Page, s: dict, tm: dict, command: str) -> None:
     await p.call("input", s["id"], "\r")
 
 
-async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> None:
-    """无条件切回控制窗并读屏确认。确认不了就报错；绝不把命令盲打进当前 pane。"""
+async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> dict:
+    """无条件切回控制窗并读屏确认。确认不了就报错；绝不把命令盲打进当前 pane。
+    返回最后一次读屏结果：调用方可以直接用它做“活动窗 + 提示符”判定，省掉一次
+    CDP 读（正常路径只读一次）。"""
     data = await p.call("read", s["id"])
     if _tmux_active_window(data) == tm.get("control_name"):
-        return
+        return data
     if not _tmux_status_line(data):
         raise RuntimeError("tab 已不在 tmux 界面里（状态栏标记消失）；没有键入任何东西。")
     loop = asyncio.get_running_loop()
@@ -5131,76 +5229,106 @@ async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> None:
         if not prefix:
             raise RuntimeError("tmux prefix 无法解析；没有键入任何东西。")
         await p.call("input", s["id"], prefix)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(TMUX_TYPE_GAP)
         await p.call("input", s["id"], str(index))
     else:
         await _tmux_command_mode(
             p, s, tm, f"select-window -t {tm['session']}:{tm['control_name']}")
     deadline = loop.time() + TMUX_SWITCH_WAIT
+    delay = TMUX_POLL_FAST
     while loop.time() < deadline:
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(delay)
         data = await p.call("read", s["id"])
         if _tmux_active_window(data) == tm.get("control_name"):
-            return
+            return data
+        delay = _tmux_next_poll(delay)
     if used_index:
         # 序号可能过期（renumber 被外部改过）：走 tmux 命令行重新选一次。
         await _tmux_command_mode(
             p, s, tm, f"select-window -t {tm['session']}:{tm['control_name']}")
         deadline = loop.time() + TMUX_SWITCH_WAIT
+        delay = TMUX_POLL_FAST
         while loop.time() < deadline:
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(delay)
             data = await p.call("read", s["id"])
             if _tmux_active_window(data) == tm.get("control_name"):
-                return
+                return data
+            delay = _tmux_next_poll(delay)
     seen = _tmux_active_window(data) or "unknown"
     raise RuntimeError(f"无法确认已切回控制窗（状态栏当前显示 {seen!r}）；"
                        "没有向任何 pane 键入命令。请人工确认 tab 后重试。")
 
 
 async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
-                               timeout: int = TMUX_SHELL_TIMEOUT) -> dict:
+                               timeout: int = TMUX_SHELL_TIMEOUT,
+                               readonly: bool = False) -> dict:
     """在控制窗里跑一条 tmux 命令。调用方必须已持有 tab 锁。
+
+    readonly=True 只用于 capture-pane / display-message / list-*：仍然确认“当前活动窗
+    就是控制窗、控制窗在提示符上”，但不付 SETTLE 双读——这些命令不改任何状态，控制窗
+    的画面变化（状态栏、任务 pane 的活动标记）不影响它们。写命令保持原来的三项检查，
+    判据不满足就报错、绝不键入。
 
     用「开始标记 + kcrc 结束标记」从整屏提取输出，不靠提示符、也不靠 echo 行号：
     换行/滚动/状态栏都不会影响完成判据（坑 B）。"""
-    await _tmux_enter_control(p, s, tm)
-    data = await p.call("read", s["id"])
+    data = await _tmux_enter_control(p, s, tm)
     if _tmux_active_window(data) != tm.get("control_name"):
         raise RuntimeError("控制窗确认失败；没有键入。")
     if not _at_prompt(data):
-        raise RuntimeError("控制窗当前不在 shell 提示符上（有程序在里面运行？）；"
-                           "没有键入。任务 pane 不受影响。")
-    await asyncio.sleep(SETTLE)
-    again = await p.call("read", s["id"])
-    # 状态栏可能因任务 pane 的活动标记而变，比较时先去掉它。
-    if _tmux_strip(_clean(again["lines"])) != _tmux_strip(_clean(data["lines"])) \
-            or again["cursor_row"] != data["cursor_row"] or not _at_prompt(again):
-        raise RuntimeError("控制窗画面仍在变化；没有键入。")
+        # 上一条控制命令的结束标记可能先于提示符重绘被读到。等提示符出现；
+        # 真有程序占着控制窗时，等到超时仍然拒绝键入。
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TMUX_PROMPT_WAIT
+        delay = TMUX_POLL_FAST
+        while not _at_prompt(data):
+            if loop.time() >= deadline:
+                raise RuntimeError("控制窗当前不在 shell 提示符上（有程序在里面运行？）；"
+                                   "没有键入。任务 pane 不受影响。")
+            await asyncio.sleep(delay)
+            delay = _tmux_next_poll(delay)
+            data = await p.call("read", s["id"])
+            if _tmux_active_window(data) != tm.get("control_name"):
+                data = await _tmux_enter_control(p, s, tm)
+                if _tmux_active_window(data) != tm.get("control_name"):
+                    raise RuntimeError("控制窗确认失败；没有键入。")
+    if not readonly:
+        await asyncio.sleep(SETTLE)
+        again = await p.call("read", s["id"])
+        # 状态栏可能因任务 pane 的活动标记而变，比较时先去掉它。
+        if _tmux_active_window(again) != tm.get("control_name") \
+                or _tmux_strip(_clean(again["lines"])) \
+                != _tmux_strip(_clean(data["lines"])) \
+                or again["cursor_row"] != data["cursor_row"] or not _at_prompt(again):
+            raise RuntimeError("控制窗画面仍在变化；没有键入。")
     mark = _rc_mark()
     start = f"KCS-{mark}"
     wrapped = f"printf '\\n{start}\\n'; " + _with_rc_posix(script, mark)
     await p.call("input", s["id"], wrapped)
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(TMUX_TYPE_GAP)
     await p.call("input", s["id"], "\r")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
+    delay = TMUX_POLL_FAST
     while loop.time() < deadline:
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(delay)
         data = await p.call("read", s["id"])
         got = _tmux_extract(_clean(data["lines"]), start, _rc_re(mark))
         if got is not None:
             body, rc = got
             return {"status": "done", "rc": rc, "body": _tmux_strip(body)}
+        delay = _tmux_next_poll(delay)
     raise RuntimeError(f"tmux 控制命令未完成（{timeout}s 内没等到结束标记）；"
                        "没有继续键入。用 read_terminal / tmux_status 查看控制窗。")
 
 
 async def _tmux_control(p: Page, s: dict, tm: dict, script: str,
-                        timeout: int = TMUX_SHELL_TIMEOUT) -> dict:
+                        timeout: int = TMUX_SHELL_TIMEOUT,
+                        readonly: bool = False) -> dict:
     """控制窗命令的公共入口：锁只在“往控制窗打字”这一小段持有。
     tmux 模式没有跨任务的长锁，等一会儿比直接失败更合适（并发任务会短时争用）。"""
     async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
-        return await _tmux_control_locked(p, s, tm, script, timeout)
+        return await _tmux_control_locked(p, s, tm, script, timeout,
+                                          readonly=readonly)
 
 
 TMUX_WIN_FMT = ("#{window_id}|#{window_index}|#{window_name}|#{@agent_window}")
@@ -5215,7 +5343,7 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
     script = (f"tmux list-windows -t {q} -F '{TMUX_WIN_FMT}'; "
               "printf '\\nKCLIST\\n'; "
               f"tmux list-panes -s -t {q} -F '{TMUX_PANE_FMT}'")
-    out = await _tmux_control_locked(p, s, tm, script)
+    out = await _tmux_control_locked(p, s, tm, script, readonly=True)
     body = out["body"]
     cut = next((i for i, ln in enumerate(body) if ln.strip() == "KCLIST"), None)
     if cut is None:
@@ -5236,7 +5364,7 @@ async def _tmux_wait_pane_ready(p: Page, s: dict, tm: dict, pane: str,
     while loop.time() < deadline:
         out = await _tmux_control_locked(
             p, s, tm, f"tmux display-message -p -t {q} "
-                      "'#{pane_current_command}|#{pane_in_mode}'")
+                      "'#{pane_current_command}|#{pane_in_mode}'", readonly=True)
         line = (out["body"][-1] if out["body"] else "").strip()
         cmd, _, mode = line.partition("|")
         if cmd in TMUX_SHELLS and mode.strip() == "0":
@@ -5245,9 +5373,30 @@ async def _tmux_wait_pane_ready(p: Page, s: dict, tm: dict, pane: str,
     return False
 
 
-async def _tmux_alloc_locked(p: Page, s: dict, tm: dict) -> tuple[str, str]:
+def _tmux_busy_marks(expr: str, task_id: str, now: int) -> str:
+    # expr 是 pane id 的 shell 表达式（"$p" 或字面量）
+    return "; ".join([
+        f"tmux set-option -p -t {expr} @agent_state busy",
+        f"tmux set-option -p -t {expr} @agent_since {now}",
+        f"tmux set-option -p -t {expr} @agent_task {shlex.quote(task_id)}",
+        f"tmux set-option -p -t {expr} @agent_rc ''",
+        f"tmux set-option -p -t {expr} @agent_done ''",
+        f"tmux select-pane -t {expr} -T {shlex.quote('busy ' + task_id)}",
+    ])
+
+
+def _tmux_send_cmd(expr: str, send: str, fail: str = "KCSENDFAIL") -> str:
+    # 正文与 Enter 交给 tmux 顺序写进同一个 pty；失败时不再补发 Enter。
+    q = shlex.quote(send)
+    return (f"( tmux send-keys -t {expr} -l -- {q} && "
+            f"tmux send-keys -t {expr} Enter ) || printf '{fail}\\n'")
+
+
+async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
+                             send: str | None = None) -> tuple[str, str]:
     """分配 pane：空闲复用 → 左右 → 右侧上下 → 左侧上下 → 第 5 个开新窗口。
-    创建与“标记 busy”合并成一条控制窗命令，尽量缩短串行分配的时间。"""
+    创建、标记 busy 和（可选）把任务命令 send-keys 进 pane 合并成一条控制窗命令：
+    分配与下发之间不再有第二个 SETTLE 等待，也没有“已 busy 但还没下发”的空档。"""
     windows, panes = await _tmux_live_locked(p, s, tm)
     control = next((w for w in windows if w["id"] == tm.get("control_window")), None)
     if control is not None:
@@ -5256,30 +5405,22 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict) -> tuple[str, str]:
     plan = _tmux_plan_pane(windows, panes)
     task_id = f"task-{uuid.uuid4().hex[:8]}"
     now = int(time.time())
-
-    def busy_marks(expr: str) -> str:
-        # expr 是 pane id 的 shell 表达式（"$p" 或字面量）
-        return "; ".join([
-            f"tmux set-option -p -t {expr} @agent_state busy",
-            f"tmux set-option -p -t {expr} @agent_since {now}",
-            f"tmux set-option -p -t {expr} @agent_task {shlex.quote(task_id)}",
-            f"tmux set-option -p -t {expr} @agent_rc ''",
-            f"tmux select-pane -t {expr} -T {shlex.quote('busy ' + task_id)}",
-        ])
-
+    launch = "; " + _tmux_send_cmd('"$p"', send) if send is not None else ""
     pane = ""
     if plan["action"] == "reuse":
         pane = plan["pane"]
         out = await _tmux_control_locked(
-            p, s, tm, busy_marks(shlex.quote(pane)))
-        del out
+            p, s, tm, _tmux_busy_marks(shlex.quote(pane), task_id, now)
+            + ("; " + _tmux_send_cmd(shlex.quote(pane), send)
+               if send is not None else ""))
     elif plan["action"] == "split":
         out = await _tmux_control_locked(
             p, s, tm,
             f"p=$(tmux split-window -d {plan['dir']} -t {shlex.quote(plan['target'])} "
             "-P -F '#{pane_id}'); "
             f"tmux set-option -w -t {shlex.quote(plan['window'])} automatic-rename off; "
-            + busy_marks('"$p"') + "; printf 'KCPANE=%s\\n' \"$p\"")
+            + _tmux_busy_marks('"$p"', task_id, now) + launch
+            + "; printf 'KCPANE=%s\\n' \"$p\"")
         pane = next((ln.split("=", 1)[1].strip() for ln in out["body"]
                      if ln.startswith("KCPANE=")), "")
     else:
@@ -5290,16 +5431,223 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict) -> tuple[str, str]:
             "tmux set-option -w -t \"$w\" automatic-rename off; "
             f"tmux set-option -w -t \"$w\" @agent_window {TMUX_TASK_NAME}; "
             "p=$(tmux list-panes -t \"$w\" -F '#{pane_id}' | head -1); "
-            + busy_marks('"$p"') + "; printf 'KCWIN=%s KCPANE=%s\\n' \"$w\" \"$p\"")
+            + _tmux_busy_marks('"$p"', task_id, now) + launch
+            + "; printf 'KCWIN=%s KCPANE=%s\\n' \"$w\" \"$p\"")
         pane = ""
         for ln in out["body"]:
             m = re.search(r"KCPANE=(\S+)", ln)
             if m:
                 pane = m.group(1)
                 break
+    if send is not None and (out["rc"] not in (0, None)
+                             or any(ln.strip() == "KCSENDFAIL" for ln in out["body"])):
+        raise RuntimeError(f"tmux send-keys 失败（exit={out['rc']}）；任务未执行。")
     if not pane:
         raise RuntimeError("tmux 没有给出可用的任务 pane；任务未执行。")
     return pane, task_id
+
+
+class _TmuxAllocRequest:
+    __slots__ = ("send", "page", "future")
+
+    def __init__(self, send: str, page: Page):
+        self.send = send
+        self.page = page
+        self.future = asyncio.get_running_loop().create_future()
+
+
+def _tmux_batch_plans(windows: list[dict], panes: list[dict],
+                      reqs: list[_TmuxAllocRequest], now: int) -> list[dict]:
+    """按顺序在快照上模拟 _tmux_plan_pane，得到每个请求的分配计划。
+    新 pane / 新窗口用 %batchN / @batchN 占位，脚本里对应 $pN / $wN。"""
+    w = [dict(x) for x in windows]
+    p = [dict(x) for x in panes]
+    next_index = max((int(x.get("index") or 0) for x in w), default=0) + 1
+    plans = []
+    for i, req in enumerate(reqs):
+        plan = _tmux_plan_pane(w, p)
+        task_id = f"task-{uuid.uuid4().hex[:8]}"
+        if plan["action"] == "reuse":
+            pane = next(x for x in p if x["id"] == plan["pane"])
+            pane.update(state="busy", since=now, task=task_id)
+            plans.append({"req": req, "plan": plan, "task": task_id,
+                          "pane": plan["pane"], "new_pane": "", "new_window": ""})
+        elif plan["action"] == "split":
+            target = next(x for x in p if x["id"] == plan["target"])
+            oldw, oldh = target["width"], target["height"]
+            if plan["dir"] == "-h":
+                half = oldw // 2
+                target["width"] = half
+                new = dict(target, left=target["left"] + half + 1,
+                           width=oldw - half - 1)
+            else:
+                half = oldh // 2
+                target["height"] = half
+                new = dict(target, top=target["top"] + half + 1,
+                           height=oldh - half - 1)
+            new.update(id=f"%batch{i}", state="busy", since=now, task=task_id,
+                       cmd="bash", mode="0")
+            p.append(new)
+            plans.append({"req": req, "plan": plan, "task": task_id,
+                          "pane": f"%batch{i}", "new_pane": f"%batch{i}",
+                          "new_window": ""})
+        else:
+            base = next((x for x in p if x["state"] == "control"), None)
+            if base is None:
+                base = max(p, key=lambda x: x["width"] * x["height"], default=None)
+            wid = f"@batch{i}"
+            p.append({"window": wid, "id": f"%batch{i}", "index": str(next_index),
+                      "cmd": "bash", "mode": "0", "state": "busy", "since": now,
+                      "task": task_id,
+                      "left": base["left"] if base else 0,
+                      "top": base["top"] if base else 0,
+                      "width": base["width"] if base else 80,
+                      "height": base["height"] if base else 24})
+            w.append({"id": wid, "index": str(next_index), "name": TMUX_TASK_NAME,
+                      "kind": TMUX_TASK_NAME})
+            next_index += 1
+            plans.append({"req": req, "plan": plan, "task": task_id,
+                          "pane": f"%batch{i}", "new_pane": f"%batch{i}",
+                          "new_window": wid})
+    return plans
+
+
+def _tmux_batch_expr(pid: str) -> str:
+    if pid.startswith("%batch"):
+        return f'"$p{pid[len("%batch"):]}"'
+    if pid.startswith("@batch"):
+        return f'"$w{pid[len("@batch"):]}"'
+    return shlex.quote(pid)
+
+
+def _tmux_batch_script(plans: list[dict], session: str, now: int) -> str:
+    q = shlex.quote(session)
+    parts = []
+    for i, item in enumerate(plans):
+        plan, task, req = item["plan"], item["task"], item["req"]
+        fail = f"KCSENDFAIL-{i}"
+        if plan["action"] == "reuse":
+            qp = shlex.quote(item["pane"])
+            parts.append(
+                _tmux_busy_marks(qp, task, now) + "; "
+                + _tmux_send_cmd(qp, req.send, fail)
+                + f"; printf 'KCPANE-{i}=%s\\n' {qp}")
+        elif plan["action"] == "split":
+            target = _tmux_batch_expr(plan["target"])
+            window = _tmux_batch_expr(plan["window"])
+            parts.append(
+                f"p{i}=$(tmux split-window -d {plan['dir']} -t {target} "
+                "-P -F '#{pane_id}'); "
+                f"tmux set-option -w -t {window} automatic-rename off; "
+                + _tmux_busy_marks(f'"$p{i}"', task, now) + "; "
+                + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
+                + f"; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
+        else:
+            parts.append(
+                f"wp{i}=$(tmux new-window -d -t {q} -n {TMUX_TASK_NAME} "
+                "-P -F '#{window_id}|#{pane_id}'); "
+                f"w{i}=${{wp{i}%%|*}}; p{i}=${{wp{i}#*|}}; "
+                f"tmux set-option -w -t \"$w{i}\" automatic-rename off; "
+                f"tmux set-option -w -t \"$w{i}\" @agent_window {TMUX_TASK_NAME}; "
+                + _tmux_busy_marks(f'"$p{i}"', task, now) + "; "
+                + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
+                + f"; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
+    return "; ".join(parts)
+
+
+def _tmux_batch_pane(body: list[str], i: int) -> str:
+    prefix = f"KCPANE-{i}="
+    for ln in body or []:
+        text = ANSI.sub("", ln).strip()
+        if text.startswith(prefix):
+            return text[len(prefix):].strip()
+    return ""
+
+
+class _TmuxAllocBatch:
+    """把同一批并发 run_command 的分配 + 下发合并成一条控制窗写命令。
+
+    第一个请求进来时启动；live 查询（约 0.2s）期间到达的请求会加入同一批。这样
+    4 个并发任务共享一次 SETTLE 检查，而不是 4 次串行分配。"""
+
+    def __init__(self, tab_id: str, s: dict, tm: dict, page: Page):
+        self.tab_id = tab_id
+        self.s = s
+        self.tm = tm
+        self.page = page
+        self.requests: list[_TmuxAllocRequest] = []
+        self.wake = asyncio.Event()
+        self.task = asyncio.create_task(self._run())
+        self.task.add_done_callback(_tmux_background_done)
+
+    def submit(self, req: _TmuxAllocRequest) -> None:
+        self.requests.append(req)
+        self.wake.set()
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                self.requests = [r for r in self.requests if not r.future.done()]
+                if not self.requests:
+                    self.wake.clear()
+                    await self.wake.wait()
+                    continue
+                async with _tab_lock(self.s, wait=max(LOCK_WAIT, 30)):
+                    reqs = [r for r in self.requests if not r.future.done()]
+                    self.requests = []
+                    self.wake.clear()
+                    if not reqs:
+                        continue
+                    try:
+                        windows, panes = await _tmux_live_locked(
+                            reqs[0].page, self.s, self.tm)
+                        control = next((w for w in windows
+                                        if w["id"] == self.tm.get("control_window")), None)
+                        if control is not None:
+                            self.tm["control_index"] = int(control["index"] or 0)
+                            _write_tmux(self.s["id"], self.tm)
+                        # live 查询期间到达的请求并入同一批写入。
+                        reqs += [r for r in self.requests if not r.future.done()]
+                        self.requests = []
+                        reqs = [r for r in reqs if not r.future.done()]
+                        if not reqs:
+                            continue
+                        self.page = reqs[0].page
+                        now = int(time.time())
+                        plans = _tmux_batch_plans(windows, panes, reqs, now)
+                        script = _tmux_batch_script(plans, self.tm["session"], now)
+                        out = await _tmux_control_locked(self.page, self.s,
+                                                         self.tm, script)
+                        body = out["body"]
+                        for i, item in enumerate(plans):
+                            req = item["req"]
+                            if req.future.done():
+                                continue
+                            if any(ln.strip() == f"KCSENDFAIL-{i}" for ln in body):
+                                req.future.set_exception(RuntimeError(
+                                    f"tmux send-keys 失败（exit={out['rc']}）；任务未执行。"))
+                                continue
+                            pane = _tmux_batch_pane(body, i)
+                            if not pane:
+                                req.future.set_exception(RuntimeError(
+                                    "tmux 没有给出可用的任务 pane；任务未执行。"))
+                                continue
+                            req.future.set_result(pane)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        for r in reqs:
+                            if not r.future.done():
+                                r.future.set_exception(e)
+                self.requests = [r for r in self.requests if not r.future.done()]
+                if not self.requests:
+                    _TMUX_ALLOCS.pop(self.tab_id, None)
+                    return
+        except asyncio.CancelledError:
+            pass
+
+
+_TMUX_ALLOCS: dict[str, _TmuxAllocBatch] = {}
 
 
 async def _tmux_mark_idle(p: Page, s: dict, tm: dict, pane: str,
@@ -5312,6 +5660,7 @@ async def _tmux_mark_idle(p: Page, s: dict, tm: dict, pane: str,
                   f"tmux set-option -p -t {qp} @agent_task ''; "
                   f"tmux set-option -p -t {qp} @agent_rc "
                   f"{shlex.quote('' if rc is None else str(rc))}; "
+                  f"tmux set-option -p -t {qp} @agent_done ''; "
                   f"tmux select-pane -t {qp} -T idle")
         await _tmux_control(p, s, tm, script)
     except Exception:
@@ -5319,14 +5668,15 @@ async def _tmux_mark_idle(p: Page, s: dict, tm: dict, pane: str,
 
 
 async def _tmux_send_literal(p: Page, s: dict, tm: dict, pane: str, text: str) -> None:
+    """正文和 Enter 合成一条控制窗命令：tmux 按顺序写进任务 pane 的 pty，
+    不需要两次 SETTLE 检查，也不会在正文发出后、Enter 前留下一个空档。"""
     qp = shlex.quote(pane)
     out = await _tmux_control(
-        p, s, tm, f"tmux send-keys -t {qp} -l -- {shlex.quote(text)}")
+        p, s, tm,
+        f"tmux send-keys -t {qp} -l -- {shlex.quote(text)} && "
+        f"tmux send-keys -t {qp} Enter")
     if out["rc"] not in (0, None):
         raise RuntimeError(f"tmux send-keys 失败（exit={out['rc']}）；任务未执行。")
-    out = await _tmux_control(p, s, tm, f"tmux send-keys -t {qp} Enter")
-    if out["rc"] not in (0, None):
-        raise RuntimeError(f"tmux send-keys Enter 失败（exit={out['rc']}）。")
 
 
 async def _tmux_send_key(p: Page, s: dict, tm: dict, pane: str, key: str) -> None:
@@ -5345,47 +5695,327 @@ async def _tmux_capture(p: Page, s: dict, tm: dict, pane: str,
     out = await _tmux_control(
         p, s, tm,
         f"tmux capture-pane -p -t {shlex.quote(pane)} "
-        f"{_tmux_scrollback_capture(extra)}", timeout=TMUX_SHELL_TIMEOUT)
+        f"{_tmux_scrollback_capture(extra)}", timeout=TMUX_SHELL_TIMEOUT,
+        readonly=True)
     return out["body"]
 
 
+def _tmux_background_done(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()                 # 取走异常，避免“never retrieved”告警
+
+
+class _TmuxPaneWaiter:
+    __slots__ = ("pane", "start", "mark", "page", "event", "finished", "result")
+
+    def __init__(self, pane: str, start: str, mark: str, page: Page):
+        self.pane = pane
+        self.start = start
+        self.mark = mark
+        self.page = page
+        self.event = asyncio.Event()
+        self.finished = False
+        self.result: tuple[list[str], int] | None = None
+
+
+class _TmuxPanePoller:
+    """每个 tab 一条共享轮询：一条控制窗命令取回所有等待中 pane 的结束标记。
+
+    四个任务并发时，旧实现每个任务各发一条 capture-pane，控制窗被 4 倍的轮询塞满；
+    这里无论多少任务都只占一条。命令只回传“这个 pane 的 kcrc 到了没有”，正文仍由
+    完成的那个任务自己取，避免把整屏内容倒进控制窗。"""
+
+    def __init__(self, tab_id: str, s: dict, tm: dict, page: Page):
+        self.tab_id = tab_id
+        self.s = s
+        self.tm = tm
+        self.page = page
+        self.waiters: dict[str, _TmuxPaneWaiter] = {}
+        self.wake = asyncio.Event()
+        self.fast = False
+        self.round = 0
+        self.task = asyncio.create_task(self._run())
+        self.task.add_done_callback(_tmux_background_done)
+
+    def add(self, waiter: _TmuxPaneWaiter) -> None:
+        self.waiters[waiter.pane] = waiter
+        self.page = waiter.page
+        self.fast = True
+        if self.task.done():
+            self.task = asyncio.create_task(self._run())
+            self.task.add_done_callback(_tmux_background_done)
+        self.wake.set()
+
+    async def remove(self, waiter: _TmuxPaneWaiter) -> None:
+        if self.waiters.get(waiter.pane) is waiter:
+            del self.waiters[waiter.pane]
+        if self.waiters:
+            if self.page is waiter.page:
+                self.page = next(iter(self.waiters.values())).page
+            # 只唤醒重排，不重置退避：每完成一个任务都重置会让长任务的轮询永远
+            # 停在快速档，4 个并发时控制窗被轮询塞满。
+            self.wake.set()
+        else:
+            _TMUX_POLLERS.pop(self.tab_id, None)
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.task
+
+    async def _run(self) -> None:
+        delay = TMUX_POLL_FAST
+        try:
+            while True:
+                if self.fast:
+                    delay = TMUX_POLL_FAST
+                    self.fast = False
+                self.wake.clear()
+                pending = [w for w in self.waiters.values() if not w.finished]
+                if not pending:
+                    await self.wake.wait()
+                    continue
+                try:
+                    done = await _tmux_poll_panes(
+                        self.page, self.s, self.tm, pending,
+                        deep=(self.round % 5 == 4))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    done = set()
+                self.round += 1
+                fresh = [w for w in pending if w.pane in done and not w.finished]
+                if fresh:
+                    try:
+                        results = await _tmux_finish_batch(
+                            self.page, self.s, self.tm, fresh)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        results = {}
+                    for w in fresh:
+                        if w.finished:
+                            continue
+                        w.result = results.get(w.pane)
+                        w.finished = True
+                        w.event.set()
+                try:
+                    await asyncio.wait_for(self.wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    delay = _tmux_next_poll(delay)
+                else:
+                    if self.fast:
+                        delay = TMUX_POLL_FAST
+                        self.fast = False
+        except asyncio.CancelledError:
+            pass
+
+
+_TMUX_POLLERS: dict[str, _TmuxPanePoller] = {}
+
+
+def _tmux_poll_script(waiters: list[_TmuxPaneWaiter]) -> str:
+    """一条脚本里逐个 pane 取 capture-pane，再用 awk 只回一行 KCP 状态。
+    awk 从 start 标记之后找 kcrc 结束行，找不到就仍算 running；旧任务留下的
+    kcrc 行在 start 之前，不会被误认。"""
+    parts = []
+    for w in waiters:
+        qp, qs = shlex.quote(w.pane), shlex.quote(w.start)
+        parts.append(
+            f"p={qp}; s={qs}; "
+            "o=$(tmux capture-pane -p -t \"$p\" -S -400 2>/dev/null); "
+            "printf '%s\\n' \"$o\" | awk -v p=\"$p\" -v s=\"$s\" "
+            "'$0==s{seen=1;next} "
+            "seen&&/^kcrc-[0-9a-f]+=-?[0-9]+$/{"
+            "print \"KCP|\"p\"|done\"; found=1; exit} "
+            "END{if(!found)print \"KCP|\"p\"|running\"}'")
+    return "; ".join(parts)
+
+
+def _tmux_parse_poll(body: list[str]) -> set[str]:
+    done = set()
+    for ln in body or []:
+        text = ANSI.sub("", ln).strip()
+        if text.startswith("KCP|"):
+            parts = text.split("|")
+            if len(parts) >= 3 and parts[2] == "done":
+                done.add(parts[1])
+    return done
+
+
+def _tmux_poll_hint_script(tm: dict) -> str:
+    """一条 list-panes 读完所有 pane 的 @agent_done：共享 poller 的常规轮询。
+    这是提示，不是完成判据；capture-pane 里的 kcrc 标记仍由完成命令复核。"""
+    q = shlex.quote(tm["session"])
+    return f"tmux list-panes -s -t {q} -F '#{{pane_id}}|#{{@agent_done}}'"
+
+
+def _tmux_parse_hint(body: list[str], panes: set[str]) -> set[str]:
+    done = set()
+    for ln in body or []:
+        parts = ANSI.sub("", ln).strip().split("|", 1)
+        if len(parts) == 2 and parts[0] in panes and parts[1].strip() == "1":
+            done.add(parts[0])
+    return done
+
+
+async def _tmux_poll_panes(p: Page, s: dict, tm: dict,
+                           waiters: list[_TmuxPaneWaiter],
+                           deep: bool = False) -> set[str]:
+    async with _tab_lock_try(s) as got:
+        if not got:
+            return set()                 # 控制窗正被分配/完成命令占着，下一轮再来
+        if not deep:
+            out = await _tmux_control_locked(p, s, tm, _tmux_poll_hint_script(tm),
+                                             readonly=True)
+            return _tmux_parse_hint(out["body"], {w.pane for w in waiters})
+        done: set[str] = set()
+        # 一条脚本太长会把控制窗的 start 标记顶出可见区；按 2×2 的 pane 数分批。
+        for i in range(0, len(waiters), TMUX_MAX_PANES):
+            out = await _tmux_control_locked(
+                p, s, tm, _tmux_poll_script(waiters[i:i + TMUX_MAX_PANES]),
+                readonly=True)
+            done |= _tmux_parse_poll(out["body"])
+        return done
+
+
+def _tmux_parse_finish(body: list[str], nonce: str) -> dict[str, tuple[list[str], int] | None]:
+    head, tail = f"KCBF-{nonce}|", f"KCEF-{nonce}|"
+    found: dict[str, tuple[list[str], int] | None] = {}
+    current = None
+    lines = None
+    for raw in body or []:
+        text = ANSI.sub("", raw).rstrip()
+        if text.startswith(head):
+            pane, _, rc = text[len(head):].partition("|")
+            if re.fullmatch(r"-?\d+", rc):
+                lines = []
+                found[pane] = (lines, int(rc))
+                current = pane
+            else:
+                found[pane] = None
+                current = None
+        elif text.startswith(tail):
+            current = None
+        elif current is not None and lines is not None:
+            lines.append(raw)
+    return found
+
+
+async def _tmux_finish_batch(p: Page, s: dict, tm: dict,
+                             waiters: list[_TmuxPaneWaiter]
+                             ) -> dict[str, tuple[list[str], int] | None]:
+    """一条写命令完成本轮所有 pane：取正文 + 标 idle。
+
+    每条 pane 只回传开始标记到 kcrc 结束标记之间的少量行；超过 cap、标记不在可见区
+    或正文取不全时一律不标 idle，让调用方走原来的 capture + mark_idle 保守路径——
+    绝不在正文取回前把 pane 交给下一个任务。"""
+    nonce = uuid.uuid4().hex[:8]
+    cap = max(1, 12 // max(1, len(waiters)))
+    now = int(time.time())
+    seg = ("'index($0,s)==1{seen=1;next} "
+           "seen&&index($0,m\"=\")==1{exit} seen{print}'")
+    parts = []
+    for w in waiters:
+        qp, qs, qm = shlex.quote(w.pane), shlex.quote(w.start), shlex.quote(w.mark)
+        parts.append(
+            f"p={qp}; s={qs}; m={qm}; "
+            "o=$(tmux capture-pane -p -t \"$p\" 2>/dev/null); "
+            "rc=$(printf '%s\\n' \"$o\" | awk -v m=\"$m\" "
+            "'index($0,m\"=\")==1{print substr($0,length(m)+2); exit}'); "
+            "case \"$o\" in *\"$s\"*) seen=1;; *) seen=0;; esac; "
+            "n=$(printf '%s\\n' \"$o\" | awk -v s=\"$s\" -v m=\"$m\" "
+            + seg + " | wc -l); "
+            f"if [ -n \"$rc\" ] && [ \"$seen\" = 1 ] && [ \"$n\" -le {cap} ]; then "
+            f"tmux set-option -p -t \"$p\" @agent_state idle; "
+            f"tmux set-option -p -t \"$p\" @agent_since {now}; "
+            f"tmux set-option -p -t \"$p\" @agent_task ''; "
+            f"tmux set-option -p -t \"$p\" @agent_rc \"$rc\"; "
+            f"tmux set-option -p -t \"$p\" @agent_done ''; "
+            f"tmux select-pane -t \"$p\" -T idle; "
+            f"printf 'KCBF-{nonce}|%s|%s\\n' \"$p\" \"$rc\"; "
+            "printf '%s\\n' \"$o\" | awk -v s=\"$s\" -v m=\"$m\" " + seg + "; "
+            f"printf 'KCEF-{nonce}|%s\\n' \"$p\"; "
+            f"else printf 'KCBF-{nonce}|%s|!\\nKCEF-{nonce}|%s\\n' \"$p\" \"$p\"; fi")
+    out = await _tmux_control(p, s, tm, "; ".join(parts))
+    return _tmux_parse_finish(out["body"], nonce)
+
+
+async def _tmux_wait_pane_done(p: Page, s: dict, tm: dict, pane: str,
+                               start: str, mark: str, deadline: float):
+    poller = _TMUX_POLLERS.get(s["id"])
+    if poller is None:
+        poller = _TmuxPanePoller(s["id"], s, tm, p)
+        _TMUX_POLLERS[s["id"]] = poller
+    waiter = _TmuxPaneWaiter(pane, start, mark, p)
+    poller.add(waiter)
+    loop = asyncio.get_running_loop()
+    try:
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return "timeout"
+            try:
+                await asyncio.wait_for(waiter.event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return "timeout"
+            if waiter.finished:
+                return waiter.result if waiter.result is not None else "fallback"
+    finally:
+        await poller.remove(waiter)
+
+
 async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
-                          timeout: int, sudo: bool = False) -> dict:
-    """把包装后的命令 send-keys 进 pane，轮询 capture-pane 等结束标记。
-    超时保留 pane 不回收，返回已经产出的输出。"""
-    mark = _rc_mark()
-    start = f"KCS-{mark}"
-    sent = False
+                          timeout: int, sudo: bool = False,
+                          mark: str | None = None, start: str | None = None,
+                          sent: bool = False) -> dict:
+    """把包装后的命令 send-keys 进 pane，等结束标记，然后取输出并归还 pane。
+    超时保留 pane 不回收，返回已经产出的输出。调用方用 `sent=True` 表示命令已经
+    和 busy 标记一起在分配阶段下发（少一次 SETTLE 级别的控制窗写入）。"""
+    mark = mark or _rc_mark()
+    start = start or f"KCS-{mark}"
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     last: list[str] = []
     try:
-        if sudo:
-            await _tmux_sudo(p, s, tm, pane, timeout)
-            command = _sudo_wrap(command)
-        else:
-            command = _pager_guard(command, {"kind": "posix"}, False)
-        start, wrapped = _tmux_wrap(command, mark)
-        await _tmux_send_literal(p, s, tm, pane, wrapped)
-        sent = True
+        if not sent:
+            if sudo:
+                await _tmux_sudo(p, s, tm, pane, timeout)
+                command = _sudo_wrap(command)
+            else:
+                command = _pager_guard(command, {"kind": "posix"}, False)
+            start, wrapped = _tmux_wrap(command, mark)
+            await _tmux_send_literal(p, s, tm, pane, wrapped)
+            sent = True
         while loop.time() < deadline:
-            lines = await _tmux_capture(p, s, tm, pane)
-            last = lines
-            got = _tmux_extract(lines, start, _rc_re(mark))
-            if got is not None:
-                body, rc = got
-                if len(_tmux_strip(body)) > 200:
-                    # 输出可能超过轮询窗口：再用更大的 scrollback 取一次。
-                    more = await _tmux_capture(p, s, tm, pane, extra=3600)
-                    again = _tmux_extract(more, start, _rc_re(mark))
-                    if again is not None:
-                        body, rc = again
-                await _tmux_mark_idle(p, s, tm, pane, rc)
+            res = await _tmux_wait_pane_done(p, s, tm, pane, start, mark, deadline)
+            if isinstance(res, tuple):
+                body, rc = res
                 return {"status": "done", "rc": rc,
                         "body": _tmux_strip(_clean(body)), "pane": pane}
-            elapsed = timeout - max(0.0, deadline - loop.time())
-            await asyncio.sleep(TMUX_POLL if elapsed < 5 else
-                                (1.0 if elapsed < 30 else 2.0))
+            if res == "timeout":
+                break
+            # 批量完成命令没能安全取回正文（输出太长 / 可见区截断）：走原来的
+            # capture + mark_idle 保守路径；pane 仍是 busy，不会被别的任务复用。
+            while loop.time() < deadline:
+                lines = await _tmux_capture(p, s, tm, pane)
+                last = lines
+                got = _tmux_extract(lines, start, _rc_re(mark))
+                if got is None:
+                    more = await _tmux_capture(p, s, tm, pane, extra=3600)
+                    got = _tmux_extract(more, start, _rc_re(mark))
+                    if got is not None:
+                        lines = more
+                if got is not None:
+                    body, rc = got
+                    if len(_tmux_strip(body)) > 200:
+                        more = await _tmux_capture(p, s, tm, pane, extra=3600)
+                        again = _tmux_extract(more, start, _rc_re(mark))
+                        if again is not None:
+                            body, rc = again
+                    await _tmux_mark_idle(p, s, tm, pane, rc)
+                    return {"status": "done", "rc": rc,
+                            "body": _tmux_strip(_clean(body)), "pane": pane}
+                await asyncio.sleep(TMUX_POLL_FAST)
+            break
     except SudoRefused:
         raise
     except Exception:
@@ -5393,9 +6023,11 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
             await _tmux_mark_idle(p, s, tm, pane)
         raise
     # 超时：pane 保留 busy，让人/agent 接手；输出原样带回。
-    tail = last
-    found = _tmux_extract(tail, start, _rc_re(mark))
-    body = found[0] if found else tail
+    if not last:
+        with contextlib.suppress(Exception):
+            last = await _tmux_capture(p, s, tm, pane)
+    found = _tmux_extract(last, start, _rc_re(mark))
+    body = found[0] if found else last
     return {"status": "running", "rc": None,
             "body": _tmux_strip(_clean(body)), "pane": pane,
             "note": (f"(仍在 tmux pane {pane} 中运行；该 pane 保留不回收。"
@@ -5440,7 +6072,8 @@ async def _tmux_sudo(p: Page, s: dict, tm: dict, pane: str, timeout: int) -> Non
             async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
                 panes_out = await _tmux_control_locked(
                     p, s, tm,
-                    f"tmux display-message -p -t {shlex.quote(pane)} '#{{window_id}}'")
+                    f"tmux display-message -p -t {shlex.quote(pane)} '#{{window_id}}'",
+                    readonly=True)
                 win = panes_out["body"][-1].strip() if panes_out["body"] else ""
                 if not win:
                     raise RuntimeError("无法定位任务 pane 所在窗口，密码没有键入。")
@@ -5477,15 +6110,33 @@ _LAST_RECLAIM: dict[str, float] = {}
 
 async def _tmux_exec(p: Page, s: dict, command: str, timeout: int,
                      sudo: bool = False, tag: str | None = None) -> dict:
-    """tmux 模式下的 run_command：分配 pane → send-keys → 轮询 capture-pane → 归还。"""
+    """tmux 模式下的 run_command：分配 pane → send-keys → 等 marker → 归还。
+    普通命令把“标记 busy + send-keys”合成一次控制窗写入；sudo 需要先单独预授权，
+    保持原来的两段。"""
     tm = _read_tmux(s["id"])
     if tm is None:
         raise RuntimeError("tab 不在 tmux 模式")
     tm = await _tmux_ensure_attached(p, s, tm)
-    async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
-        pane, _task = await _tmux_alloc_locked(p, s, tm)
+    mark = start = wrapped = None
+    sent = False
+    if not sudo:
+        command = _pager_guard(command, {"kind": "posix"}, False)
+        mark = _rc_mark()
+        start, wrapped = _tmux_wrap(command, mark)
+        batch = _TMUX_ALLOCS.get(s["id"])
+        if batch is None:
+            batch = _TmuxAllocBatch(s["id"], s, tm, p)
+            _TMUX_ALLOCS[s["id"]] = batch
+        req = _TmuxAllocRequest(wrapped, p)
+        batch.submit(req)
+        pane = await req.future
+        sent = True
+    else:
+        async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
+            pane, _task = await _tmux_alloc_locked(p, s, tm)
     try:
-        return await _tmux_pane_exec(p, s, tm, pane, command, timeout, sudo=sudo)
+        return await _tmux_pane_exec(p, s, tm, pane, command, timeout, sudo=sudo,
+                                     mark=mark, start=start, sent=sent)
     finally:
         with contextlib.suppress(Exception):
             await _tmux_reclaim_maybe(p, s, tm)

@@ -3,6 +3,9 @@
 真实的 2×2 / 第 5 个窗口 / 切窗后不误投 / 复用不泄漏由 tests/tmux_live.py 用真 tmux
 验证；这里用纯函数和假 Page 把每条安全规则钉住。
 """
+import asyncio
+import re
+
 import pytest
 
 import server
@@ -325,3 +328,204 @@ def test_tmux_note_tells_the_agent_plain_mode_is_still_usable():
     note = server._tmux_note({"enabled": True, "version": None, "state": None,
                               "error": "探测失败"})
     assert "plain 模式继续" in note
+
+
+# ---- 只读快路径 / 自适应轮询 / 批量轮询 ------------------------------------
+
+class ControlPage:
+    """控制窗的假屏：read 返回稳定提示符，input 到 Enter 时把开始/结束标记画上去。
+    `change_on_read` 让第 N 次 read 返回另一块画面，用来验证写路径的 SETTLE 检查。"""
+
+    def __init__(self, lines=None, prompt_line="me@box $", before="me@box $ ",
+                 status=True, active="control", change_on_read=None):
+        self.lines = list(lines or ["old output"])
+        self.prompt_line = prompt_line
+        self.before = before
+        self.status = status
+        self.active = active
+        self.change_on_read = change_on_read or {}
+        self.typed = []
+        self.reads = 0
+        self._buf = ""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def _screen(self):
+        lines = list(self.lines)
+        if self.status:
+            lines.append(f"{server.TMUX_STATUS_SENTINEL}>>KC:{self.active}<<")
+        return {"lines": lines, "prompt_row": 0, "prompt_line": self.prompt_line,
+                "before_cursor": self.before, "cursor_row": 0, "cols": 120}
+
+    async def call(self, fn, *args):
+        if fn == "read":
+            self.reads += 1
+            if self.reads in self.change_on_read:
+                self.lines = list(self.change_on_read[self.reads])
+            return self._screen()
+        if fn != "input":
+            raise RuntimeError(f"unexpected bridge call {fn}")
+        data = args[1]
+        self.typed.append(data)
+        if isinstance(data, bytes):
+            return True
+        self._buf += data
+        if data == "\r":
+            buf, self._buf = self._buf, ""
+            m = re.search(r"KCS-(kcrc-[0-9a-f]+)", buf)
+            if m:
+                mark = m.group(1)
+                self.lines += [f"KCS-{mark}", "control output", f"{mark}=0"]
+        return True
+
+
+def record_sleeps(monkeypatch):
+    sleeps = []
+    real = asyncio.sleep
+
+    async def fake(delay, *a, **kw):
+        sleeps.append(delay)
+        await real(0)
+
+    monkeypatch.setattr(server.asyncio, "sleep", fake)
+    return sleeps
+
+
+def test_a_readonly_control_command_does_not_pay_the_settle_wait(monkeypatch, lockdir):
+    page = ControlPage()
+    sleeps = record_sleeps(monkeypatch)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest"}, tmux_state(), "tmux list-windows",
+        readonly=True))
+    assert out["status"] == "done" and out["rc"] == 0
+    # 只读路径：进入控制窗一次 read + 第一次轮询一次 read，没有 SETTLE 双读。
+    assert page.reads == 2
+    assert all(d < server.SETTLE for d in sleeps)
+    assert server.SETTLE not in sleeps
+    assert sleeps == [server.TMUX_TYPE_GAP, server.TMUX_POLL_FAST]
+
+
+def test_a_write_control_command_still_does_the_settle_stability_check(monkeypatch, lockdir):
+    page = ControlPage()
+    sleeps = record_sleeps(monkeypatch)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest"}, tmux_state(),
+        "tmux set-option -p -t %3 @agent_state idle"))
+    assert out["status"] == "done"
+    assert sleeps[0] == server.SETTLE
+    assert page.reads == 3                 # 进入控制窗 + SETTLE 前 + SETTLE 后
+
+
+def test_a_write_control_command_still_refuses_a_moving_screen(monkeypatch, lockdir):
+    page = ControlPage(change_on_read={2: ["something changed"]})
+    sleeps = record_sleeps(monkeypatch)
+    with pytest.raises(RuntimeError, match="画面仍在变化"):
+        run(server._tmux_control_locked(
+            page, {"id": TAB, "name": "itest"}, tmux_state(),
+            "tmux set-option -p -t %3 @agent_state idle"))
+    assert server.SETTLE in sleeps
+    assert all("KCS-" not in str(x) for x in page.typed)
+
+
+def test_a_control_command_is_refused_when_the_control_pane_is_not_at_a_prompt(
+        monkeypatch, lockdir):
+    page = ControlPage(prompt_line="", before="")
+    record_sleeps(monkeypatch)
+    monkeypatch.setattr(server, "TMUX_PROMPT_WAIT", 0.01)
+    for readonly in (True, False):
+        with pytest.raises(RuntimeError, match="不在 shell 提示符"):
+            run(server._tmux_control_locked(
+                page, {"id": TAB, "name": "itest"}, tmux_state(),
+                "tmux list-windows", readonly=readonly))
+    assert page.typed == []
+
+
+def test_a_control_command_is_refused_when_the_tab_left_tmux(monkeypatch, lockdir):
+    page = ControlPage(status=False, active=None)
+    record_sleeps(monkeypatch)
+    with pytest.raises(RuntimeError, match="不在 tmux 界面"):
+        run(server._tmux_control_locked(
+            page, {"id": TAB, "name": "itest"}, tmux_state(),
+            "tmux list-windows", readonly=True))
+    assert page.typed == []
+
+
+def test_a_readonly_command_still_confirms_the_active_window(monkeypatch, lockdir):
+    page = ControlPage(active="task")
+    record_sleeps(monkeypatch)
+    monkeypatch.setattr(server, "TMUX_SWITCH_WAIT", 0.01)
+    with pytest.raises(RuntimeError, match="无法确认"):
+        run(server._tmux_control_locked(
+            page, {"id": TAB, "name": "itest"}, tmux_state(),
+            "tmux list-windows", readonly=True))
+    assert all("list-windows" not in str(x) for x in page.typed)
+
+
+def test_the_batch_poll_script_asks_once_per_pane_and_marks_only_the_end_marker():
+    waiters = [server._TmuxPaneWaiter("%3", "KCS-kcrc-aaaa", "kcrc-aaaa", None),
+               server._TmuxPaneWaiter("%4", "KCS-kcrc-bbbb", "kcrc-bbbb", None)]
+    script = server._tmux_poll_script(waiters)
+    assert script.count("tmux capture-pane") == 2
+    assert "%3" in script and "%4" in script
+    assert "KCS-kcrc-aaaa" in script and "KCS-kcrc-bbbb" in script
+    assert "KCP|" in script
+    assert server._tmux_parse_poll(
+        ["noise", "KCP|%3|done", "KCP|%4|running"]) == {"%3"}
+
+
+def test_the_hint_poll_reads_every_pane_with_one_list_panes():
+    script = server._tmux_poll_hint_script({"session": "agent"})
+    assert script.count("list-panes") == 1 and "capture-pane" not in script
+    assert server._tmux_parse_hint(["%3|1", "%4|", "%5|1"],
+                                   {"%3", "%4"}) == {"%3"}
+
+
+def test_the_task_wrapper_sets_the_done_hint_after_the_rc_marker():
+    start, wrapped = server._tmux_wrap("echo hi", "kcrc-abcdef12")
+    assert start in wrapped
+    assert wrapped.index("kcrc-abcdef12=") < wrapped.index("@agent_done 1")
+
+
+def test_the_batch_finish_parser_distributes_bodies_and_marks_fallbacks():
+    parsed = server._tmux_parse_finish([
+        "KCBF-abcd1234|%3|0", "hello", "KCEF-abcd1234|%3",
+        "KCBF-abcd1234|%4|!", "KCEF-abcd1234|%4",
+    ], "abcd1234")
+    assert parsed["%3"] == (["hello"], 0)
+    assert parsed["%4"] is None
+
+
+def test_poll_backoff_is_fast_first_and_capped(monkeypatch):
+    monkeypatch.setattr(server, "TMUX_POLL", 0.5)
+    monkeypatch.setattr(server, "TMUX_POLL_FAST", 0.05)
+    assert server._tmux_next_poll(server.TMUX_POLL_FAST) == 0.1
+    assert server._tmux_next_poll(0.1) == 0.2
+    assert server._tmux_next_poll(0.2) == 0.4
+    assert server._tmux_next_poll(0.4) == 0.5
+    assert server._tmux_next_poll(0.5) == 0.5
+
+
+def test_a_short_pane_command_is_decided_without_a_fixed_poll_wait(monkeypatch, lockdir):
+    page = ControlPage()
+    sleeps = record_sleeps(monkeypatch)
+    mark = "kcrc-abcdef12"
+    start = f"KCS-{mark}"
+
+    async def done(p, s, tm, pane, start_mark, mark_arg, deadline):
+        return ["hello"], 0
+
+    async def idle(p, s, tm, pane, rc=None):
+        return None
+
+    monkeypatch.setattr(server, "_tmux_wait_pane_done", done)
+    monkeypatch.setattr(server, "_tmux_mark_idle", idle)
+    out = run(server._tmux_pane_exec(
+        page, {"id": TAB, "name": "itest"}, tmux_state(), "%3", "echo hello", 5,
+        mark=mark, start=start, sent=True))
+    assert out["status"] == "done" and out["rc"] == 0
+    assert out["body"] == ["hello"]
+    assert sleeps == []                    # 判定完成不需要任何固定等待
