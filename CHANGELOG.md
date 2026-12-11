@@ -83,6 +83,11 @@
   primary, and `close_extra_tabs` sits between them.
 
 ### Changed
+- Version bumps for this release: `dsh-termius-mcp` 0.2.4 → 0.3.0 and `cc-termius-mcp`
+  0.1.2 → 0.2.0. The Claude Code plugin manifest (`plugins/claude-code/.claude-plugin/
+  plugin.json`) and the marketplace entry (`.claude-plugin/marketplace.json`, both the
+  `source.version` the installer pins and the plugin `version`) are bumped with it, so a
+  `marketplace add` resolves the same tarball the publish workflow produces.
 - In tmux mode a tab is attached by design, so it looks busy and its screen has pane
   borders/status bar. Tab convergence no longer uses `_at_prompt` for such tabs; it checks
   the pane pool, and never closes a tab because a prompt could not be matched. Closing a
