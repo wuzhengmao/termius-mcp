@@ -5741,9 +5741,14 @@ class _TmuxPanePoller:
         self.waiters[waiter.pane] = waiter
         self.page = waiter.page
         self.fast = True
-        if self.task.done():
+        if self.task.done() or self.task.cancelling():
+            # cancel() 只是请求；任务可能已结束，也可能吞掉取消停死在 Event.wait()
+            # （Python 3.11 的 wait_for 竞态）。此时它不会再轮询，另起一条。
             self.task = asyncio.create_task(self._run())
             self.task.add_done_callback(_tmux_background_done)
+            current = _TMUX_POLLERS.get(self.tab_id)
+            if current is None or current is self:
+                _TMUX_POLLERS[self.tab_id] = self
         self.wake.set()
 
     async def remove(self, waiter: _TmuxPaneWaiter) -> None:
@@ -5756,10 +5761,12 @@ class _TmuxPanePoller:
             # 停在快速档，4 个并发时控制窗被轮询塞满。
             self.wake.set()
         else:
-            _TMUX_POLLERS.pop(self.tab_id, None)
+            if _TMUX_POLLERS.get(self.tab_id) is self:
+                _TMUX_POLLERS.pop(self.tab_id, None)
             self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
+            # 不能 await：cancel() 只是请求。若它落在 _run 的 wait_for 上且
+            # wake 同时到达，3.11 的 wait_for 会吞掉 CancelledError，任务继续
+            # 跑到 Event.wait() 永不结束；await 它就会把整条命令永久挂死。
 
     async def _run(self) -> None:
         delay = TMUX_POLL_FAST

@@ -529,3 +529,92 @@ def test_a_short_pane_command_is_decided_without_a_fixed_poll_wait(monkeypatch, 
     assert out["status"] == "done" and out["rc"] == 0
     assert out["body"] == ["hello"]
     assert sleeps == []                    # 判定完成不需要任何固定等待
+
+
+# ---- 共享轮询器的生命周期：remove 不许 await、add 不许复活退场中的任务 ------
+
+def test_remove_returns_even_when_the_poller_swallows_cancellation(monkeypatch):
+    monkeypatch.setattr(server, "_TMUX_POLLERS", {})
+    stop = None
+
+    async def swallow_cancels(self):
+        while not stop.is_set():
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                continue
+
+    monkeypatch.setattr(server._TmuxPanePoller, "_run", swallow_cancels)
+
+    async def body():
+        nonlocal stop
+        stop = asyncio.Event()
+        tab = "poller-tab"
+        poller = server._TmuxPanePoller(tab, {}, {}, None)
+        server._TMUX_POLLERS[tab] = poller
+        waiter = server._TmuxPaneWaiter("%3", "KCS-m", "m", None)
+        poller.add(waiter)
+        # 旧实现会 await 这条吞掉取消、永不结束的任务，这里会超时。
+        await asyncio.wait_for(poller.remove(waiter), timeout=0.5)
+        assert tab not in server._TMUX_POLLERS
+        assert poller.task.cancelling() >= 1
+        stop.set()
+        poller.task.cancel()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert poller.task.done()
+
+    run(body())
+
+
+def test_add_replaces_a_cancelling_poller_task(monkeypatch):
+    monkeypatch.setattr(server, "_TMUX_POLLERS", {})
+
+    async def wait_forever(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server._TmuxPanePoller, "_run", wait_forever)
+
+    async def body():
+        tab = "poller-tab"
+        poller = server._TmuxPanePoller(tab, {}, {}, None)
+        old = poller.task
+        old.cancel()
+        assert old.cancelling() == 1 and not old.done()
+        server._TMUX_POLLERS[tab] = poller
+        poller.add(server._TmuxPaneWaiter("%3", "KCS-m", "m", None))
+        assert poller.task is not old
+        assert not poller.task.done() and poller.task.cancelling() == 0
+        assert server._TMUX_POLLERS[tab] is poller
+        poller.task.cancel()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert old.done() and poller.task.done()
+
+    run(body())
+
+
+def test_add_does_not_overwrite_another_pollers_registration(monkeypatch):
+    monkeypatch.setattr(server, "_TMUX_POLLERS", {})
+
+    async def wait_forever(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server._TmuxPanePoller, "_run", wait_forever)
+
+    async def body():
+        tab = "poller-tab"
+        stale = server._TmuxPanePoller(tab, {}, {}, None)
+        stale.task.cancel()
+        current = server._TmuxPanePoller(tab, {}, {}, None)
+        server._TMUX_POLLERS[tab] = current
+        stale.add(server._TmuxPaneWaiter("%3", "KCS-m", "m", None))
+        assert stale.task is not current.task and not stale.task.done()
+        assert server._TMUX_POLLERS[tab] is current
+        stale.task.cancel()
+        current.task.cancel()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert stale.task.done() and current.task.done()
+
+    run(body())
