@@ -3,6 +3,32 @@
 ## Unreleased
 
 ### Added
+- **tmux hosting.** After a tab's shell is up, `connect_host`, `open_local_tab` and
+  `run_on_host` probe tmux (inside WSL on Windows, never native). When present, the tab is
+  attached to one session per host (`agent`, or `agent-<tag>` when another `session_tag`
+  owns `agent`), and the first window is a single-pane **control window**. Commands from
+  `run_command` / `run_bash` / `run_script` / `run_on_host` run in **task panes**: up to 4
+  per window in the order left/right, right split, left split, then a new window for a
+  fifth concurrent task. Before every keystroke the client is switched back to the control
+  window using the prefix read from tmux itself and the window index read from
+  `list-windows`, then the status-bar marker is confirmed — if confirmation fails the call
+  returns an error and types nothing. Completion is the exit-code marker, never a prompt
+  (pane borders and the status bar make prompt matching unreliable). A task still running
+  at `timeout` returns the output so far as `status=running` and keeps its pane. Idle panes
+  are reused and reclaimed after `TERMIUS_TMUX_IDLE_TTL` (default 600 s). No tmux means the
+  tab stays in plain mode, unchanged; `TERMIUS_TMUX=off` disables automatic hosting.
+- `tmux_status` (read the session, control window and pane pool), `tmux_reclaim` (kill
+  idle task panes now; busy, copy-mode and human-split panes are never touched), and
+  `install_tmux` (the non-interactive awslabs script, an offline `.deb`/`.rpm`/`.tar.gz`
+  package, or a package URL; WSL on Windows; only installed when the human agrees). After
+  a successful install tmux is re-probed and the tab continues in tmux mode without a
+  reconnect.
+- `send_key(..., pane='%N')`: in tmux mode, ctrl-c / q / esc go to the running task pane
+  (or the named pane) instead of whichever window is on screen.
+- Real-tmux integration harness (`tests/tmux_live.py`): an outer tmux pane stands in for a
+  Termius tab, and `tests/test_tmux.py` covers probes (present/absent/WSL), unconfirmed
+  control-switch refusal, pane allocation order and the 4-pane limit, reclaim triggers, and
+  marker-only completion.
 - `plugins/claude-code/`: a Claude Code plugin that installs the whole integration in one
   step — `.mcp.json` registers the `termius` stdio server (still exposed as `mcp__termius__*`)
   and `skills/termius-remote-ops/SKILL.md` ships the skill, both picked up by the plugin
@@ -57,6 +83,12 @@
   primary, and `close_extra_tabs` sits between them.
 
 ### Changed
+- In tmux mode a tab is attached by design, so it looks busy and its screen has pane
+  borders/status bar. Tab convergence no longer uses `_at_prompt` for such tabs; it checks
+  the pane pool, and never closes a tab because a prompt could not be matched. Closing a
+  tab reclaims its idle panes and kills the session only when nothing is running.
+- `reset_shell(detect=true)` is refused in tmux mode (the probe could land in a task pane
+  the human is looking at); the cached pre-attach answer stays valid.
 - The DeepSeek Harness bundle is published to the public npm registry as `dsh-termius-mcp`
   (0.2.0) and installed with `dsh plugin add dsh-termius-mcp@<version>`. Install docs note that
   a domestic mirror (Tencent) may lag and that `--registry=https://registry.npmjs.org` selects

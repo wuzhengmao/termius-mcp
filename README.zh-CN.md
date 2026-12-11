@@ -58,6 +58,7 @@
 | 执行 | `run_command` 输入一条命令、等提示符回来，返回这条命令的输出与退出码（回显、提示符、命令文本都已剥离）。`run_bash` 用 **bash 语义**执行一条命令：在 Windows 的 PowerShell/cmd/fish 标签上，命令经文件交给 Git Bash，所以 `&&`、`||`、管道、`$(...)`、重定向都按 bash 的含义执行；在 POSIX 标签上与 `run_command` 完全一致 |
 | Shell | 交互式 shell 按标签在运行时识别——POSIX（bash/zsh/sh）、PowerShell、cmd 或 fish——绝不按连接协议猜，结果会缓存。退出码按该 shell 自己的方式取：POSIX 用 `$?`，PowerShell 用 `$LASTEXITCODE`/`$?`，cmd 用 `ERRORLEVEL`，fish 用 `$status`。`shell_info` 显示识别结果，`reset_shell` 忘掉它并重新探测 |
 | 一次多台主机 | `run_on_host` 自己完成连接、claim、执行、释放，支持单台或一组主机，逐主机返回输出与退出码，可选定间隔重复采样 |
+| tmux 承载 | shell 就绪后探测 tmux（Windows 探 WSL 里的，不探原生）。有 tmux 时，tab 常驻 attach 到该主机的会话（默认 `agent`；被别的 `session_tag` 占用时用 `agent-<tag>`）。第一个窗口是单 pane 的**控制窗**；命令在**任务 pane** 里跑，每窗口最多 4 个（左右 → 右侧上下 → 左侧上下），第 5 个并发任务开新窗口。agent 的键入只在验证切回控制窗之后才发出，所以人停在任意任务窗都不会被误投。完成判据只认结束标记，不认提示符。超时任务保留 pane；`tmux_status` 看池，`tmux_reclaim` 清空闲 pane。没有 tmux 就照常 plain 模式；`install_tmux` 只在用户同意后安装。`TERMIUS_TMUX=off` 关闭自动探测与承载 |
 | root | `run_command`、`run_on_host`、`run_script` 支持 `sudo=true`：由 Termius 输入它保存的主机密码，本服务器既不读也不返回 |
 | 文件 | `put_file` 与 `get_file` 走 Termius 自己的 SFTP 通道：终端零输出、没有 256KB 键盘上限、只有密码的主机也能用（复用 Termius 已持有的 SSH 连接）。`run_script` 在 POSIX 主机上仍通过终端上传脚本；在本地 PowerShell 标签上则把脚本写到本机文件再执行 |
 | session_tag | 所有标签类工具都接受可选的 `session_tag`。完整身份是 `(客户端前缀, session_tag)`：前缀取自进程（`TERMIUS_CLIENT` / `CLAUDECODE` / `DSH_SESSION_ID`，都没有时是 `agent`），tag 取自调用。标签只在完全相同的这一对之内复用与隔离，所以 dsh 调用方和 cc 调用方即便传同一个 tag，也永远看不见、claim 不了、复用不了、关不掉对方的标签。不传 tag 时只能做一次性工作：`run_command` / `run_script`（以及带 `host=` 的 `run_on_host` / `put_file` / `get_file`）开一个临时标签或连接，跑完无论成功失败超时都关掉；`open_local_tab`、claim、读取、发送、`rename_tab` 和 `close_*` 会直接报错并点名 `session_tag` |
@@ -87,7 +88,7 @@
 | `list_terminal_sessions(session_tag?)` | 读取 | 该身份可见的标签：id 前缀、名称、协议、地址、连接状态、`active`、`background`、claim 持有者。带 tag 时：同一 `(客户端前缀, session_tag)` 的标签加上用户标签（标 `user tab`）；其他前缀/其他 tag、临时标签、旧版记录完全隐藏。不带 tag 时：只列用户标签，并说明 agent 标签无法识别 |
 | `read_terminal(session?, lines=40, scrollback=false, new_only=false, session_tag?)` | 读取 | 屏幕最后 `lines` 行、完整历史（上限 200 行），或只取本身份上次读取之后新增的部分。必须传 tag |
 | `shell_info(session?, session_tag?)` | 读取 | 该标签被识别成什么 shell（种类、家族/版本、识别时间，以及 shell 自己产出的那行证据）。从不参考连接协议。必须传 tag |
-| `reset_shell(session?, detect=true, session_tag?)` | **执行** | 忘掉标签缓存的 shell 识别结果；`detect=true` 立即重新探测（标签必须由该 tag claim），`detect=false` 则留给下一条命令去探测。必须传 tag |
+| `reset_shell(session?, detect=true, session_tag?)` | **执行** | 忘掉标签缓存的 shell 识别结果；`detect=true` 立即重新探测（标签必须由该 tag claim），`detect=false` 则留给下一条命令去探测。tmux 模式下拒绝 `detect=true`：探测可能打进用户正在看的任务 pane；attach 之前的缓存仍然有效。必须传 tag |
 | `connect_host(host, dry_run=false, wait=30, new_tab=false, probe=true, session_tag?)` | **执行** | 针对名称等于 `host`（不区分大小写）的已保存主机：复用本身份此前 `connect_host` 打开、且无人 claim 或本就属于你的已连接标签，并 claim 它；否则开一个新标签，最多等 `wait` 秒（上限 120）等它连上并 claim。被别的身份持有的标签绝不接管，也不会背着它再开一个重复的（调用会失败并点出持有者）。存在多个空闲标签属于歧义，同样失败。`new_tab=true` 总是另开。`dry_run` 不开也不 claim，只报告会复用还是新开。新标签会探测 `os`、`kernel`、`arch`、`shell` 与 iproute2 版本，除非 `probe=false`；始终连不上的标签按其自身文字分类。新标签自动命名 `<前缀>-<session_tag>-<主机>`，复用的标签不改名。不带 tag 时只允许 `dry_run` |
 | `open_local_tab(new_tab=false, session_tag?)` | **执行** | 拿到一个属于本身份的本地终端标签。默认在其处于提示符时**复用本身份已有的本地终端标签**；若它正在跑前台程序，会短暂有限地等待后另开一个，绝不打断。`new_tab=true` 总是另开。用户自己的本地终端永不被复用、claim 或触碰。新标签自动命名为 `<前缀>-<session_tag>`，更多标签加 `-2`/`-3`；复用不改名。**新开**标签会把 Termius 窗口带到前台，好让你看得见；复用标签绝不抢焦点；`close_all` 把焦点还回去。必须传 tag。返回的会话 id 可用于 `run_command`、`shell_info`、`rename_tab`、`close_tab`、`close_all` |
 | `rename_tab(session, name, session_tag?)` | **执行** | 重命名**本身份打开的**一个标签；用户标签、别的身份的标签、本身份但被另一个活身份 claim 的标签都会被拒。新标题会被记住，供后续自动编号使用。必须传 tag |
@@ -95,14 +96,17 @@
 | `release_terminal(session, session_tag?)` | claim | 交还输入权（只有持有身份能交）。必须传 tag |
 | `close_tab(session, session_tag?)` | **执行** | 关闭一个标签，但仅限**本身份打开的**。用户标签、别的身份的标签会得到明确的错误；被另一个活身份 claim 的标签同样如此。该标签的归属/claim/shell/脏状态一并清除，于是之后的 `connect_host` 会新开而不是复用一个已死的标签。关闭一个已经关掉的标签也是明确错误。必须传 tag |
 | `close_all(session_tag?)` | **执行** | 关闭本身份打开的所有标签并返回数量。用户或别的身份开的标签永不触碰；本身份但被另一活身份 claim 的标签会报告为未关闭。必须传 tag |
-| `send_text(text, session, session_tag?)` | 输入 | 输入文本但不按回车；含换行会被拒。该 tag 必须持有 claim |
-| `send_key(key, session, session_tag?)` | 输入 | 发送一个固定清单里的控制键。该 tag 必须持有 claim |
-| `run_command(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 一条命令（不含换行），`timeout` 1–600 秒。返回输出与 `exit=N`；命令文本不会回显。PowerShell、cmd、POSIX 与 fish 都可用（标签的 shell 在第一次使用时识别一次）；`sudo=true` 以 root 执行，密码由 Termius 自己输入，且仅限 POSIX shell。带 tag 时：复用本身份的空闲标签，或开一个带 tag 的。不带 tag 时：开一个临时本地终端，跑完总是关掉（所以 `session=` 需要 tag） |
-| `run_bash(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 用 **bash 语义**执行一条命令（不含换行），`timeout` 1–600 秒。命令里含 `&&`、`\|\|`、管道、`$(...)`、重定向或 bash 引号，而目标标签不一定是 POSIX shell 时，用它代替 `run_command`。POSIX 标签与 `run_command` 完全一致；本机 PowerShell、cmd 或 fish 标签则通过一个私有文件把命令交给 Git Bash，标签自己的 shell 从不解析命令文本（引号、`$VAR`、反斜杠、`!`、中文都原样到达 bash）。经 Git Bash 执行后，标签的当前目录会同步为 bash 结束时的目录，下一条 `run_bash` / `run_command` 从这里开始。`exit N` 返回 `exit=N`，命令不存在则返回 bash 的 127。`sudo=true` 仅支持 POSIX。标签选择与临时标签规则和 `run_command` 相同（`session=` 需要 tag） |
-| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false, session_tag?)` | **执行** | 一次调用在一台或最多 20 台主机上跑一条命令：连接（或复用）、claim、执行、释放。逐主机输出与 `exit=N`；某台失败会被报告，其余照跑。`repeat`/`interval` 采样 N 次，第 1 轮跑遍所有主机，然后等 `interval` 秒再进第 2 轮。`keep=true` 让带 tag 的标签保持 claim，需要 tag。`close_after=true` 在所有轮次结束后关掉本次调用新开的带 tag 标签；复用的标签永不关闭，始终连不上的标签保持打开以便诊断。不带 tag 时每台主机用一个临时连接，跑完立即关闭 |
-| `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false, session_tag?)` | **执行** | 运行多行脚本并返回输出与 `exit=N`。在 POSIX 主机上，脚本被上传成临时文件、就地执行、随后删除（有 `#!` 行就按它走，否则用 `sh`，或用 `interpreter` 指定）。在**本地 PowerShell 标签**上，脚本被写到本机文件再由一个小包装器执行，所以脚本文本永远不经过 PowerShell 的解析器（内联时 PowerShell 会重新加引号，脚本失败也可能报 exit 0）；用 `interpreter=`（"powershell"、"bash"、"python3"）指定解释器，或给脚本一个 `#!` 行，两者都没有就直接拒绝——不会拿一个没人指定的语言去跑。带 tag 时复用本身份的空闲标签或开一个带 tag 的；不带 tag 时用临时远程/本地标签并在脚本结束后关闭。`session=` 与 `keep=true` 需要 tag |
+| `send_text(text, session, session_tag?)` | 输入 | 输入文本但不按回车；含换行会被拒。该 tag 必须持有 claim。tmux 模式下先切回并确认控制窗，再输入 |
+| `send_key(key, session, pane?, session_tag?)` | 输入 | 发送一个固定清单里的控制键。该 tag 必须持有 claim。tmux 模式下先切回并确认控制窗；ctrl-c / q / esc 投给正在跑的任务 pane（或显式 `pane='%N'`），其余键投给控制窗。tmux tab 不会因为认不出提示符而被关闭 |
+| `run_command(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 一条命令（不含换行），`timeout` 1–600 秒。返回输出与 `exit=N`；命令文本不会回显。PowerShell、cmd、POSIX 与 fish 都可用（标签的 shell 在第一次使用时识别一次）；`sudo=true` 以 root 执行，密码由 Termius 自己输入，且仅限 POSIX shell。tmux 模式下在任务 pane 里执行，多个调用可并行；超时返回已有输出并标记 `status=running`，保留 pane。带 tag 时：复用本身份的空闲标签，或开一个带 tag 的。不带 tag 时：开一个临时本地终端，跑完总是关掉（所以 `session=` 需要 tag） |
+| `run_bash(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 用 **bash 语义**执行一条命令（不含换行），`timeout` 1–600 秒。命令里含 `&&`、`\|\|`、管道、`$(...)`、重定向或 bash 引号，而目标标签不一定是 POSIX shell 时，用它代替 `run_command`。POSIX 标签与 `run_command` 完全一致；本机 PowerShell、cmd 或 fish 标签则通过一个私有文件把命令交给 Git Bash，标签自己的 shell 从不解析命令文本（引号、`$VAR`、反斜杠、`!`、中文都原样到达 bash）。经 Git Bash 执行后，标签的当前目录会同步为 bash 结束时的目录，下一条 `run_bash` / `run_command` 从这里开始。`exit N` 返回 `exit=N`，命令不存在则返回 bash 的 127。`sudo=true` 仅支持 POSIX。标签选择与临时标签规则和 `run_command` 相同（`session=` 需要 tag）。tmux 模式下同样在任务 pane 里执行 |
+| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false, session_tag?)` | **执行** | 一次调用在一台或最多 20 台主机上跑一条命令：连接（或复用）、claim、执行、释放。逐主机输出与 `exit=N`；某台失败会被报告，其余照跑。`repeat`/`interval` 采样 N 次，第 1 轮跑遍所有主机，然后等 `interval` 秒再进第 2 轮。`keep=true` 让带 tag 的标签保持 claim，需要 tag。`close_after=true` 在所有轮次结束后关掉本次调用新开的带 tag 标签；复用的标签永不关闭，始终连不上的标签保持打开以便诊断。标签处于 tmux 模式时，命令在任务 pane 里执行。不带 tag 时每台主机用一个临时连接，跑完立即关闭 |
+| `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false, session_tag?)` | **执行** | 运行多行脚本并返回输出与 `exit=N`。在 POSIX 主机上，脚本被上传成临时文件、就地执行、随后删除（有 `#!` 行就按它走，否则用 `sh`，或用 `interpreter` 指定）。tmux 模式下脚本先上传成临时文件（SSH 走 SFTP，本机直接落盘），再在任务 pane 里执行，多行脚本不会拼进 `send-keys` 字符串。在**本地 PowerShell 标签**上，脚本被写到本机文件再由一个小包装器执行，所以脚本文本永远不经过 PowerShell 的解析器（内联时 PowerShell 会重新加引号，脚本失败也可能报 exit 0）；用 `interpreter=`（"powershell"、"bash"、"python3"）指定解释器，或给脚本一个 `#!` 行，两者都没有就直接拒绝——不会拿一个没人指定的语言去跑。带 tag 时复用本身份的空闲标签或开一个带 tag 的；不带 tag 时用临时远程/本地标签并在脚本结束后关闭。`session=` 与 `keep=true` 需要 tag |
 | `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false, session_tag?)` | **执行** | 通过标签已有的 SSH/SFTP 连接把文件流式写入主机。终端不打任何字，也没有 256KB 键盘上限；只有密码的主机也能用，因为 Termius 已持有凭据。远端大小总会校验，64MB 以内的文件还会读回 md5 比对。`mode` 写完 chmod。不带 tag 时，`host=` 用一个传完就关的临时连接；`session=` 需要 tag |
 | `get_file(remote_path, host \| session, max_bytes=256*1024*1024, timeout=60, inline=false, keep=false, session_tag?)` | **执行** | 通过 SFTP 把文件流到本机（`TERMIUS_FILE_DIR`，0600），返回路径、大小与 md5；`inline=true` 时小文本也会一并返回。下载前先拿远端大小和 `max_bytes` 比；256MB 的默认值是防误下载的护栏，不是 SFTP 上限，真要拿大文件可以调高。不带 tag 时，`host=` 用一个读完就关的临时连接；`session=` 需要 tag |
+| `tmux_status(session?, session_tag?)` | 读取 | 当前标签的 tmux 状态：会话、控制窗、活动窗口，以及每个 pane 的 control/idle/busy、前台命令、copy-mode、空闲时长与任务 id。用于确认超时任务是否还在跑、pane 池是否收敛。plain 标签会明确报告没有 tmux 状态 |
+| `tmux_reclaim(session?, close_session=false, session_tag?)` | **执行** | 立即销毁空闲任务 pane（busy、copy-mode、用户手开的 pane 一律不碰）。`close_session=true` 时，若没有任务在跑且没有外来 pane，连会话一起关 |
+| `install_tmux(host? \| session? \| session_tag?, package_path?, package_url?, timeout=300)` | **执行** | **先征得用户同意**再安装 tmux。默认用非交互的 awslabs 脚本（`bash <(curl -s .../tmux-install.sh)`），需要 sudo；有保存的 Termius 密码就由它输入，失败会说明原因而不是假装成功。离线可传 `package_path`（本机 .deb/.rpm/.tar.gz）或 `package_url`（在主机上下载）。Windows 只装进 WSL，不装原生。装完重新探测并直接进入 tmux 模式，不需要重连 |
 
 `session` 接受 id 前缀、标签名（主机名；本地标签则是 `Local Terminal`）、地址，或 `list_hosts`
 里的 `#<local_id>`，都不区分大小写。命中多个会连候选一起拒绝。恰好只有一个打开标签时可以省略；
@@ -117,6 +121,35 @@
 （`waiting-for-input`，例如一个不是它创建的密码提示）时，此刻还没有退出码，返回 `exit=?` 与那个
 状态；接着用 `read_terminal` 看、用 `send_key` 送键。没跑完的命令还会把标签堵住：在
 `send_key('ctrl-c')` 被确认真的把干净提示符换回来之前，下一个输入调用会被拒。
+
+## tmux 承载
+
+`connect_host`、`open_local_tab`（新标签）或 `run_on_host`（新标签）拿到 shell 后，会先探测
+tmux。Windows 上探测的是 **WSL 里的 tmux**（`wsl.exe -e sh -c ...`），从不探测原生安装。
+
+- **有 tmux**：tab 常驻 attach 到该主机的一个会话：默认 `agent`；若 `agent` 已被另一个
+  `session_tag`（或另一个客户端身份）占用，则用 `agent-<tag>`。第一个窗口是**控制窗**：
+  单 pane、永不分割，始终保持一个干净 shell 提示符。状态栏带有 `[[KCTMUX]]` 与
+  `>>KC:<窗口>><<`，服务器靠它判断 client 当前在哪个窗口。
+- **任务 pane**：`run_command` / `run_bash` / `run_script` / `run_on_host` 分配一个 pane，
+  用 `tmux send-keys` 把包装后的命令投进去，再轮询 `tmux capture-pane` 等与 plain 模式相同的
+  `kcrc` 结束标记。每窗口最多 4 个 pane，顺序是左右 → 右侧上下 → 左侧上下；第 5 个并发任务
+  开新窗口。**完成判据只认 marker**：窗格边框和状态栏不能被误当成“提示符没回来”。
+- **打字安全**：每次键入前，服务器用从 `tmux show-options -g prefix` 读到的 prefix（从不假设
+  是 `C-b`）和从 `tmux list-windows` 读到的序号（从不假设 0/1）切回控制窗，再读状态栏确认。
+  确认不了就返回错误，**不会向任何 pane 键入**。用户随时可以切到任务窗看输出，agent 下一条
+  命令会自动切回控制窗。tmux 模式下 `send_key` 把 ctrl-c / q / esc 投给正在跑的任务 pane
+  （或显式 `pane=`），而不是当前屏幕上的那个窗格。
+- **超时与复用**：任务在 `timeout` 时仍在跑，就返回已产生的输出并标记 `status=running`，
+  **保留 pane**。空闲 pane 会被复用；超过 `TERMIUS_TMUX_IDLE_TTL`（默认 600 秒）自动回收，
+  也可用 `tmux_reclaim` 立即清理。busy、copy-mode、用户手工 split 的 pane 永不销毁。
+- **没有 tmux**：照常 plain 模式，行为完全不变，返回里会说明缺失。`install_tmux` 只在用户
+  同意后安装：默认 awslabs 脚本，支持离线包，Windows 装进 WSL；装完重新探测并直接继续 tmux
+  模式，不需要重连。`TERMIUS_TMUX=off` 关闭自动探测与承载。
+
+**不要自己驱动 tmux**：不要执行 `tmux attach`、`tmux new-session`、`split-window`、
+`send-keys`、`capture-pane`；也不要为了并行自己多开 tab——布局和 pane 池由服务器管理。
+**看到 tmux 状态栏不代表命令没跑完**，完成判据是结束标记。
 
 ## 输入安全模型
 

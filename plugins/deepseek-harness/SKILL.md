@@ -49,11 +49,42 @@ netstat -ano | grep 9222          # 有监听就正常
 | 传文件 | `put_file`（写入）、`get_file`（取回），走 Termius 自己的 SFTP 通道：终端零输出、无 256KB 上限、密码主机也能用 |
 | 关闭自己开的 tab | `close_tab(session)` 关一个；`close_extra_tabs()` 收尾时只留主 tab；`close_all()` 连主 tab 一起关；用户手开/别的 agent 开的 tab 会拒绝 |
 | 跑完就关 | `run_on_host(..., close_after=true)` 只关这次**新开**的 tab；复用 tab 不关 |
+| 看 tmux pane 池 | `tmux_status`：会话、控制窗、每个 pane 的状态/前台命令/空闲时长 |
+| 立即回收空闲 pane | `tmux_reclaim`：只杀空闲、非 copy-mode、非用户手开的 pane；busy 的一律留下 |
+| 装 tmux | `install_tmux`：**先征得用户同意**再调用；默认用 awslabs 脚本，支持离线包；Windows 装进 WSL |
 | 自己开本地 tab | `open_local_tab()`：默认**复用本会话空闲的** Local Terminal；忙/脏时等一小会再新开，绝不打断；`new_tab=true` 强制新开。自动命名 `<客户端前缀>-<session_tag>`（`dsh-` / `cc-` / `agent-`），可 `run_command` / `shell_info` / `rename_tab` / `close_tab`；不碰用户的 tab |
 | 给 tab 改名 | `rename_tab(session, name)`，只能改本会话自己开的 tab |
 
 **每个 tab 类工具都必须传 `session_tag`**，取值见下面的「身份」一节；不传会退化成看不见的
 一次性临时 tab，或直接报错。
+
+## tmux 承载：一个主机一个 tab，任务在 pane 里并行
+
+连接主机 / 打开本机 tab 后，工具会先探测 tmux（Windows 探 WSL 里的，不探原生）：
+
+- **有 tmux**：tab 常驻 attach 到该主机的 agent 会话（默认 `agent`；被别的 `session_tag`
+  占用时改用 `agent-<tag>`）。会话第一个窗口是**控制窗**（单 pane、永不分割），命令在
+  任务 pane 里跑：每窗口最多 4 个（左右 → 右侧上下 → 左侧上下），第 5 个并发任务开新窗口。
+- **没有 tmux**：不报错，照常 plain 模式，返回值里会说明。需要安装时**先问用户**，再调用
+  `install_tmux`（可传离线安装包；Windows 只装进 WSL）。
+
+agent 的键入**只落在控制窗**：每次键入前工具会切回控制窗并读状态栏标记确认，确认不了就
+返回错误、绝不盲打。所以用户随时可以自己切到任务窗看输出，agent 下一条命令会自动回到控制窗。
+
+**不要做的事**：
+
+- 不要手工 `tmux attach`、`tmux new-session`、`split-window`、`send-keys`、`capture-pane`。
+  会话、窗口、pane 池都由工具管理；自己敲会绕开控制窗确认。
+- 不要因为 tab 里有 tmux 状态栏、窗格边框，或 tab 看起来「忙」就以为命令没跑完：
+  **完成判据是结束标记，不是提示符**。看到状态栏不代表任务没结束。
+- 不要为了并行自己开多个 tab：同一主机的任务用 pane 并行；只有确实要独立 shell 时才
+  `new_tab=true`。
+
+**超时与回收**：任务超时会返回已产生的输出并**保留 pane**（`status=running`）；用
+`send_key('ctrl-c', pane='%N')` 中断，用 `tmux_status` 看 pane 池。空闲 pane 会被复用，
+超过 `TERMIUS_TMUX_IDLE_TTL`（默认 10 分钟）自动回收；`tmux_reclaim` 可立即清理。
+`TERMIUS_TMUX=off` 关闭自动探测与承载。关闭 tab 时只会清理空闲 pane；还有任务在跑就保留
+会话，让任务继续。
 
 ## 主机的三种写法
 
@@ -153,6 +184,9 @@ run_on_host:  tar xzf /tmp/pkg.tgz -C /目标目录
 **POSIX 主机**上脚本内容是**通过终端**上传的（base64 分块打进 shell），**保留 256KB 上限**。
 脚本超过这个量就先 `put_file` 落盘，再 `run_on_host` 执行。
 
+**tmux 模式下**：脚本先上传成临时文件（SSH 走 SFTP，本机直接落盘），再在任务 pane 里执行；
+多行脚本不会拼进 `send-keys` 的字符串，也没有 256KB 的键入上限。执行完删除临时文件。
+
 **本机 PowerShell tab**（`open_local_tab()` 开的）上，`run_script` 走另一条路：脚本和参数写到
 **本机**的临时目录（`%LOCALAPPDATA%\termius-mcp\files\kcscript-xxxx\`），再由一个小包装脚本执行。
 脚本正文**不进终端**，也不经过 PowerShell 的解析层——内联传参会被重新加引号，失败的脚本会报
@@ -196,7 +230,9 @@ run_on_host(hosts=["#142", "#145", "devbox"], command="uptime", repeat=3, interv
   非主 tab；都没有才新开。主 tab 被关掉后，现存最早的那个继任。
 - 如果 tab 正在跑前台程序（`Start-Sleep`、构建、`tail -f`），**不会打断**：先等最多
   `REUSED_PROMPT_WAIT`（5 秒）看它是否回到 prompt；还没回就**另开一个**新 tab，原来的
-  程序继续跑。绝不发 ctrl-c。
+  程序继续跑。绝不发 ctrl-c。tmux 模式下不适用：控制窗始终可用，新任务直接进任务 pane。
+- **tmux 模式下「tab 忙」是正常态**：tab 常驻 attach，不会回到普通提示符。不要因为 attach
+  没返回、或提示符认不出来就关 tab；完成判据是结束标记。任务 pane 的并行与回收见上一节。
 - **每次 open 成功后自动收敛**：本 tag 其余「已连接、光标在 prompt、非 dirty、没被别的
   live tag claim」的非主 tab 会被关闭；忙的、脏的、别人的不动。返回文案会说明用了哪个
   tab、关了哪些、哪些因为什么没关。
