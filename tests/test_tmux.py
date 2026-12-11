@@ -373,9 +373,15 @@ class ControlPage:
         self.typed.append(data)
         if isinstance(data, bytes):
             return True
+        if data == server.TMUX_CLEAR_INPUT:
+            # 行编辑键只清输入行；没有提示符（有程序在跑）时清不出提示符。
+            self._buf = ""
+            if self.prompt_line.startswith("me@box $"):
+                self.prompt_line, self.before = "me@box $", "me@box $ "
+            return True
         self._buf += data
-        if data == "\r":
-            buf, self._buf = self._buf, ""
+        while "\r" in self._buf:
+            buf, self._buf = self._buf.split("\r", 1)
             m = re.search(r"KCS-(kcrc-[0-9a-f]+)", buf)
             if m:
                 mark = m.group(1)
@@ -406,7 +412,32 @@ def test_a_readonly_control_command_does_not_pay_the_settle_wait(monkeypatch, lo
     assert page.reads == 2
     assert all(d < server.SETTLE for d in sleeps)
     assert server.SETTLE not in sleeps
-    assert sleeps == [server.TMUX_TYPE_GAP, server.TMUX_POLL_FAST]
+    assert sleeps == [server.TMUX_POLL_FAST]
+
+
+def test_a_control_command_types_the_body_and_the_enter_in_one_input(monkeypatch, lockdir):
+    page = ControlPage()
+    record_sleeps(monkeypatch)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest"}, tmux_state(), "tmux list-windows",
+        readonly=True))
+    assert out["status"] == "done"
+    # 正文与回车同一次 input：中间没有可被外部 select-window 插进来的空档。
+    assert len(page.typed) == 1
+    assert "KCS-" in page.typed[0] and page.typed[0].endswith("\r")
+
+
+def test_a_half_typed_command_on_the_control_line_is_cleared(monkeypatch, lockdir):
+    page = ControlPage(prompt_line="me@box $ tmux list-",
+                       before="me@box $ tmux list-")
+    record_sleeps(monkeypatch)
+    monkeypatch.setattr(server, "TMUX_PROMPT_WAIT", 0.01)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest"}, tmux_state(), "tmux list-windows",
+        readonly=True))
+    assert out["status"] == "done"
+    assert page.typed[0] == server.TMUX_CLEAR_INPUT
+    assert any("KCS-" in str(x) and str(x).endswith("\r") for x in page.typed[1:])
 
 
 def test_a_write_control_command_still_does_the_settle_stability_check(monkeypatch, lockdir):
@@ -441,7 +472,9 @@ def test_a_control_command_is_refused_when_the_control_pane_is_not_at_a_prompt(
             run(server._tmux_control_locked(
                 page, {"id": TAB, "name": "itest"}, tmux_state(),
                 "tmux list-windows", readonly=readonly))
-    assert page.typed == []
+    # 只试行编辑键（清不掉说明真有程序占着），命令正文一个字都没发。
+    assert page.typed == [server.TMUX_CLEAR_INPUT] * 2
+    assert all("KCS-" not in str(x) for x in page.typed)
 
 
 def test_a_control_command_is_refused_when_the_tab_left_tmux(monkeypatch, lockdir):
@@ -535,10 +568,10 @@ def test_a_short_pane_command_is_decided_without_a_fixed_poll_wait(monkeypatch, 
 
 def test_remove_returns_even_when_the_poller_swallows_cancellation(monkeypatch):
     monkeypatch.setattr(server, "_TMUX_POLLERS", {})
-    stop = None
+    release = None
 
-    async def swallow_cancels(self):
-        while not stop.is_set():
+    async def swallow_cancels(self, stop):
+        while not release.is_set():
             try:
                 await asyncio.sleep(3600)
             except asyncio.CancelledError:
@@ -547,8 +580,8 @@ def test_remove_returns_even_when_the_poller_swallows_cancellation(monkeypatch):
     monkeypatch.setattr(server._TmuxPanePoller, "_run", swallow_cancels)
 
     async def body():
-        nonlocal stop
-        stop = asyncio.Event()
+        nonlocal release
+        release = asyncio.Event()
         tab = "poller-tab"
         poller = server._TmuxPanePoller(tab, {}, {}, None)
         server._TMUX_POLLERS[tab] = poller
@@ -558,7 +591,7 @@ def test_remove_returns_even_when_the_poller_swallows_cancellation(monkeypatch):
         await asyncio.wait_for(poller.remove(waiter), timeout=0.5)
         assert tab not in server._TMUX_POLLERS
         assert poller.task.cancelling() >= 1
-        stop.set()
+        release.set()
         poller.task.cancel()
         for _ in range(3):
             await asyncio.sleep(0)
@@ -567,10 +600,43 @@ def test_remove_returns_even_when_the_poller_swallows_cancellation(monkeypatch):
     run(body())
 
 
+def test_a_poller_that_lost_its_cancellation_still_exits(monkeypatch, lockdir):
+    monkeypatch.setattr(server, "_TMUX_POLLERS", {})
+
+    async def body():
+        poller = server._TmuxPanePoller("poller-tab", {"id": "poller-tab"}, {}, None)
+        await asyncio.sleep(0)             # 停到 wake.wait()
+        # 模拟 remove 已置 stop、cancel 被 3.11 的 wait_for 吞掉：只送达 stop。
+        poller._stop.set()
+        poller.wake.set()
+        await asyncio.wait_for(poller.task, timeout=0.5)
+        assert poller.task.done()
+
+    run(body())
+
+
+def test_remove_leaves_no_pending_poller_task(monkeypatch, lockdir):
+    monkeypatch.setattr(server, "_TMUX_POLLERS", {})
+
+    async def body():
+        tab = "poller-tab"
+        poller = server._TmuxPanePoller(tab, {"id": tab}, {}, None)
+        server._TMUX_POLLERS[tab] = poller
+        waiter = server._TmuxPaneWaiter("%3", "KCS-m", "m", None)
+        poller.add(waiter)
+        await asyncio.sleep(0)
+        await poller.remove(waiter)
+        await asyncio.wait_for(poller.task, timeout=0.5)
+        assert poller.task.done()
+        assert tab not in server._TMUX_POLLERS
+
+    run(body())
+
+
 def test_add_replaces_a_cancelling_poller_task(monkeypatch):
     monkeypatch.setattr(server, "_TMUX_POLLERS", {})
 
-    async def wait_forever(self):
+    async def wait_forever(self, stop):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(server._TmuxPanePoller, "_run", wait_forever)
@@ -597,7 +663,7 @@ def test_add_replaces_a_cancelling_poller_task(monkeypatch):
 def test_add_does_not_overwrite_another_pollers_registration(monkeypatch):
     monkeypatch.setattr(server, "_TMUX_POLLERS", {})
 
-    async def wait_forever(self):
+    async def wait_forever(self, stop):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(server._TmuxPanePoller, "_run", wait_forever)

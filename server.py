@@ -4592,8 +4592,13 @@ TMUX_ATTACH_WAIT = 12.0
 # 短命令第一次判定只需一个很短的 sleep；长命令到封顶后也不再频繁占用控制窗。
 TMUX_POLL = float(os.environ.get("TERMIUS_TMUX_POLL", "0.5"))
 TMUX_POLL_FAST = float(os.environ.get("TERMIUS_TMUX_POLL_FAST", "0.04"))
-# 控制窗里“正文”与 Enter 之间的最小间隔；命令本身已经按顺序送达 CDP。
+# 初始化 / attach 时把一行命令键入 tab 自己的 shell，正文与回车之间的最小间隔。
+# 控制窗命令不再用它：正文与回车必须同一次送达（见 _tmux_control_locked）。
 TMUX_TYPE_GAP = float(os.environ.get("TERMIUS_TMUX_TYPE_GAP", "0.02"))
+# 控制窗输入行上可能残留“已键入但没执行”的半条命令（用户手敲了一半，或正文与
+# 回车之间被外部切窗撞开）。Ctrl-U + Ctrl-K 清空整行；它们不发回车，不会执行
+# 任何残留内容。
+TMUX_CLEAR_INPUT = "\x15\x0b"
 # 控制命令的结束标记会先于提示符重绘出现；等一瞬间提示符，不算放松安全判据。
 TMUX_PROMPT_WAIT = 0.5
 # 空闲 pane 保留多久再回收；默认 10 分钟。
@@ -5259,6 +5264,25 @@ async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> dict:
                        "没有向任何 pane 键入命令。请人工确认 tab 后重试。")
 
 
+async def _tmux_clear_control_input(p: Page, s: dict, tm: dict) -> dict | None:
+    """清掉控制窗输入行上的残留文字，返回清空后的读屏；清不掉（真有程序占着
+    控制窗）返回 None。只发行编辑键、绝不发回车，所以不可能执行残留内容。"""
+    await p.call("input", s["id"], TMUX_CLEAR_INPUT)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TMUX_PROMPT_WAIT
+    delay = TMUX_POLL_FAST
+    while True:
+        await asyncio.sleep(delay)
+        data = await p.call("read", s["id"])
+        if _tmux_active_window(data) != tm.get("control_name"):
+            return None
+        if _at_prompt(data):
+            return data
+        if loop.time() >= deadline:
+            return None
+        delay = _tmux_next_poll(delay)
+
+
 async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
                                timeout: int = TMUX_SHELL_TIMEOUT,
                                readonly: bool = False) -> dict:
@@ -5275,15 +5299,11 @@ async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
     if _tmux_active_window(data) != tm.get("control_name"):
         raise RuntimeError("控制窗确认失败；没有键入。")
     if not _at_prompt(data):
-        # 上一条控制命令的结束标记可能先于提示符重绘被读到。等提示符出现；
-        # 真有程序占着控制窗时，等到超时仍然拒绝键入。
+        # 上一条控制命令的结束标记可能先于提示符重绘被读到。先等提示符出现。
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TMUX_PROMPT_WAIT
         delay = TMUX_POLL_FAST
-        while not _at_prompt(data):
-            if loop.time() >= deadline:
-                raise RuntimeError("控制窗当前不在 shell 提示符上（有程序在里面运行？）；"
-                                   "没有键入。任务 pane 不受影响。")
+        while not _at_prompt(data) and loop.time() < deadline:
             await asyncio.sleep(delay)
             delay = _tmux_next_poll(delay)
             data = await p.call("read", s["id"])
@@ -5291,6 +5311,14 @@ async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
                 data = await _tmux_enter_control(p, s, tm)
                 if _tmux_active_window(data) != tm.get("control_name"):
                     raise RuntimeError("控制窗确认失败；没有键入。")
+        if not _at_prompt(data):
+            # 控制窗里可能残留一条已键入、未执行的命令（用户手敲了一半，或正文与
+            # 回车之间被外部切窗撞开）。shell 会把光标停在这行文字上，_at_prompt
+            # 永远为假；先清掉这行再继续。清不掉说明真有程序占着控制窗，仍然拒绝。
+            data = await _tmux_clear_control_input(p, s, tm)
+            if data is None or not _at_prompt(data):
+                raise RuntimeError("控制窗当前不在 shell 提示符上（有程序在里面运行？）；"
+                                   "没有键入。任务 pane 不受影响。")
     if not readonly:
         await asyncio.sleep(SETTLE)
         again = await p.call("read", s["id"])
@@ -5303,9 +5331,9 @@ async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
     mark = _rc_mark()
     start = f"KCS-{mark}"
     wrapped = f"printf '\\n{start}\\n'; " + _with_rc_posix(script, mark)
-    await p.call("input", s["id"], wrapped)
-    await asyncio.sleep(TMUX_TYPE_GAP)
-    await p.call("input", s["id"], "\r")
+    # 正文和回车必须在同一次 input 里送达：两次输入之间的空档正是外部切窗插进来
+    # 的窗口，回车会落到别的 pane，控制窗留下半条未执行的命令。
+    await p.call("input", s["id"], wrapped + "\r")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     delay = TMUX_POLL_FAST
@@ -5734,17 +5762,24 @@ class _TmuxPanePoller:
         self.wake = asyncio.Event()
         self.fast = False
         self.round = 0
-        self.task = asyncio.create_task(self._run())
+        # 每条 _run 有自己的退场信号。取消只是请求：3.11 的 wait_for 有时会吞掉
+        # CancelledError，任务会继续跑到 Event.wait() 停住；stop 信号让它在下一次
+        # 循环时无条件退出，不会变成 GC 时才报警的 pending task。
+        self._stop = asyncio.Event()
+        self.task = asyncio.create_task(self._run(self._stop))
         self.task.add_done_callback(_tmux_background_done)
 
     def add(self, waiter: _TmuxPaneWaiter) -> None:
         self.waiters[waiter.pane] = waiter
         self.page = waiter.page
         self.fast = True
-        if self.task.done() or self.task.cancelling():
+        if self._stop.is_set() or self.task.done() or self.task.cancelling():
             # cancel() 只是请求；任务可能已结束，也可能吞掉取消停死在 Event.wait()
-            # （Python 3.11 的 wait_for 竞态）。此时它不会再轮询，另起一条。
-            self.task = asyncio.create_task(self._run())
+            # （Python 3.11 的 wait_for 竞态）。此时它不会再轮询，另起一条；旧任务
+            # 的 stop 已经置位，醒来后会自己退出。
+            self._stop.set()
+            self._stop = asyncio.Event()
+            self.task = asyncio.create_task(self._run(self._stop))
             self.task.add_done_callback(_tmux_background_done)
             current = _TMUX_POLLERS.get(self.tab_id)
             if current is None or current is self:
@@ -5763,15 +5798,16 @@ class _TmuxPanePoller:
         else:
             if _TMUX_POLLERS.get(self.tab_id) is self:
                 _TMUX_POLLERS.pop(self.tab_id, None)
+            # 先置 stop 再 cancel：即使取消被 wait_for 吞掉，任务醒来也会看到 stop
+            # 并退出。不能 await 它：那会把整条命令永久挂死（上一轮的死锁）。
+            self._stop.set()
             self.task.cancel()
-            # 不能 await：cancel() 只是请求。若它落在 _run 的 wait_for 上且
-            # wake 同时到达，3.11 的 wait_for 会吞掉 CancelledError，任务继续
-            # 跑到 Event.wait() 永不结束；await 它就会把整条命令永久挂死。
+            self.wake.set()
 
-    async def _run(self) -> None:
+    async def _run(self, stop: asyncio.Event) -> None:
         delay = TMUX_POLL_FAST
         try:
-            while True:
+            while not stop.is_set():
                 if self.fast:
                     delay = TMUX_POLL_FAST
                     self.fast = False
@@ -5788,6 +5824,8 @@ class _TmuxPanePoller:
                     raise
                 except Exception:
                     done = set()
+                if stop.is_set():
+                    break
                 self.round += 1
                 fresh = [w for w in pending if w.pane in done and not w.finished]
                 if fresh:
@@ -5804,6 +5842,8 @@ class _TmuxPanePoller:
                         w.result = results.get(w.pane)
                         w.finished = True
                         w.event.set()
+                if stop.is_set():
+                    break
                 try:
                     await asyncio.wait_for(self.wake.wait(), timeout=delay)
                 except asyncio.TimeoutError:
