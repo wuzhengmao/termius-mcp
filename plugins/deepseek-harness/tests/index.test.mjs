@@ -94,6 +94,7 @@ test('apply 同步注册 skill，且不返回任何值', () => {
   assert.equal(skills.length, 1)
   assert.equal(skills[0].name, 'termius-remote-ops')
   assert.ok(skills[0].content.length > 1000)
+  assert.equal(typeof skills[0].source, 'string')
 })
 
 test('systemPrompt 服务存在时注册常驻约定段，name/order/text 正确', () => {

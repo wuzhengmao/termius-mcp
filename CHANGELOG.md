@@ -98,6 +98,12 @@
   is justified, and `close_extra_tabs` at the end of a task).
 
 ### Fixed
+- `plugins/deepseek-harness/` 注册 skill 时补上 `source: "bundled"`。DSH 的
+  `skills.register()` 只给 `invocation` / `provider` 补默认值，`source` 没有默认：
+  缺了它注册能通过、skill catalog 也照常列出来，但真正 `<skill>` 加载时抛
+  `loaded skill "termius-remote-ops" source must be a string`，技能等于装了用不了。
+  这是按 `@deepseek-ai/dsh-skill` 的 `validateDefinition()` 要求补的，官方内置技能
+  （如 `dsh-skill-office`）用的也是 `"bundled"`。
 - `plugins/deepseek-harness/` 现在轮询等待宿主的 `mcpManager`，不再取一次就放弃。
   `mcpManager` 由别的插件（`@deepseek-ai/dsh-mcp-manager`）提供，而 DSH 不保证本包
   `apply` 晚于它就绪：此前 `bootstrapMcpServer` 里一次性 `ctx.get('mcpManager')` 取不到

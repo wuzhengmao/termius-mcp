@@ -123,6 +123,10 @@ export function apply(ctx, config) {
       name: skill.name,
       description: skill.description,
       content: skill.content,
+      // DSH 的 skill 定义要求 source 是字符串：register() 只给 invocation / provider
+      // 补默认值，source 没有默认，缺了它注册能过、catalog 也列得出来，但真正
+      // `skill` 加载时会抛 `loaded skill "<name>" source must be a string`。
+      source: 'bundled',
     })
     log('info', `已注册 skill：${skill.name}`)
     return () => {
