@@ -5421,17 +5421,23 @@ def _tmux_parse_windows(lines: list[str]) -> list[dict]:
 def _tmux_parse_panes(lines: list[str]) -> list[dict]:
     out = []
     for ln in lines or []:
-        parts = ANSI.sub("", ln).strip().split("|", 11)
-        if len(parts) < 12:
+        parts = ANSI.sub("", ln).strip().split("|", 12)
+        if len(parts) < 13:
             continue
         try:
             since = float(parts[6] or 0)
         except ValueError:
             since = 0.0
+        # @agent_done 一旦置上就说明那条命令的结束标记已经回来过。此时若 @agent_state
+        # 还停在 busy，只可能是收尾的那次 set-option 没执行到（进程被重启、tab 掉线）。
+        # 以 done 为准判空闲，否则这个 pane 会被永久当成忙，再也不被复用。
+        state = parts[5].strip()
+        if state == "busy" and parts[12].strip():
+            state = "idle"
         out.append({
             "window": parts[0].strip(), "id": parts[1].strip(),
             "index": parts[2].strip(), "cmd": parts[3].strip(),
-            "mode": parts[4].strip(), "state": parts[5].strip(),
+            "mode": parts[4].strip(), "state": state,
             "since": since, "task": parts[7].strip(),
             "left": int(parts[8] or 0), "top": int(parts[9] or 0),
             "width": int(parts[10] or 0), "height": int(parts[11] or 0),
@@ -6440,7 +6446,8 @@ async def _tmux_control(p: Page, s: dict, tm: dict, script: str,
 TMUX_WIN_FMT = ("#{window_id}|#{window_index}|#{window_name}|#{@agent_window}")
 TMUX_PANE_FMT = ("#{window_id}|#{pane_id}|#{pane_index}|#{pane_current_command}|"
                  "#{pane_in_mode}|#{@agent_state}|#{@agent_since}|#{@agent_task}|"
-                 "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}")
+                 "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|"
+                 "#{@agent_done}")
 
 
 def _tmux_apply_control(tm: dict, windows: list[dict],

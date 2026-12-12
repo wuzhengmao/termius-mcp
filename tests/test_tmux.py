@@ -1521,3 +1521,26 @@ def test_install_treats_a_fish_tab_as_native(monkeypatch):
     got, asked = _needs_wsl(monkeypatch, "fish")
     assert got is False
     assert asked == []
+
+# --- pane 表解析：@agent_done 优先于残留的 @agent_state -------------------------
+
+def test_a_pane_that_already_reported_done_counts_as_idle():
+    """收尾那次 set-option 没跑到（进程被重启、tab 掉线）时，@agent_state 会永远停在
+    busy。@agent_done 已经置上就说明结束标记回来过，必须按空闲算，否则这个 pane 再也
+    不会被复用，只能等 idle TTL 收走。"""
+    rows = ["@0|%1|1|bash|0|busy|1797000000|task-dead|0|0|80|40|1"]
+    got = server._tmux_parse_panes(rows)
+    assert got[0]["state"] == "idle"
+
+
+def test_a_busy_pane_without_the_done_mark_stays_busy():
+    rows = ["@0|%1|1|bash|0|busy|1797000000|task-live|0|0|80|40|"]
+    got = server._tmux_parse_panes(rows)
+    assert got[0]["state"] == "busy"
+
+
+def test_the_control_pane_survives_the_extra_field():
+    rows = ["@0|%0|0|bash|0|control|1797000000||0|0|80|40|"]
+    got = server._tmux_parse_panes(rows)
+    assert got[0]["state"] == server.TMUX_CONTROL_STATE
+    assert got[0]["window"] == "@0"
