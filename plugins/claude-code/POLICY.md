@@ -13,3 +13,4 @@
 - 远程重启服务、删文件、改配置等破坏性操作，执行前先说明影响，等待用户确认。
 - 短命令用 `run_command`，多行或长命令用 `run_script`；不要用宿主 `ssh` / `scp` / `rsync`。
 - 远程日志先在远端裁剪（`grep` / `tail` / `sort -u`，**在 Termius tab 里执行**）再把结果带回，避免撑爆上下文。
+- **派 Claude Code 干活时必须同时做两件事**，否则它既不会用 Termius、也用不了：① `claude_code` 调用传 `allowedTools`，至少含 `mcp__plugin_termius-mcp_termius__open_local_tab`（本机）或 `connect_host` / `run_on_host`（远程），再加它实际要用的执行工具与 `close_extra_tabs`——它默认只自带 `mcp__dsh__shell`，Termius 工具一调就被权限层拦下；② 任务书写明「本机与远程命令一律走 Termius，每次带 `session_tag=<CC 工作目录名>`，不要用内置 `Bash`」。CC 的工具名带插件前缀 `mcp__plugin_termius-mcp_termius__`，不是这边的 `mcp__termius__`。它会落在共享 `agent` 会话里自己的 `cc-<tag>` window，与 DSH 的 `dsh-<tag>` 并列，同一主机仍是同一个 tab。

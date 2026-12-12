@@ -140,6 +140,96 @@ MCP 协议层拿不到调用方的会话身份，而 DSH 是**单进程多会话
 - 因此 DSH 和 Claude Code 即使传同一个 tag，也各开各的 tab：`dsh-default-workspace` 与
   `cc-default-workspace`。
 
+## 派子代理：让 Claude Code 也走 Termius
+
+把活派给 Claude Code（`claude_code` 工具）时，它**默认既不会用 Termius，也用不了**。
+这是两层独立的原因，必须各自处理——只写任务书解决不了权限，只给权限解决不了习惯。
+
+### 第一层：权限（不处理就根本调不动）
+
+`dsh-claude-delegate` 起子进程时 `allowedTools` 默认是**空数组**，只自动补一个
+`mcp__dsh__shell`。于是 Claude Code 里那 25 个 Termius 工具**装了、加载了，但一调就被拦下**：
+
+```
+Claude requested permissions to use mcp__plugin_termius-mcp_termius__run_command,
+but you haven't granted it yet.
+```
+
+派活时必须显式预授权，否则任务书里写再多「走 Termius」都是空话。
+
+### 第二层：工具名不一样
+
+| | DSH | Claude Code |
+| --- | --- | --- |
+| Termius 工具 | `mcp__termius__run_command` | `mcp__plugin_termius-mcp_termius__run_command` |
+
+Claude Code 装的是它自己插件市场里的 termius-mcp，server 名带 `plugin-<包名>_<server>` 前缀。
+**任务书里的工具名要按接收方写**——给 CC 的任务书写 `mcp__termius__*`，它找不到。
+
+### 派活的准确写法
+
+```js
+claude_code({
+  task: "……（含下面那段硬约束）",
+  cwd: "/home/wuzm/git/tmux-mcp",
+  allowedTools: [
+    "Read", "Write", "Edit", "Glob", "Grep", "Bash",
+    "mcp__plugin_termius-mcp_termius__open_local_tab",
+    "mcp__plugin_termius-mcp_termius__run_command",
+    "mcp__plugin_termius-mcp_termius__run_script",
+    "mcp__plugin_termius-mcp_termius__close_extra_tabs",
+  ],
+  maxTurns: 300,
+  run_in_background: true,
+})
+```
+
+内置工具按需给；Termius 侧至少要 `open_local_tab`（本机）或
+`connect_host` / `run_on_host`（远程），加上它实际要用的执行工具与 `close_extra_tabs`。
+远程主机还要按需加 `put_file` / `get_file` / `list_hosts`。
+
+### 任务书里要抄的硬约束
+
+````markdown
+## 命令执行（硬约束）
+- 本机与远程的所有命令一律走 Termius MCP，工具名前缀是
+  `mcp__plugin_termius-mcp_termius__`（不是 `mcp__termius__`）。
+- 每次调用都传 `session_tag="<当前工作目录名>"`。不传会跑进看不见的一次性临时 tab，跑完即关。
+- 本机用 `open_local_tab(session_tag=...)` 拿 tab，再 `run_command` / `run_script`；
+  远程用 `connect_host` / `run_on_host`（同样带 `session_tag`）。
+- 不要用内置 `Bash` 跑命令。只有 Termius 本身不可用（CDP 连不上）才退回，
+  并在报告里写明退回原因。
+- 命令可能超过 30 秒（构建、测试、装包）就显式传 `timeout`：`run_command` / `run_on_host`
+  默认 30 秒，`run_script` 默认 120 秒。
+- 文件读写与检索仍用 `Read` / `Write` / `Edit` / `Grep` / `Glob`，不要用 `cat` / `sed` /
+  `grep` / `find` 代劳。
+- 收尾调 `close_extra_tabs(session_tag=...)`，只保留主 tab。
+````
+
+### 它会落在哪个 window
+
+CC 的身份前缀是 `cc`（`CLAUDECODE`），所以它进共享 tmux 会话 `agent` 后拿到自己的
+`cc-<tag>` window，`@agent_owner=cc/<tag>`。**同一个主机、同一个 Termius tab**，与 DSH 的
+`dsh-<tag>` 窗口并列——多派几个 CC 也不会多开 tab，这正是「一主机一 tab、任务在 pane 里并行」。
+
+反过来也成立：CC 看不见、也关不掉 `dsh-` 的窗口，DSH 也看不见它的。这是设计，不是缺陷。
+
+### 怎么确认它真的走了 Termius
+
+`tmux_status` 只列**本客户端自己的**窗口，看不到 CC 的。要核对就跑一条原生 tmux 命令：
+
+```
+tmux list-windows -a -F '#{session_name}:#{window_index} #{window_name} #{@agent_owner}'
+```
+
+出现 `cc-<tag>` 那一行，说明它确实接进来了。
+
+更直接的证据是让它自己报告：任务书里要求把 `TMUX=` 与 `TMUX_PANE=` 的实测值写进回复。
+非空且 `TMUX_PANE` 形如 `%N`，就证明命令落在 tmux pane 里，而不是它自己的进程树。
+
+派完没看到 `cc-<tag>` 窗口，通常只有两种原因：忘了传 `allowedTools`（权限拦截），
+或它偷懒用了内置 `Bash`（任务书约束没写到位）。
+
 ## 典型工作流
 
 **查日志**
