@@ -195,6 +195,27 @@
   Windows 的 PowerShell / cmd tab 会在本 `(client, session_tag)` 打开的 tab 上一次性设置
   同样的环境变量（不挂在每条命令前面），Git Bash 脚本也会在开头 `export`；这两条通道
   同样不再进分页器。
+- Windows 主机上 tmux 探测彻底失效：SSH 连 Windows 时 Termius 给的默认 shell 往往是
+  Git Bash，它是 POSIX、能跑 `sh -c`，但 `tmux` 并不在里面。旧判据只看 shell 种类，于是
+  直接在 Git Bash 上判「该主机没有 tmux」，而 WSL 里其实装着一个，tmux 承载整个没生效。
+  现在探测分两步：先问本机（`tmux -V`），再问 `wsl.exe -e sh -c 'tmux -V'`；**只有
+  `uname -s` 报 MINGW/MSYS/CYGWIN 才去问 WSL**，Linux 主机上绝不碰 WSL。探测结果带上
+  `tmux_wsl`，之后 attach、configure、pick/kill session 与带外通道都自动经 `wsl.exe`。
+  `install_tmux` 用同一判据（`_tmux_needs_wsl`）决定是否装进 WSL。
+- `run_script` 在 WSL tmux 里跨文件系统边界失效：脚本上传到 `/tmp` 再原样执行，可 SFTP
+  是 Windows 侧在写盘、执行却发生在 WSL 的 pane 里——两边 `/tmp` 不是同一个目录，上传
+  成功也找不到文件，实测报 `SFTP upload failed`。现在按盘符路径求出两套坐标：脚本写成
+  `C:/Users/.../Temp/x.sh`，执行用 `/mnt/c/Users/.../Temp/x.sh`；Windows 临时目录问不到时
+  明确报错而不是瞎猜一个 `/tmp`。坐标算一次就写回状态文件，省掉后续重复探测。
+- pane 在进程重启后永久卡在 busy：状态记在 tmux 的 pane 选项里，跑任务置
+  `@agent_state busy`，收尾置 `idle` + `@agent_done 1`，而收尾那一步和命令本体是两条独立
+  的 `set-option`。进程在两者之间被重启（改完代码重启 MCP 就会碰上）就留下半截状态：
+  `@agent_state` 永远停在 busy，`@agent_done` 却已经是 1。结果是该 pane 被判成一直在跑
+  任务，再也不被复用，`tmux_reclaim` 也不收，只能等 idle TTL，用户看到 pane 越堆越多。
+  解析 pane 表时把 `@agent_done` 一并取回，done 非空而 state 仍是 busy 就按空闲算；
+  真正在跑的 pane，`@agent_done` 是空的，不会被误判。
+- 版本号 bump：`dsh-termius-mcp` 0.3.0 → 0.3.1、`cc-termius-mcp` 0.2.0 → 0.2.1
+  （Claude Code 的 `plugin.json` 与 marketplace 清单同步）。
 
 ## 0.14.0 - 2026-12-07
 

@@ -1,6 +1,6 @@
 {
   "name": "cc-termius-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Claude Code plugin: registers the termius MCP server and the termius-remote-ops skill, provisioning its Python runtime on first run.",
   "license": "MIT",
