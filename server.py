@@ -301,7 +301,12 @@ class Page:
             return res.get("result", {}).get("value")
 
     async def call(self, fn: str, *args):
-        return await self.eval(f"window.__kc.{fn}({', '.join(json.dumps(a) for a in args)})")
+        # bytes 过不了 json.dumps（TypeError: Object of type bytes is not JSON
+        # serializable）。按键类参数本来就是单字节控制字符，latin-1 一一对应，
+        # 在这里兜一道，免得任何一处忘了转就把整条命令打断在序列化上。
+        safe = [a.decode("latin-1") if isinstance(a, (bytes, bytearray)) else a
+                for a in args]
+        return await self.eval(f"window.__kc.{fn}({', '.join(json.dumps(a) for a in safe)})")
 
 
 # ---------- filtering -------------------------------------------------------
@@ -4661,6 +4666,16 @@ def _tmux_key_bytes(name: str) -> bytes | None:
     return None
 
 
+def _tmux_key_text(data: bytes) -> str:
+    """把 _tmux_key_bytes 的字节转成能过 json 的字符串。
+
+    `Page.call` 用 json.dumps 拼 CDP 表达式，bytes 过不去（TypeError:
+    Object of type bytes is not JSON serializable）。控制字符 \x00-\x1f 在
+    latin-1 与 unicode 同码位，解码后原样到达 Termius 的 terminal.input，
+    仍然是一个按键。绝不能用 utf-8 解：0x80 以上会抛 UnicodeDecodeError。"""
+    return data.decode("latin-1")
+
+
 def _tmux_parse_prefix(body: list[str]) -> str | None:
     """`tmux show-options -g prefix` 的输出里取键名（例如 C-b）。"""
     for ln in body or []:
@@ -5208,7 +5223,7 @@ async def _tmux_command_mode(p: Page, s: dict, tm: dict, command: str) -> None:
     prefix = _tmux_key_bytes(tm.get("prefix") or "")
     if not prefix:
         raise RuntimeError("没有可用的 tmux prefix；不键入。")
-    await p.call("input", s["id"], prefix)
+    await p.call("input", s["id"], _tmux_key_text(prefix))
     await asyncio.sleep(0.05)
     await p.call("input", s["id"], ":")
     await asyncio.sleep(0.05)
@@ -5233,7 +5248,7 @@ async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> dict:
         prefix = _tmux_key_bytes(tm.get("prefix") or "")
         if not prefix:
             raise RuntimeError("tmux prefix 无法解析；没有键入任何东西。")
-        await p.call("input", s["id"], prefix)
+        await p.call("input", s["id"], _tmux_key_text(prefix))
         await asyncio.sleep(TMUX_TYPE_GAP)
         await p.call("input", s["id"], str(index))
     else:
