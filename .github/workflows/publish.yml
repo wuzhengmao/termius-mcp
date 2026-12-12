@@ -67,6 +67,29 @@ jobs:
           NPM_DIST_TAG: ${{ inputs.tag }}
         run: npm publish --tag "$NPM_DIST_TAG" --access public --provenance
 
+      - name: Trigger npmmirror sync
+        # npmmirror 经常长时间不同步新版本，主动触发一次让国内用户能立刻装到；
+        # 这一步只是尽力而为，失败绝不能让已经成功的发布被判成失败。
+        continue-on-error: true
+        shell: bash
+        run: |
+          package_name="$(node -p "require('./package.json').name")"
+          sync_url="https://registry.npmmirror.com/-/package/${package_name}/syncs"
+          echo "触发 npmmirror 同步：${package_name}"
+          for attempt in 1 2 3; do
+            # -f：HTTP 非 2xx 时 curl 返回非 0；-o /dev/null：丢弃响应体；-w 只取状态码
+            if http_status="$(curl -fsS -o /dev/null -w '%{http_code}' -X PUT "${sync_url}")"; then
+              echo "第 ${attempt} 次触发成功（HTTP ${http_status}），已请求 ${package_name} 同步。"
+              exit 0
+            fi
+            echo "第 ${attempt} 次触发失败（HTTP ${http_status:-000}）：${package_name}"
+            if [ "${attempt}" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          echo "::warning::npmmirror 同步触发连续 3 次失败，镜像可能不会自动更新：${package_name}"
+          exit 0
+
   publish-deepseek-harness:
     name: Publish dsh-termius-mcp
     if: inputs.package == 'deepseek-harness' || inputs.package == 'both'
@@ -104,3 +127,26 @@ jobs:
         env:
           NPM_DIST_TAG: ${{ inputs.tag }}
         run: npm publish --tag "$NPM_DIST_TAG" --access public --provenance
+
+      - name: Trigger npmmirror sync
+        # npmmirror 经常长时间不同步新版本，主动触发一次让国内用户能立刻装到；
+        # 这一步只是尽力而为，失败绝不能让已经成功的发布被判成失败。
+        continue-on-error: true
+        shell: bash
+        run: |
+          package_name="$(node -p "require('./package.json').name")"
+          sync_url="https://registry.npmmirror.com/-/package/${package_name}/syncs"
+          echo "触发 npmmirror 同步：${package_name}"
+          for attempt in 1 2 3; do
+            # -f：HTTP 非 2xx 时 curl 返回非 0；-o /dev/null：丢弃响应体；-w 只取状态码
+            if http_status="$(curl -fsS -o /dev/null -w '%{http_code}' -X PUT "${sync_url}")"; then
+              echo "第 ${attempt} 次触发成功（HTTP ${http_status}），已请求 ${package_name} 同步。"
+              exit 0
+            fi
+            echo "第 ${attempt} 次触发失败（HTTP ${http_status:-000}）：${package_name}"
+            if [ "${attempt}" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          echo "::warning::npmmirror 同步触发连续 3 次失败，镜像可能不会自动更新：${package_name}"
+          exit 0
