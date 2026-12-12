@@ -221,17 +221,24 @@ tmux hosting
   Commands from run_command / run_bash / run_script / run_on_host fill a window in the
   order left/right, then right top/bottom, then left top/bottom; a task that arrives when
   every window is full opens another work window.
-- Your keystrokes go ONLY to the control pane. Every typing tool first switches back to
-  it with the tmux prefix read from tmux itself, selects that pane, and confirms both the
-  active window and the active pane marker on the status bar; when it cannot confirm, it
-  returns an error and types nothing. You can keep working while the human looks at any
-  task pane; the next command switches back on its own.
+- Once a tab is hosted in tmux, orchestration does not read or type the terminal screen:
+  a LOCAL tab drives tmux through a subprocess on this machine (wsl.exe inside WSL on
+  Windows), and an SSH tab runs the same tmux primitives over Termius' own SSH
+  connection (an exec channel Termius already owns). Results are the command's exit
+  status and text, not prompt matching or a stable screen. Your own command still goes
+  into its task pane through send-keys and stays visible; only the tmux primitives leave
+  the terminal. If that channel cannot be established (unsupported protocol, a Termius
+  build without exec, tmux unreachable), the old screen-confirmed path is used and the
+  result says "已降级" with the reason. send_text / send_key / read_terminal use the
+  out-of-band channel too in tmux mode. The sudo password prompt is the one place that
+  still switches the client to the target pane, because Termius' renderer must type it.
 - DO NOT type tmux commands yourself: no `tmux attach`, `tmux new-session`, `send-keys`,
   `capture-pane` or manual window/pane management. Use the tools; the server owns the
   layout and the pane pool.
 - A tmux tab is attached, so it looks "busy" and shows pane borders/status bar; that is
-  normal. Completion is decided by the exit-code marker, never by a prompt. Seeing the
-  status bar does NOT mean a command has not finished.
+  normal. Completion is decided by the exit-code marker (or the out-of-band command's
+  exit status), never by a prompt. Seeing the status bar does NOT mean a command has not
+  finished.
 - A task still running at `timeout` returns the output produced so far and KEEPS its
   pane. Interrupt it with send_key('ctrl-c', pane='%N'), inspect the pool with
   tmux_status, and reclaim idle panes now with tmux_reclaim. Idle panes are reused and
@@ -274,6 +281,7 @@ class Page:
         self.ws = None
         self.n = 0
         self.windows = 1
+        self._oob_ready = False
 
     async def __aenter__(self):
         url, self.windows = _target_ws()
@@ -307,9 +315,32 @@ class Page:
         # bytes 过不了 json.dumps（TypeError: Object of type bytes is not JSON
         # serializable）。按键类参数本来就是单字节控制字符，latin-1 一一对应，
         # 在这里兜一道，免得任何一处忘了转就把整条命令打断在序列化上。
+        if fn == "read":
+            CDP_STATS["read"] = CDP_STATS.get("read", 0) + 1
         safe = [a.decode("latin-1") if isinstance(a, (bytes, bytearray)) else a
                 for a in args]
         return await self.eval(f"window.__kc.{fn}({', '.join(json.dumps(a) for a in safe)})")
+
+    async def oob_exec(self, tab_id: str, script: str, timeout: float) -> dict:
+        """Run an orchestration command over Termius' own SSH connection.
+
+        This is the remote out-of-band channel. It is installed from server.py (not
+        bridge.js) and only ever receives tmux primitives built here; a user's command
+        still goes to a tmux pane through send-keys and stays visible. The helper
+        returns {ok, rc, out} or {ok: false, unavailable|sent|timeout, error}; no
+        credential or host secret is returned."""
+        if not self._oob_ready:
+            await self.eval(OOB_BRIDGE)
+            self._oob_ready = True
+        expr = ("window.__kcOobExec(" + json.dumps(tab_id) + ","
+                + json.dumps(script) + ","
+                + str(max(1000, int(timeout * 1000))) + ")")
+        return await self.eval(expr)
+
+
+# Counts CDP reads for the acceptance check "a local tmux run never reads the
+# terminal screen". Kept module-level so a test or harness can read it without a Page.
+CDP_STATS: dict[str, int] = {"read": 0}
 
 
 # ---------- filtering -------------------------------------------------------
@@ -984,6 +1015,8 @@ def _forget_tab(tab_id: str) -> None:
         _unlink_if_unlocked(LOCK_DIR / f"{safe}.lock")
     _LAST_ROW.pop(tab_id, None)
     _LAST_RECLAIM.pop(tab_id, None)
+    for key in [k for k in _LAST_OOB if k[0] == tab_id]:
+        _LAST_OOB.pop(key, None)
 
 
 def _write_opened_title(tab_id: str, title: str) -> None:
@@ -2046,6 +2079,16 @@ async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
                 continue
             if _claim_for_run(s, tag, claim=False) is None:
                 continue
+            tm = _read_tmux(s["id"])
+            if tm is not None:
+                attached = await _tmux_tab_attached_oob(p, s, tm)
+                if attached is False:
+                    continue
+                if attached is True:
+                    if _claim_for_run(s, tag, True) is None:
+                        continue
+                    return s
+                # None: no out-of-band channel, fall through to the screen check.
             try:
                 data = await p.call("read", s["id"])
             except Exception:
@@ -2261,6 +2304,9 @@ async def open_local_tab(new_tab: bool = False,
                     await _ensure_shell(p, s)
                 state = _read_tmux(s["id"])
                 if state:
+                    with contextlib.suppress(Exception):
+                        await _tmux_oob_ready(p, s, state)
+                        state = _read_tmux(s["id"]) or state
                     tmux_info = {"enabled": True, "version": state.get("version"),
                                  "state": state, "note": "已在 tmux 模式"}
                 else:
@@ -3556,31 +3602,67 @@ async def close_extra_tabs(session_tag: str | None = None) -> str:
 # cursor was sitting on, so the text is kept to tell "the same line again" (drop it)
 # from "that line has grown since" (return it whole). Swept with the tab's markers.
 _LAST_ROW: dict[str, tuple[int, str]] = {}
+# Out-of-band reads are per (tab, pane): the human may be looking at a task pane, and
+# its history is what read_terminal should return. `new_only` diffs against this.
+_LAST_OOB: dict[tuple[str, str], list[str]] = {}
 
 
-@mcp.tool(annotations=READ)
-async def read_terminal(session: str | None = None, lines: int = 40,
-                        scrollback: bool = False, new_only: bool = False,
-                        session_tag: str | None = None) -> str:
-    """Read terminal text (ANSI stripped, blank runs collapsed). Default: last `lines`
-    lines of the screen. `scrollback=true` reads the whole history (capped).
-    `new_only=true` returns only what appeared since this tag's previous read of
-    this tab -- use it when polling a long-running command, so each poll costs the new
-    output instead of the whole screen again. `session_tag` is required so another
-    tag's tabs cannot be read."""
-    tag = _require_tag(_sanitize_session_tag(session_tag), "read_terminal")
-    async with Page() as p:
-        s = await _resolve(p, session, tag=tag)
-        seen = _LAST_ROW.get(s["id"]) if new_only else None
-        if scrollback:
-            data = await p.call("scrollback", s["id"])
-        elif seen:
-            data = await p.call("read", s["id"], seen[0])
-        else:
-            data = await p.call("read", s["id"])
-        warn = _window_warning(p)
+async def _read_terminal_tmux(p: Page, s: dict, tm: dict, lines: int,
+                              scrollback: bool, new_only: bool) -> str:
+    """Read the pane the client is showing through capture-pane, never the xterm.
+
+    One control command prints a KCHEAD marker (window|pane), then captures that pane.
+    This is the same pane a human sees, without the status bar, borders or a neighbour
+    pane's output, and the control pane being flooded cannot affect it."""
+    q = shlex.quote(tm["session"])
+    span = "-S -" if (scrollback or new_only) else ""
+    script = ("h=$(tmux display-message -p -t " + q
+              + " '#{pane_id}|#{window_name}'); "
+              "printf 'KCHEAD|%s\\n' \"$h\"; "
+              "p=${h%%|*}; tmux capture-pane -p -t \"$p\" " + span)
+    out = await _tmux_control(p, s, tm, script, readonly=True)
+    body = list(out["body"])
+    idx = next((i for i, ln in enumerate(body) if ln.startswith("KCHEAD|")), None)
+    if idx is None:
+        raise RuntimeError("tmux 没有给出活动 pane（带外 capture-pane 失败）")
+    pane, _, win = body[idx][len("KCHEAD|"):].partition("|")
+    content = _tmux_strip(_clean(body[idx + 1:]))
+    if not pane:
+        raise RuntimeError("tmux 活动 pane 为空")
+    limit = MAX_LINES if scrollback else max(1, min(lines, MAX_LINES))
+    key = (s["id"], pane)
+    if new_only:
+        prev = _LAST_OOB.get(key, [])
+        common = 0
+        while (common < len(prev) and common < len(content)
+               and prev[common] == content[common]):
+            common += 1
+        _LAST_OOB[key] = content
+        content = content[common:]
+        if not content:
+            return f"[{s['name']}] (nothing new since the last read)"
+    elif not scrollback:
+        content = content[-limit:]
+    head = f"[{s['name']}]"
+    if win:
+        head += f" (tmux window: {win}" + (f", pane: {pane})" if pane else ")")
+    note = _tmux_degraded_note(tm) if out.get("degraded") else ""
+    return head + "\n" + _cap(content, limit) + (f"\n{note}" if note else "")
+
+
+async def _read_terminal_screen(p: Page, s: dict, lines: int, scrollback: bool,
+                                new_only: bool, warn: str,
+                                tm: dict | None = None) -> str:
+    """The original screen read, kept as the fallback when no out-of-band channel can
+    be established. Unchanged for plain tabs."""
+    seen = _LAST_ROW.get(s["id"]) if new_only else None
+    if scrollback:
+        data = await p.call("scrollback", s["id"])
+    elif seen:
+        data = await p.call("read", s["id"], seen[0])
+    else:
+        data = await p.call("read", s["id"])
     text = _clean(data["lines"])
-    tm = _read_tmux(s["id"])
     active = _tmux_active_window(data) if tm else None
     active_pane = _tmux_active_pane(data) if tm else None
     if tm:
@@ -3602,6 +3684,80 @@ async def read_terminal(session: str | None = None, lines: int = 40,
     return head + "\n" + _cap(text, limit) + (f"\n{warn}" if warn else "")
 
 
+@mcp.tool(annotations=READ)
+async def read_terminal(session: str | None = None, lines: int = 40,
+                        scrollback: bool = False, new_only: bool = False,
+                        session_tag: str | None = None) -> str:
+    """Read terminal text (ANSI stripped, blank runs collapsed). Default: last `lines`
+    lines of the screen. `scrollback=true` reads the whole history (capped).
+    `new_only=true` returns only what appeared since this tag's previous read of
+    this tab -- use it when polling a long-running command, so each poll costs the new
+    output instead of the whole screen again. `session_tag` is required so another
+    tag's tabs cannot be read.
+
+    In tmux mode the text comes from the pane the client is showing, through
+    capture-pane over the out-of-band channel. The terminal screen is read only when
+    that channel cannot be established; the result then says it was degraded."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "read_terminal")
+    async with Page() as p:
+        s = await _resolve(p, session, tag=tag)
+        warn = _window_warning(p)
+        tm = _read_tmux(s["id"])
+        if tm is not None:
+            try:
+                # A read must never re-attach (that types). capture-pane works even
+                # when the display side is detached; the screen is only a fallback.
+                return await _read_terminal_tmux(p, s, tm, lines, scrollback,
+                                                 new_only)
+            except (TmuxOobUnavailable, TmuxOobUnknown, RuntimeError) as e:
+                # Read-only: the raw screen is a safe answer even when the control
+                # pane is unusable. The note makes the degradation explicit.
+                note = _tmux_degraded_note(tm) or (
+                    f"(tmux 带外读屏失败，已降级为终端画面：{e})")
+                out = await _read_terminal_screen(p, s, lines, scrollback,
+                                                  new_only, warn, tm=tm)
+                return out + f"\n{note}"
+        return await _read_terminal_screen(p, s, lines, scrollback, new_only, warn)
+
+
+async def _control_pane_shell(p: Page, s: dict, tm: dict) -> tuple[bool, str, dict]:
+    """Is the control pane's foreground process a shell (not a running program)?
+
+    This is the out-of-band substitute for the pixel prompt check: it cannot tell a
+    half-typed line from an empty one, but it can tell a shell from vim/yes/sudo, which
+    is what must be refused before any text is typed."""
+    ctrl = tm.get("control_pane")
+    if not ctrl:
+        return False, "tmux 记录里没有控制 pane", {}
+    q = shlex.quote(ctrl)
+    out = await _tmux_control(
+        p, s, tm,
+        f"tmux display-message -p -t {q} '#{{pane_current_command}}|#{{pane_in_mode}}'",
+        readonly=True)
+    line = (out["body"][-1] if out["body"] else "").strip()
+    cmd, _, mode = line.partition("|")
+    return (cmd in TMUX_SHELLS and mode.strip() == "0"), line, out
+
+
+async def _send_text_tmux_oob(p: Page, s: dict, tm: dict, text: str) -> str:
+    ok, evidence, first = await _control_pane_shell(p, s, tm)
+    if not ok:
+        raise RuntimeError("控制 pane 当前不在 shell 提示符上（"
+                           + (evidence or "有程序在里面运行")
+                           + "）；文本没有键入。")
+    q = shlex.quote(tm["control_pane"])
+    await _tmux_control(p, s, tm,
+                        f"tmux send-keys -t {q} -l -- {shlex.quote(text)}")
+    await asyncio.sleep(0.1)
+    cap = await _tmux_control(p, s, tm,
+                              f"tmux capture-pane -p -t {q}", readonly=True)
+    lines = _tmux_strip(_clean(cap["body"]))[-3:]
+    note = (_tmux_degraded_note(tm)
+            if first.get("degraded") or cap.get("degraded") else "")
+    return (f"[{s['name']}]\n" + "\n".join(lines)
+            + (f"\n{note}" if note else ""))
+
+
 @mcp.tool(annotations=TYPE)
 async def send_text(text: str, session: str | None = None,
                     session_tag: str | None = None) -> str:
@@ -3609,8 +3765,11 @@ async def send_text(text: str, session: str | None = None,
     Use send_key('enter') to submit, or run_command to execute and collect output.
     `session_tag` is required and the tab must be claimed by that tag.
 
-    In tmux mode the text is typed into the CONTROL PANE (after switching back to it
-    and confirming); to write into a task pane, use run_command with pane targeting."""
+    In tmux mode the text is sent to the CONTROL PANE with tmux send-keys over the
+    out-of-band channel (no screen read), and only when that pane's foreground process
+    is a shell. To write into a task pane, use run_command with pane targeting. If the
+    channel is unavailable, the old switch-and-confirm screen path is used and the
+    result says it was degraded."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "send_text")
     if "\r" in text or "\n" in text:
         raise ValueError("send_text must not contain newlines; use run_command to execute.")
@@ -3620,6 +3779,10 @@ async def send_text(text: str, session: str | None = None,
             tm = _read_tmux(s["id"])
             if tm:
                 tm = await _tmux_ensure_attached(p, s, tm)
+                kind, _why = await _tmux_oob_ready(p, s, tm)
+                if kind:
+                    _require_claim(s, tag)
+                    return await _send_text_tmux_oob(p, s, tm, text)
                 async with _tab_lock(s):
                     _require_claim(s, tag)
                     await _tmux_enter_control(p, s, tm)
@@ -3637,8 +3800,10 @@ async def send_text(text: str, session: str | None = None,
                     data = await p.call("read", s["id"])
                     _tmux_read_geometry(data, tm)
                     view = _tmux_control_view(data, tm)
+                note = _tmux_degraded_note(tm)
                 return (f"[{s['name']}]\n"
-                        + "\n".join(_tmux_strip(_clean(view["lines"]))[-3:]))
+                        + "\n".join(_tmux_strip(_clean(view["lines"]))[-3:])
+                        + (f"\n{note}" if note else ""))
             async with _tab_lock(s):
                 _require_claim(s, tag)
                 _raise_if_dirty(s)
@@ -3646,6 +3811,64 @@ async def send_text(text: str, session: str | None = None,
                 await asyncio.sleep(0.3)
                 data = await p.call("read", s["id"])
     return f"[{s['name']}]\n" + "\n".join(_clean(data["lines"])[-3:])
+
+
+async def _send_key_tmux_oob(p: Page, s: dict, tm: dict, key: str,
+                             pane: str | None) -> str:
+    """tmux send-keys over the out-of-band channel. The client is not switched and no
+    screen is read: the target is found from tmux's pane table, and text keys are only
+    sent when the control pane's foreground process is a shell."""
+    target = None
+    if pane:
+        _windows, panes = await _tmux_live(p, s, tm)
+        hit = next((x for x in panes if x["id"] == pane), None)
+        if hit is None:
+            raise RuntimeError(f"tmux pane {pane} 不存在；按键没有发送。")
+        target = pane
+    elif key in ("ctrl-c", "q", "esc"):
+        busy = await _tmux_busy_panes(p, s, tm)
+        if len(busy) > 1:
+            ids = ", ".join(x["id"] for x in busy)
+            raise RuntimeError(
+                f"{len(busy)} 个任务 pane 正在运行（{ids}）；请用 "
+                "send_key(..., pane='%N') 指定要中断的那个。按键没有发送。")
+        target = busy[0]["id"] if busy else None
+    if target:
+        await _tmux_send_key(p, s, tm, target, key)
+        await asyncio.sleep(PAGER_WAIT)
+        out = await _tmux_control(
+            p, s, tm,
+            f"tmux display-message -p -t {shlex.quote(target)} "
+            "'#{pane_current_command}|#{pane_in_mode}'", readonly=True)
+        state = (out["body"][-1] if out["body"] else "").strip()
+        cmd, _, mode = state.partition("|")
+        note = f"\n(sent {key} to tmux pane {target})"
+        if cmd in TMUX_SHELLS and mode.strip() == "0":
+            await _tmux_mark_idle(p, s, tm, target)
+            note += " (pane is idle again)"
+        else:
+            note += " (pane is still running)"
+        lines = await _tmux_capture(p, s, tm, target)
+        deg = _tmux_degraded_note(tm)
+        return (f"[{s['name']}]\n"
+                + "\n".join(_tmux_strip(_clean(lines))[-5:]) + note
+                + (f"\n{deg}" if deg else ""))
+    ctrl = tm.get("control_pane")
+    if not ctrl:
+        raise RuntimeError("tmux 记录里没有控制 pane；按键没有发送。")
+    if key not in ("ctrl-c", "q", "esc"):
+        ok, evidence, _first = await _control_pane_shell(p, s, tm)
+        if not ok:
+            raise RuntimeError("控制 pane 当前不在 shell 提示符上（"
+                               + (evidence or "有程序在里面运行")
+                               + "）；按键没有发送。")
+    await _tmux_send_key(p, s, tm, ctrl, key)
+    await asyncio.sleep(PAGER_WAIT)
+    lines = await _tmux_capture(p, s, tm, ctrl)
+    deg = _tmux_degraded_note(tm)
+    return (f"[{s['name']}]\n"
+            + "\n".join(_tmux_strip(_clean(lines))[-5:])
+            + (f"\n{deg}" if deg else ""))
 
 
 @mcp.tool(annotations=TYPE)
@@ -3656,10 +3879,13 @@ async def send_key(key: str, session: str | None = None,
     ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
     `session_tag` is required and the tab must be claimed by that tag.
 
-    In tmux mode the client is first switched back to the control pane and confirmed.
-    ctrl-c / q / esc then go to the TASK pane that is running (or to `pane='%N'` when
-    given), not to whichever pane the human is looking at; other keys go to the control
-    pane. A tmux tab is never closed because a prompt could not be matched.
+    In tmux mode keys go through tmux send-keys over the out-of-band channel: no screen
+    read and no client switch. ctrl-c / q / esc go to the TASK pane that is running (or
+    to `pane='%N'` when given), not to whichever pane the human is looking at; other
+    keys go to the control pane, and only when its foreground process is a shell. If
+    the channel is unavailable, the client is switched back and confirmed on screen
+    first, and the result says it was degraded. A tmux tab is never closed because a
+    prompt could not be matched.
 
     In plain mode a blocked tab accepts ctrl-c, q and esc: q/esc leave a pager or a dialog
     and ctrl-c interrupts a program. If the key does not bring back a clean prompt, q and
@@ -3677,7 +3903,10 @@ async def send_key(key: str, session: str | None = None,
             if tm:
                 tm = await _tmux_ensure_attached(p, s, tm)
                 _require_claim(s, tag)
-                # 先无条件回控制 pane 并确认；之后才决定按键投给谁。
+                kind, _why = await _tmux_oob_ready(p, s, tm)
+                if kind:
+                    return await _send_key_tmux_oob(p, s, tm, key, pane)
+                # 屏幕通道兜底：先无条件回控制 pane 并确认，之后才决定按键投给谁。
                 await _tmux_enter_control(p, s, tm)
                 if pane:
                     windows, panes = await _tmux_live(p, s, tm)
@@ -3711,8 +3940,10 @@ async def send_key(key: str, session: str | None = None,
                     else:
                         note += " (pane is still running)"
                     lines = await _tmux_capture(p, s, tm, target)
+                    deg = _tmux_degraded_note(tm)
                     return (f"[{s['name']}]\n"
-                            + "\n".join(_tmux_strip(_clean(lines))[-5:]) + note)
+                            + "\n".join(_tmux_strip(_clean(lines))[-5:]) + note
+                            + (f"\n{deg}" if deg else ""))
                 async with _tab_lock(s):
                     await _tmux_enter_control(p, s, tm)
                     data = await p.call("read", s["id"])
@@ -3730,7 +3961,9 @@ async def send_key(key: str, session: str | None = None,
                     _tmux_read_geometry(data, tm)
                     view = _tmux_control_view(data, tm)
                 return (f"[{s['name']}]\n"
-                        + "\n".join(_tmux_strip(_clean(view["lines"]))[-5:]))
+                        + "\n".join(_tmux_strip(_clean(view["lines"]))[-5:])
+                        + (f"\n{_tmux_degraded_note(tm)}"
+                           if _tmux_degraded_note(tm) else ""))
             async with _tab_lock(s):
                 _require_claim(s, tag)
                 info = _dirty_info(s["id"])
@@ -4623,6 +4856,9 @@ TMUX_WORK_KIND = "work"
 TMUX_CONTROL_STATE = "control"
 # 每个窗口 4 个 pane（含控制 pane），即 1 控制 + 最多 3 任务。
 TMUX_MAX_PANES = 4
+# 长命令（几千行输出）必须保住开始标记，否则拿不到正文；用户的 tmux 默认值通常是
+# 2000，太小。只增不减，且只作用于本工具自己的会话。
+TMUX_HISTORY_LIMIT = 50000
 TMUX_PROBE_TIMEOUT = 12
 TMUX_SHELL_TIMEOUT = 8
 TMUX_SWITCH_WAIT = 2.5
@@ -4656,6 +4892,331 @@ def _tmux_enabled() -> bool:
     The install tool and an existing tmux state stay usable; only auto-entry is off."""
     return os.environ.get("TERMIUS_TMUX", "auto").strip().lower() not in (
         "off", "0", "no", "false", "disable", "disabled")
+
+
+# ---------- out-of-band tmux channel -----------------------------------------
+# Once the tab is attached to tmux, orchestration does not need the terminal screen
+# at all:
+#   local tab -> a subprocess on this machine (wsl.exe inside WSL on Windows)
+#   ssh tab   -> Termius' own SSH connection, via an exec channel it already owns
+# The remote helper is injected from here instead of bridge.js so the packaged
+# bridge stays untouched. It returns only {ok, rc, out}; credentials never move.
+# A user's command still goes into a tmux pane through send-keys and stays visible;
+# only the tmux primitives that drive the pane pool use this channel.
+OOB_BRIDGE = r"""
+(() => {
+  if (window.__kcOobExec) return true;
+  let cached = null;
+  const findServices = () => {
+    if (cached && cached.connectionMap instanceof Map && cached.mediatorPool) return cached;
+    const root = document.getElementById('root');
+    const key = root && Object.keys(root).find(k => k.startsWith('__reactContainer'));
+    if (!key) return null;
+    const queue = [root[key]];
+    const seen = new WeakSet();
+    for (let visited = 0; queue.length && visited < 40000; visited++) {
+      const f = queue.shift();
+      if (!f || typeof f !== 'object' || seen.has(f)) continue;
+      seen.add(f);
+      try {
+        const p = f.memoizedProps;
+        const v = (p && p.value && p.value.connectionMap instanceof Map
+                   && p.value.mediatorPool) ? p.value
+          : (p && p.singletons && p.singletons.connectionMap instanceof Map
+             && p.singletons.mediatorPool) ? p.singletons : null;
+        if (v) return (cached = v);
+      } catch (e) {}
+      if (f.child) queue.push(f.child);
+      if (f.sibling) queue.push(f.sibling);
+    }
+    return null;
+  };
+  const quote = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  window.__kcOobExec = async (tabId, script, timeoutMs) => {
+    try {
+      const svc = findServices();
+      if (!svc) return {ok:false, unavailable:true, error:'Termius services not found'};
+      const conn = svc.connectionMap.get(tabId);
+      if (!conn) return {ok:false, unavailable:true, error:'tab has no live connection'};
+      if (conn.protocol !== 'ssh')
+        return {ok:false, unavailable:true, error:'tab is not an SSH tab'};
+      let m = null;
+      try { m = svc.mediatorPool.mediatorMap.get(tabId); } catch (e) {}
+      if (!m && svc.mediatorPool && typeof svc.mediatorPool.getOrCreateInstance === 'function') {
+        try { m = svc.mediatorPool.getOrCreateInstance(tabId); } catch (e) {}
+      }
+      if (!m) return {ok:false, unavailable:true, error:'tab has no live terminal mediator'};
+      const prov = m._resolveShellProvider(
+        {connection: conn, multiplayerApi: m.multiplayerApi});
+      if (!prov || typeof prov.exec !== 'function')
+        return {ok:false, unavailable:true, error:'this Termius build exposes no SSH exec'};
+      const body = '{ ' + String(script)
+        + '\n} 2>&1; __kcoob_rc=$?; printf "\\nKCOOBRC=%s\\n" "$__kcoob_rc"';
+      const cmd = 'sh -c ' + quote(body);
+      let timer = null;
+      let res;
+      try {
+        res = await Promise.race([
+          prov.exec(conn, cmd),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const e = new Error('KCOOBRC timeout');
+              e.kcTimeout = true;
+              reject(e);
+            }, Math.max(1000, timeoutMs));
+          }),
+        ]);
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        if (e && e.kcTimeout)
+          return {ok:false, sent:true, timeout:true, error:msg};
+        if (/Disabled exec call/.test(msg))
+          return {ok:false, unavailable:true, error:msg};
+        return {ok:false, sent:true, error:msg};
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (!res || typeof res.exitCode !== 'number')
+        return {ok:false, sent:true, error:'exec returned no exit code'};
+      return {ok:true, rc:res.exitCode,
+              out:String(res.data == null ? '' : res.data)};
+    } catch (e) {
+      return {ok:false, unavailable:true,
+              error:String((e && e.message) || e)};
+    }
+  };
+  return true;
+})()
+"""
+
+OOB_RETRY = 15.0
+
+
+class TmuxOobUnavailable(RuntimeError):
+    """The out-of-band channel could not be established; nothing was sent."""
+
+
+class TmuxOobUnknown(RuntimeError):
+    """The channel broke after sending; whether the command ran is unknown."""
+
+
+def _tmux_oob_kind(s: dict) -> str | None:
+    """Protocol decides the channel, never the other way round.
+
+    local -> this machine only; ssh -> Termius' SSH connection only. A wrong answer
+    here would run a remote host's tmux commands on this machine (or vice versa), so
+    anything other than these two exact protocols gets no out-of-band channel."""
+    proto = (s.get("protocol") or "").strip().lower()
+    if proto == "local":
+        return "local"
+    if proto == "ssh":
+        return "ssh"
+    return None
+
+
+def _tmux_oob_mark(s: dict, tm: dict, ok: bool, err: str = "",
+                   kind: str | None = None, retry: bool = True) -> None:
+    now = time.time()
+    prev = tm.get("oob") if isinstance(tm.get("oob"), dict) else {}
+    known = kind or prev.get("kind") or _tmux_oob_kind(s)
+    if not known:
+        return                      # a plain/foreign tab has no channel to record
+    tm["oob"] = {"kind": known, "ok": bool(ok), "error": str(err)[:300],
+                 "at": now,
+                 "retry_at": 0.0 if ok or not retry else now + OOB_RETRY}
+    if s.get("id"):
+        with contextlib.suppress(Exception):
+            _write_tmux(s["id"], tm)
+
+
+def _tmux_oob_argv(tm: dict, script: str) -> list[str] | None:
+    if tm.get("wsl") or (sys.platform == "win32"
+                         and (tm.get("shell_kind") or "") in ("powershell", "cmd")):
+        return ["wsl.exe", "-e", "sh", "-c", script]
+    if shutil.which("tmux") is None:
+        return None
+    sh = shutil.which("sh") or ("/bin/sh" if Path("/bin/sh").exists() else None)
+    if sh is None:
+        return None
+    return [sh, "-c", script]
+
+
+async def _tmux_oob_local(tm: dict, script: str, timeout: float) -> dict:
+    argv = _tmux_oob_argv(tm, script)
+    if argv is None:
+        raise TmuxOobUnavailable(
+            "本机找不到可用的 tmux/sh（Windows 上 tmux 只在 WSL 里运行时也走这里）")
+    env = dict(os.environ)
+    # An agent started inside some other tmux must still address the tab's own
+    # default server, not the one that happens to own this process.
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, env=env)
+    except (OSError, NotImplementedError) as e:
+        raise TmuxOobUnavailable(f"本机 tmux 子进程启动失败：{e}")
+    try:
+        raw, _ = await asyncio.wait_for(proc.communicate(),
+                                        timeout=max(1.0, float(timeout)))
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.communicate()
+        raise TmuxOobUnknown(f"本机 tmux 命令超过 {timeout:g}s 未完成")
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.communicate()
+        raise
+    return {"rc": proc.returncode, "out": raw.decode("utf-8", "replace")}
+
+
+async def _tmux_oob_remote(p: Page, s: dict, tm: dict, script: str,
+                           timeout: float) -> dict:
+    if not hasattr(p, "oob_exec"):
+        raise TmuxOobUnavailable("当前 Page 没有 SSH exec 带外能力")
+    try:
+        res = await p.oob_exec(s["id"], script, timeout)
+    except Exception as e:
+        raise TmuxOobUnknown(f"SSH exec 调用失败：{e}")
+    if not isinstance(res, dict):
+        raise TmuxOobUnknown("SSH exec 返回了无法解析的结果")
+    if res.get("ok"):
+        return {"rc": int(res.get("rc") or 0), "out": str(res.get("out") or "")}
+    if res.get("unavailable"):
+        raise TmuxOobUnavailable(str(res.get("error") or "SSH exec 不可用"))
+    if res.get("timeout"):
+        raise TmuxOobUnknown(str(res.get("error") or "SSH exec 超时"))
+    raise TmuxOobUnknown(str(res.get("error") or "SSH exec 失败"))
+
+
+def _tmux_oob_rc_split(text: str, fallback: int) -> tuple[int, list[str]]:
+    """Remote exec loses stdout on a non-zero exit, so the helper runs the script with
+    stderr merged and prints KCOOBRC=<real rc> last, leaving the exec itself at 0."""
+    lines = text.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        m = re.fullmatch(r"KCOOBRC=(-?\d+)", lines[i].strip())
+        if m:
+            body = lines[:i]
+            while body and not body[-1].strip():
+                body.pop()
+            return int(m.group(1)), body
+    return fallback, lines
+
+
+async def _tmux_oob_run_raw(p: Page, s: dict, tm: dict, script: str,
+                            timeout: float) -> dict:
+    kind = _tmux_oob_kind(s)
+    if kind == "local":
+        res = await _tmux_oob_local(tm, script, timeout)
+        return {"rc": res["rc"], "lines": res["out"].splitlines()}
+    if kind == "ssh":
+        res = await _tmux_oob_remote(p, s, tm, script, timeout)
+        rc, lines = _tmux_oob_rc_split(res["out"], res["rc"])
+        return {"rc": rc, "lines": lines}
+    raise TmuxOobUnavailable("该 tab 不是 local/ssh，不能建立带外通道")
+
+
+async def _tmux_oob_run(p: Page, s: dict, tm: dict, script: str,
+                        timeout: float) -> dict:
+    res = await _tmux_oob_run_raw(p, s, tm, script, timeout)
+    return {"status": "done", "rc": res["rc"],
+            "body": _tmux_strip(_clean(res["lines"])), "oob": True}
+
+
+async def _tmux_oob_probe(p: Page, s: dict, tm: dict) -> None:
+    q = shlex.quote(tm["session"])
+    qp = shlex.quote(tm.get("control_pane") or "")
+    # The history bump is best effort: a session created before this server set the
+    # option still needs room for a long output, or the start marker is scrolled away.
+    script = (f"tmux has-session -t {q} && {{ "
+              + _tmux_history_ensure(q) + "; "
+              + f"tmux display-message -p -t {qp} '#{{pane_id}}'; }}")
+    try:
+        res = await _tmux_oob_run_raw(p, s, tm, script,
+                                      min(float(TMUX_SHELL_TIMEOUT), 8.0))
+    except TmuxOobUnavailable:
+        raise
+    except TmuxOobUnknown as e:
+        raise TmuxOobUnavailable(str(e))
+    if res["rc"] != 0 or not [ln for ln in res["lines"] if ln.strip()]:
+        detail = " / ".join(res["lines"][-2:])[:200]
+        raise TmuxOobUnavailable("tmux 会话或控制 pane 不在预期位置"
+                                 + (f"：{detail}" if detail else ""))
+
+
+async def _tmux_oob_ready(p: Page, s: dict, tm: dict) -> tuple[str | None, str]:
+    """(kind, reason). A failed probe is recorded on the tm state so the next calls do
+    not pay the same timeout again; after OOB_RETRY seconds it is tried once more."""
+    kind = _tmux_oob_kind(s)
+    if kind is None:
+        return None, "该 tab 的协议不是 local/ssh，不能建立带外通道"
+    now = time.time()
+    o = tm.get("oob")
+    if isinstance(o, dict) and o.get("kind") == kind:
+        if o.get("ok"):
+            return kind, ""
+        if now < float(o.get("retry_at") or 0):
+            return None, str(o.get("error") or "带外通道不可用")
+    try:
+        await _tmux_oob_probe(p, s, tm)
+    except TmuxOobUnavailable as e:
+        _tmux_oob_mark(s, tm, False, str(e), kind)
+        return None, str(e)
+    _tmux_oob_mark(s, tm, True, "", kind)
+    return kind, ""
+
+
+async def _tmux_tab_attached_oob(p: Page, s: dict, tm: dict) -> bool | None:
+    """True/False from tmux itself; None means the channel is unusable and the caller
+    must fall back to the screen. Never reads or types into the tab."""
+    kind, _why = await _tmux_oob_ready(p, s, tm)
+    if not kind:
+        return None
+    q = shlex.quote(tm["session"])
+    qp = shlex.quote(tm.get("control_pane") or "")
+    script = ("if [ -n \"$(tmux list-clients -t " + q
+              + " -F '#{client_pid}')\" ]; then echo KCATTACHED; fi; "
+              + "tmux display-message -p -t " + qp + " '#{pane_id}'")
+    try:
+        out = await _tmux_oob_run(p, s, tm, script, TMUX_SHELL_TIMEOUT)
+    except (TmuxOobUnavailable, TmuxOobUnknown):
+        return None
+    if out["rc"] != 0:
+        # The channel answered but tmux could not (wrong server, session gone, ...).
+        # The screen check can still tell whether this tab is usable, so fall back to
+        # it instead of declaring the tab unusable and opening a needless new one.
+        return None
+    return any(ln.strip() == "KCATTACHED" for ln in out["body"])
+
+
+def _tmux_oob_degraded(tm: dict) -> tuple[bool, str]:
+    o = tm.get("oob")
+    if isinstance(o, dict) and o.get("kind") and not o.get("ok"):
+        return True, str(o.get("error") or "")
+    return False, ""
+
+
+def _tmux_degraded_note(tm: dict) -> str:
+    bad, why = _tmux_oob_degraded(tm)
+    if not bad:
+        return ""
+    return ("(tmux 带外通道不可用，本次已降级为屏幕通道"
+            + (f"：{why[:200]}" if why else "") + ")")
+
+
+def _tmux_stamp(out: dict, tm: dict) -> dict:
+    """Carry a degraded channel into the tool result. Tool output must say when the
+    reliable path was not available; a silent fallback looks like a normal answer."""
+    bad, why = _tmux_oob_degraded(tm)
+    if bad:
+        out["degraded"] = True
+        out["degraded_reason"] = why
+    return out
 
 
 def _tmux_path(tab_id: str) -> Path:
@@ -5146,8 +5707,18 @@ def _tab_accepts_input(s: dict, data: dict) -> bool:
 
 
 def _tmux_extract(lines: list[str], start_mark: str,
-                  end_re: re.Pattern) -> tuple[list[str], int] | None:
-    """从 capture-pane 里取 [start_mark, end_mark] 之间的输出。结束判据只认 marker。"""
+                  end_re: re.Pattern, *, require_start: bool = False
+                  ) -> tuple[list[str], int] | None:
+    """从 capture-pane 里取 [start_mark, end_mark] 之间的输出。结束判据只认 marker。
+
+    require_start=True 时，找不到开始标记就返回 None：那说明取回范围不够长、开始标记
+    已经滚出去了。此时硬凑一段“从第 0 行算起”的正文，会把输出开头静默截掉，几千行
+    的命令看起来像正常返回却少了头（真机上就是这个样子），必须让调用方放大范围重取。
+
+    默认仍是宽松模式：屏幕通道（inband）下，capture 的内容要打印到控制 pane 里才能
+    读回来，命令输出一长就把自己的开始标记冲掉 —— 那里本来就不该按「找不到标记」判
+    失败，否则整条 inband 路径会集体超时。宽松模式的正文可能是残缺的，只适合读状态
+    栏、确认画面这类不依赖开头内容的用途。"""
     clean = [ANSI.sub("", ln).rstrip() for ln in lines or []]
     for i in range(len(clean) - 1, -1, -1):
         m = end_re.match(clean[i].strip())
@@ -5158,6 +5729,8 @@ def _tmux_extract(lines: list[str], start_mark: str,
             if clean[j].strip() == start_mark:
                 start = j
                 break
+        if start is None and require_start:
+            return None
         body = clean[(start + 1 if start is not None else 0):i]
         while body and not body[-1].strip():
             body.pop()
@@ -5179,6 +5752,45 @@ def _tmux_wrap(command: str, mark: str) -> tuple[str, str]:
 def _tmux_scrollback_capture(extra: int = 0) -> str:
     """capture-pane 的取行范围。默认取最近 400 行足够找到结束标记；取最终输出时放宽。"""
     return f"-S -{400 + extra}"
+
+
+def _tmux_history_ensure(q: str) -> str:
+    """Raise the session's history-limit to TMUX_HISTORY_LIMIT when it is smaller.
+
+    Never lowers it: a user who already chose a bigger value keeps theirs. A pane
+    settles history-limit when it is created, so calling this afterwards does nothing
+    for panes that already exist — every call site therefore runs it *before*
+    split-window / new-window, in the same round trip. Without it a tmux started from
+    the user's own config (history-limit 2000 by default) would push a long command's
+    start marker out of the scrollback before the command even finished."""
+    n = str(TMUX_HISTORY_LIMIT)
+    return (f"hl=$(tmux show-options -t {q} history-limit 2>/dev/null "
+            "| awk 'NR==1{print $2}'); "
+            "case \"$hl\" in "
+            f"''|*[!0-9]*) tmux set-option -t {q} history-limit {n} 2>/dev/null ;; "
+            f"*) [ \"$hl\" -ge {n} ] 2>/dev/null "
+            f"|| tmux set-option -t {q} history-limit {n} 2>/dev/null ;; "
+            "esac")
+
+
+async def _tmux_capture_deep(p: Page, s: dict, tm: dict, pane: str,
+                             start: str, mark: str
+                             ) -> tuple[tuple[list[str], int] | None, list[str]]:
+    """取 start..mark 之间那一段，必要时一路放宽到 history-limit。
+
+    常规轮询只抓最近 400 行找结束标记就够了；但几千行的输出会让开始标记落到更早
+    的位置，`-S -4000` 也接不住。带外通道把 stdout 直接交给 Python，放大范围不会
+    冲掉任何人的屏幕，所以只在带外可用时才放开到 TMUX_HISTORY_LIMIT；屏幕通道保持
+    原来的范围，宁可回报“取不全”也不把控制 pane 刷爆。"""
+    lines = await _tmux_capture(p, s, tm, pane, extra=3600)
+    got = _tmux_extract(lines, start, _rc_re(mark), require_start=True)
+    if got is not None:
+        return got, lines
+    kind, _why = await _tmux_oob_ready(p, s, tm)
+    if not kind:
+        return None, lines
+    lines = await _tmux_capture(p, s, tm, pane, extra=TMUX_HISTORY_LIMIT)
+    return _tmux_extract(lines, start, _rc_re(mark), require_start=True), lines
 
 
 async def _tmux_run_marked(p: Page, s: dict, command: str, timeout: int) -> dict:
@@ -5292,6 +5904,9 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
     if not exists:
         parts.append(f"tmux new-session -d -s {q} -n {qwork} "
                      "|| printf 'KCNEWFAIL\\n'")
+    # A pane settles history-limit when it is born, so raise it before any window or
+    # pane this session will create below, not after.
+    parts.append(_tmux_history_ensure(q))
     parts += [
         f"tmux set-option -t {q} {shlex.quote(name)} {shlex.quote(value)} "
         f"|| printf 'KCFAIL:%s\\n' {shlex.quote(name)}"
@@ -5422,8 +6037,13 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None, temp: bool,
                            "没有把它当成 tmux 模式，也没有继续键入。"
                            "read_terminal 可查看 tab 现在停在什么界面。")
     tm.update({"version": info["version"], "tag": tag, "temp": bool(temp),
-               "wsl": shell.get("kind") in ("powershell", "cmd"), "at": time.time()})
+               "wsl": shell.get("kind") in ("powershell", "cmd"),
+               "shell_kind": shell.get("kind"), "at": time.time()})
     _write_tmux(s["id"], tm)
+    # Establish the out-of-band channel now, so the first command never pays for it
+    # and the connect note can say whether orchestration will use the screen or not.
+    with contextlib.suppress(Exception):
+        await _tmux_oob_ready(p, s, tm)
     return {"version": info["version"], "state": tm, "note": ""}
 
 
@@ -5434,6 +6054,9 @@ async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
         return {"enabled": False, "note": "TERMIUS_TMUX=off：tmux 自动承载已关闭"}
     state = _read_tmux(s["id"])
     if state:
+        with contextlib.suppress(Exception):
+            await _tmux_oob_ready(p, s, state)
+            state = _read_tmux(s["id"]) or state
         return {"enabled": True, "version": state.get("version"), "state": state,
                 "note": "已在 tmux 模式"}
     try:
@@ -5456,11 +6079,20 @@ def _tmux_note(info: dict | None) -> str:
         return (" tmux: " + info["error"] + " 本次按 plain 模式继续。")
     if info.get("state"):
         st = info["state"]
+        oob = st.get("oob") if isinstance(st.get("oob"), dict) else {}
+        if oob.get("ok"):
+            extra = " 带外通道已建立（编排不读终端画面）。"
+        elif oob.get("kind"):
+            extra = (" 带外通道不可用，编排将降级为屏幕通道"
+                     + (f"：{str(oob.get('error'))[:120]}" if oob.get("error") else "")
+                     + "。")
+        else:
+            extra = ""
         return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
                 f"控制 pane {st.get('control_pane') or '?'}"
                 f"（窗口 {st.get('control_name') or '?'} #{st.get('control_index')}）；"
                 "任务在同一个工作窗口的其它 pane 里并行执行（满格后开新窗口），"
-                "agent 的键入只会落在控制 pane。")
+                "agent 的键入只会落在控制 pane。" + extra)
     note = (info.get("note") or "").strip()
     if note:
         return " " + note
@@ -5471,7 +6103,27 @@ def _tmux_note(info: dict | None) -> str:
 
 async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
     """记录在，但 tab 可能因为 Termius 重连 / attach 被中断而回到普通 shell。
-    只有确认停在干净提示符上才重新 attach，否则报错，绝不盲打。"""
+    只有确认停在干净提示符上才重新 attach，否则报错，绝不盲打。
+
+    带外通道可用时先用 list-clients 判断展示端是否还挂着（不读屏）；只有确实没有
+    client 时才走下面那套“干净提示符 + attach”的屏幕路径。"""
+    kind, _why = await _tmux_oob_ready(p, s, tm)
+    if kind:
+        try:
+            out = await _tmux_oob_run(
+                p, s, tm,
+                f"tmux list-clients -t {shlex.quote(tm['session'])} "
+                "-F '#{client_pid}'", TMUX_SHELL_TIMEOUT)
+            if out["rc"] == 0 and any(ln.strip() for ln in out["body"]):
+                return tm
+            if out["rc"] != 0:
+                # tmux itself could not answer. Do not keep paying for a dead channel;
+                # the screen path below can still re-attach this tab.
+                _tmux_oob_mark(s, tm, False, "list-clients 失败", kind)
+        except TmuxOobUnavailable as e:
+            _tmux_oob_mark(s, tm, False, e, kind)
+        except TmuxOobUnknown:
+            pass
     data = await p.call("read", s["id"])
     if _tmux_status_line(data):
         return tm
@@ -5585,9 +6237,9 @@ async def _tmux_clear_control_input(p: Page, s: dict, tm: dict) -> dict | None:
         delay = _tmux_next_poll(delay)
 
 
-async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
-                               timeout: int = TMUX_SHELL_TIMEOUT,
-                               readonly: bool = False) -> dict:
+async def _tmux_control_inband_locked(p: Page, s: dict, tm: dict, script: str,
+                                      timeout: int = TMUX_SHELL_TIMEOUT,
+                                      readonly: bool = False) -> dict:
     """在控制 pane 里跑一条 tmux 命令。调用方必须已持有 tab 锁。
 
     readonly=True 只用于 capture-pane / display-message / list-*：仍然确认“活动 pane
@@ -5673,6 +6325,36 @@ async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
         delay = _tmux_next_poll(delay)
     raise RuntimeError(f"tmux 控制命令未完成（{timeout}s 内没等到结束标记）；"
                        "没有继续键入。用 read_terminal / tmux_status 查看控制 pane。")
+
+
+async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
+                               timeout: int = TMUX_SHELL_TIMEOUT,
+                               readonly: bool = False) -> dict:
+    """编排命令的统一入口：带外优先，屏幕路径只在带外建不起来时兜底。
+
+    带外通道只在建立时失败才算“没发出去”，可以安全地改走屏幕；如果命令已经发出、
+    通道才断，写命令绝不重放（可能执行两次），readonly 命令才允许兜底。返回字典带
+    degraded=True 时，调用方要把“已降级”带回给 agent。"""
+    kind, why = await _tmux_oob_ready(p, s, tm)
+    if kind:
+        try:
+            return await _tmux_oob_run(p, s, tm, script, timeout)
+        except TmuxOobUnavailable as e:
+            # 探测/启动阶段就失败：命令一个字都没发出去，屏幕通道是安全的。
+            why = str(e)
+            _tmux_oob_mark(s, tm, False, e, kind)
+        except TmuxOobUnknown as e:
+            _tmux_oob_mark(s, tm, False, e, kind)
+            if not readonly:
+                raise RuntimeError(
+                    "tmux 带外通道在命令发出后中断，无法确认它是否执行；"
+                    "为避免重复执行，没有改走屏幕通道。" + str(e)) from e
+            why = str(e)
+    out = await _tmux_control_inband_locked(p, s, tm, script, timeout,
+                                            readonly=readonly)
+    out["degraded"] = True
+    out["degraded_reason"] = why
+    return out
 
 
 async def _tmux_control(p: Page, s: dict, tm: dict, script: str,
@@ -5798,7 +6480,8 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
     elif plan["action"] == "split":
         out = await _tmux_control_locked(
             p, s, tm,
-            f"p=$(tmux split-window -d {plan['dir']} -t {shlex.quote(plan['target'])} "
+            _tmux_history_ensure(shlex.quote(tm["session"])) + "; "
+            + f"p=$(tmux split-window -d {plan['dir']} -t {shlex.quote(plan['target'])} "
             "-P -F '#{pane_id}'); "
             f"tmux set-option -w -t {shlex.quote(plan['window'])} automatic-rename off; "
             + _tmux_busy_marks('"$p"', task_id, now) + launch
@@ -5809,7 +6492,8 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
         name = _tmux_next_work_name(windows, tm.get("work_name") or "work")
         out = await _tmux_control_locked(
             p, s, tm,
-            f"wp=$(tmux new-window -d -t {shlex.quote(tm['session'])} "
+            _tmux_history_ensure(shlex.quote(tm["session"])) + "; "
+            + f"wp=$(tmux new-window -d -t {shlex.quote(tm['session'])} "
             f"-n {shlex.quote(name)} -P -F '#{{window_id}}|#{{pane_id}}'); "
             "w=${wp%%|*}; c=${wp#*|}; "
             "tmux set-option -w -t \"$w\" automatic-rename off; "
@@ -5950,6 +6634,10 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int) -> str:
                 + _tmux_busy_marks(f'"$p{i}"', task, now) + "; "
                 + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
                 + f"; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
+    if any(item["plan"]["action"] != "reuse" for item in plans):
+        # Every pane this batch is about to create settles history-limit on birth,
+        # so the bump has to come first, in the same round trip.
+        parts.insert(0, _tmux_history_ensure(q))
     return "; ".join(parts)
 
 
@@ -6404,8 +7092,9 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
             res = await _tmux_wait_pane_done(p, s, tm, pane, start, mark, deadline)
             if isinstance(res, tuple):
                 body, rc = res
-                return {"status": "done", "rc": rc,
-                        "body": _tmux_strip(_clean(body)), "pane": pane}
+                return _tmux_stamp({"status": "done", "rc": rc,
+                                    "body": _tmux_strip(_clean(body)),
+                                    "pane": pane}, tm)
             if res == "timeout":
                 break
             # 批量完成命令没能安全取回正文（输出太长 / 可见区截断）：走原来的
@@ -6413,22 +7102,23 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
             while loop.time() < deadline:
                 lines = await _tmux_capture(p, s, tm, pane)
                 last = lines
-                got = _tmux_extract(lines, start, _rc_re(mark))
+                # 这里必须要求真的见到开始标记：显式 400 行范围接不住长输出，宽松
+                # 模式下会返回一段从中间算起的正文，看起来成功却少了开头。
+                got = _tmux_extract(lines, start, _rc_re(mark), require_start=True)
                 if got is None:
-                    more = await _tmux_capture(p, s, tm, pane, extra=3600)
-                    got = _tmux_extract(more, start, _rc_re(mark))
-                    if got is not None:
-                        lines = more
+                    got, lines = await _tmux_capture_deep(
+                        p, s, tm, pane, start, mark)
                 if got is not None:
                     body, rc = got
                     if len(_tmux_strip(body)) > 200:
-                        more = await _tmux_capture(p, s, tm, pane, extra=3600)
-                        again = _tmux_extract(more, start, _rc_re(mark))
+                        again, _more = await _tmux_capture_deep(
+                            p, s, tm, pane, start, mark)
                         if again is not None:
                             body, rc = again
                     await _tmux_mark_idle(p, s, tm, pane, rc)
-                    return {"status": "done", "rc": rc,
-                            "body": _tmux_strip(_clean(body)), "pane": pane}
+                    return _tmux_stamp({"status": "done", "rc": rc,
+                                        "body": _tmux_strip(_clean(body)),
+                                        "pane": pane}, tm)
                 await asyncio.sleep(TMUX_POLL_FAST)
             break
     except SudoRefused:
@@ -6441,13 +7131,15 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
     if not last:
         with contextlib.suppress(Exception):
             last = await _tmux_capture(p, s, tm, pane)
+    # 超时是“尽量带点上下文回去”，不追求完整：宽松模式从中途截一段也能接受，
+    # 比把整屏原文（含提示符、旧命令）全丢给 agent 更有用。
     found = _tmux_extract(last, start, _rc_re(mark))
     body = found[0] if found else last
-    return {"status": "running", "rc": None,
-            "body": _tmux_strip(_clean(body)), "pane": pane,
-            "note": (f"(仍在 tmux pane {pane} 中运行；该 pane 保留不回收。"
-                     f"send_key('ctrl-c', pane='{pane}') 可中断，"
-                     "tmux_status 查看 pane 池。)")}
+    return _tmux_stamp({"status": "running", "rc": None,
+                        "body": _tmux_strip(_clean(body)), "pane": pane,
+                        "note": (f"(仍在 tmux pane {pane} 中运行；该 pane 保留不回收。"
+                                 f"send_key('ctrl-c', pane='{pane}') 可中断，"
+                                 "tmux_status 查看 pane 池。)")}, tm)
 
 
 async def _tmux_sudo(p: Page, s: dict, tm: dict, pane: str, timeout: int) -> None:
@@ -6750,6 +7442,10 @@ def _fmt_result(name: str, out: dict, cap: int) -> str:
         _cap(out["body"], cap) if out["body"] else "(no output)")
     if out.get("note"):
         text += "\n" + out["note"]
+    if out.get("degraded"):
+        why = str(out.get("degraded_reason") or "")[:200]
+        text += ("\n(tmux 带外通道不可用，本次已降级为屏幕通道"
+                 + (f"：{why}" if why else "") + ")")
     return text
 
 
@@ -6776,7 +7472,10 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     environment, so the caller's command line itself stays clean.
     In tmux mode the command runs in a task pane (up to 4 per window, then a new window),
     so several calls can run at once. Completion is the exit-code marker, not a prompt; a
-    timeout keeps the pane and reports status=running with its id.
+    timeout keeps the pane and reports status=running with its id. Pane-pool orchestration
+    uses an out-of-band channel and never reads the terminal screen; only the command
+    itself goes into the pane through send-keys, so the human still sees it. If that
+    channel is unavailable the result says it was degraded to the screen path.
     For a whole script or a file, use run_script / put_file instead of pasting one line."""
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
@@ -7036,16 +7735,28 @@ async def tmux_status(session: str | None = None,
         try:
             tm = await _tmux_ensure_attached(p, s, tm)
             windows, panes = await _tmux_live(p, s, tm)
-            data = await p.call("read", s["id"])
-            active = _tmux_active_window(data)
-            active_pane = _tmux_active_pane(data)
+            kind, _why = await _tmux_oob_ready(p, s, tm)
+            if kind:
+                q = shlex.quote(tm["session"])
+                out = await _tmux_control(
+                    p, s, tm,
+                    f"tmux display-message -p -t {q} '#{{pane_id}}|#{{window_name}}'",
+                    readonly=True)
+                line = (out["body"][-1] if out["body"] else "").strip()
+                active_pane, _, active = line.partition("|")
+                on_control = bool(active_pane) and active_pane == tm.get("control_pane")
+            else:
+                data = await p.call("read", s["id"])
+                active = _tmux_active_window(data)
+                active_pane = _tmux_active_pane(data)
+                on_control = _tmux_on_control(data, tm)
         except Exception as e:
             return f"[{s['name']}] tmux 状态无法读取：{e}"
     lines = [f"[{s['name']}] tmux={tm.get('version') or '?'} session={tm['session']} "
              f"control-window={tm.get('control_window')} (index {tm.get('control_index')}) "
              f"control-pane={tm.get('control_pane')} "
              f"active-window={active or '?'} active-pane={active_pane or '?'}"
-             + (" [on control pane]" if _tmux_on_control(data, tm) else "")]
+             + (" [on control pane]" if on_control else "")]
     for w in windows:
         kind = w.get("kind") or "other"
         lines.append(f"  window {w['id']} #{w['index']} {w['name']} ({kind})")

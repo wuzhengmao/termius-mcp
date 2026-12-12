@@ -24,6 +24,27 @@
   output so far as `status=running` and keeps its pane. Idle panes are reused and reclaimed
   after `TERMIUS_TMUX_IDLE_TTL` (default 600 s). No tmux means the tab stays in plain mode,
   unchanged; `TERMIUS_TMUX=off` disables automatic hosting.
+- **Out-of-band tmux orchestration.** Once a tab is hosted in tmux, the pane pool is
+  driven without reading the terminal screen. A **local** tab runs the tmux primitives
+  through a subprocess on this machine (`wsl.exe` inside WSL on Windows); an **SSH** tab
+  runs them over Termius' own SSH connection through an exec channel injected from
+  `server.py` (the packaged bridge is untouched). Completion and output are the
+  command's exit status and text, not prompt matching or a stable screen, so a flooded
+  control pane or a noisy neighbour pane cannot make a command fail. A caller's command
+  still goes into its tmux pane through `send-keys` and stays visible; only the
+  orchestration primitives leave the terminal. `send_text`, `send_key` and
+  `read_terminal` use the same channel in tmux mode. If it cannot be established
+  (unsupported protocol, a Termius build without exec, tmux unreachable), the old
+  screen-confirmed path is used and the result says `已降级` with the reason; a write
+  whose channel breaks after sending is never replayed through the screen (it might run
+  twice). The session's `history-limit` is raised to 50000 so a 2000-line output keeps
+  its first line; a pane settles `history-limit` when it is *born*, so the raise happens
+  before any window or pane of ours is created, and an already-existing pane keeps its
+  old value. Long output is read back by widening the capture range up to that limit when
+  the start marker is not in the 400-line window — on the out-of-band channel only, since
+  a wide capture on the screen path would flood the control pane. `_tmux_sudo` remains
+  the one path that must switch the client to the target pane, because Termius' renderer
+  types the saved password.
 - `tmux_status` (session, live geometry), `tmux_reclaim` (kill
   idle task panes now; busy, copy-mode and human-split panes are never touched), and
   `install_tmux` (the non-interactive awslabs script, an offline `.deb`/`.rpm`/`.tar.gz`

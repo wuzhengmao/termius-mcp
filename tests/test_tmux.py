@@ -1059,3 +1059,281 @@ def test_add_does_not_overwrite_another_pollers_registration(monkeypatch):
         assert stale.task.done() and current.task.done()
 
     run(body())
+
+
+# ---- 带外通道：协议隔离、零读屏、降级、不重放 --------------------------------
+
+def test_the_protocol_decides_which_out_of_band_channel_is_used():
+    """# 安全约束: local 只能驱动本机，ssh 只能走 Termius 的 SSH 连接。"""
+    assert server._tmux_oob_kind({"protocol": "local"}) == "local"
+    assert server._tmux_oob_kind({"protocol": "SSH"}) == "ssh"
+    for proto in (None, "", "mosh", "telnet", "stream"):
+        assert server._tmux_oob_kind({"protocol": proto}) is None
+
+
+def test_windows_local_oob_goes_through_wsl():
+    assert server._tmux_oob_argv({"wsl": True}, "tmux -V") == [
+        "wsl.exe", "-e", "sh", "-c", "tmux -V"]
+
+
+@pytest.mark.skipif(server.shutil.which("tmux") is None, reason="tmux not installed")
+def test_posix_local_oob_runs_the_script_with_sh():
+    argv = server._tmux_oob_argv({}, "tmux -V")
+    assert argv is not None and argv[-2:] == ["-c", "tmux -V"]
+    assert argv[0].endswith("sh")
+
+
+def test_local_oob_without_tmux_is_unavailable(monkeypatch):
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    assert server._tmux_oob_argv({}, "tmux -V") is None
+
+
+def test_a_local_tab_never_calls_the_ssh_exec_channel(monkeypatch):
+    async def local(tm, script, timeout):
+        return {"rc": 0, "out": "local-only\n"}
+
+    async def remote(*a, **kw):
+        raise AssertionError("a local tab reached the SSH exec channel")
+
+    monkeypatch.setattr(server, "_tmux_oob_local", local)
+    monkeypatch.setattr(server, "_tmux_oob_remote", remote)
+    res = run(server._tmux_oob_run_raw(None, {"id": TAB, "protocol": "local"},
+                                      tmux_state(), "tmux list-windows", 2))
+    assert res == {"rc": 0, "lines": ["local-only"]}
+
+
+def test_an_ssh_tab_never_runs_tmux_on_this_machine(monkeypatch):
+    async def local(*a, **kw):
+        raise AssertionError("an SSH tab ran tmux on this machine")
+
+    async def remote(p, s, tm, script, timeout):
+        return {"rc": 0, "out": "remote\n"}
+
+    monkeypatch.setattr(server, "_tmux_oob_local", local)
+    monkeypatch.setattr(server, "_tmux_oob_remote", remote)
+    res = run(server._tmux_oob_run_raw(None, {"id": TAB, "protocol": "ssh"},
+                                      tmux_state(), "tmux list-windows", 2))
+    assert res == {"rc": 0, "lines": ["remote"]}
+
+
+def test_an_out_of_band_control_command_reads_and_types_nothing(monkeypatch,
+                                                               lockdir):
+    page = ControlPage()
+    tm = tmux_state()
+
+    async def ready(p, s, tm_arg):
+        return "local", ""
+
+    async def oob(p, s, tm_arg, script, timeout):
+        return {"status": "done", "rc": 0, "body": ["from tmux"], "oob": True}
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_oob_run", oob)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest", "protocol": "local"}, tm,
+        "tmux list-windows", readonly=True))
+    assert out["body"] == ["from tmux"] and out["rc"] == 0
+    assert page.reads == 0 and page.typed == []
+
+
+def test_a_dead_reader_channel_falls_back_with_a_degraded_flag(monkeypatch,
+                                                               lockdir):
+    page = ControlPage()
+    tm = tmux_state()
+
+    async def ready(p, s, tm_arg):
+        return "local", ""
+
+    async def oob(*a, **kw):
+        raise server.TmuxOobUnavailable("no channel")
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_oob_run", oob)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest", "protocol": "local"}, tm,
+        "tmux list-windows", readonly=True))
+    assert out["status"] == "done" and out["degraded"] is True
+    assert "no channel" in out["degraded_reason"]
+    assert any("KCS-" in str(x) for x in page.typed)
+
+
+def test_a_write_is_not_replayed_when_the_channel_breaks_after_sending(
+        monkeypatch, lockdir):
+    page = ControlPage()
+    tm = tmux_state()
+
+    async def ready(p, s, tm_arg):
+        return "local", ""
+
+    async def oob(*a, **kw):
+        raise server.TmuxOobUnknown("lost after send")
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_oob_run", oob)
+    with pytest.raises(RuntimeError, match="没有改走屏幕通道"):
+        run(server._tmux_control_locked(
+            page, {"id": TAB, "name": "itest", "protocol": "local"}, tm,
+            "tmux set-option -p -t %3 @agent_state idle"))
+    assert page.typed == []
+
+
+def test_the_remote_wrapper_recovers_the_real_exit_code():
+    rc, body = server._tmux_oob_rc_split("out\nKCOOBRC=7\n", 0)
+    assert rc == 7 and body == ["out"]
+    rc, body = server._tmux_oob_rc_split("no marker", 3)
+    assert rc == 3 and body == ["no marker"]
+
+
+def test_a_transient_channel_failure_is_retried_after_the_backoff(monkeypatch,
+                                                                  lockdir):
+    tm = tmux_state()
+    s = {"id": TAB, "protocol": "local"}
+    calls = []
+
+    async def probe(p, s_arg, tm_arg):
+        calls.append(1)
+        raise server.TmuxOobUnavailable("not yet")
+
+    monkeypatch.setattr(server, "_tmux_oob_probe", probe)
+    kind, why = run(server._tmux_oob_ready(None, s, tm))
+    assert kind is None and "not yet" in why
+    assert len(calls) == 1 and tm["oob"]["ok"] is False
+    kind, _ = run(server._tmux_oob_ready(None, s, tm))
+    assert kind is None and len(calls) == 1          # cached failure, no re-probe
+    tm["oob"]["retry_at"] = 0
+    run(server._tmux_oob_ready(None, s, tm))
+    assert len(calls) == 2
+
+
+def test_read_terminal_reads_the_active_pane_with_capture_pane(monkeypatch):
+    scripts = []
+
+    async def fake(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                   readonly=False):
+        scripts.append(script)
+        return {"status": "done", "rc": 0,
+                "body": ["KCHEAD|%3|dsh-tmux-unit", "line one", "line two"]}
+
+    monkeypatch.setattr(server, "_tmux_control", fake)
+    out = run(server._read_terminal_tmux(
+        None, {"id": TAB, "name": "itest"}, tmux_state(), 10, False, False))
+    assert "capture-pane" in scripts[0] and "KCHEAD" in scripts[0]
+    assert "line one" in out and "line two" in out
+    assert "tmux window: dsh-tmux-unit" in out and "pane: %3" in out
+
+
+def test_send_text_in_tmux_uses_send_keys_without_enter(monkeypatch):
+    scripts = []
+
+    async def shell(p, s, tm):
+        return True, "bash|0", {}
+
+    async def fake(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                   readonly=False):
+        scripts.append(script)
+        return {"status": "done", "rc": 0, "body": ["me@box $ hello"]}
+
+    monkeypatch.setattr(server, "_control_pane_shell", shell)
+    monkeypatch.setattr(server, "_tmux_control", fake)
+    out = run(server._send_text_tmux_oob(
+        None, {"id": TAB, "name": "itest"}, tmux_state(), "hello"))
+    assert any("send-keys" in s and "-l -- hello" in s for s in scripts)
+    assert all("Enter" not in s for s in scripts)
+    assert "hello" in out
+
+
+def test_send_key_in_tmux_targets_the_control_pane_without_switching(monkeypatch):
+    sent = []
+
+    async def shell(p, s, tm):
+        return True, "bash|0", {}
+
+    async def send_key(p, s, tm, pane, key):
+        sent.append((pane, key))
+
+    async def capture(p, s, tm, pane, extra=0):
+        return ["me@box $"]
+
+    monkeypatch.setattr(server, "_control_pane_shell", shell)
+    monkeypatch.setattr(server, "_tmux_send_key", send_key)
+    monkeypatch.setattr(server, "_tmux_capture", capture)
+    run(server._send_key_tmux_oob(
+        None, {"id": TAB, "name": "itest"}, tmux_state(), "enter", None))
+    assert sent == [(CTRL_PANE, "enter")]
+
+
+def test_degraded_output_names_the_fallback_and_reason():
+    text = server._fmt_result("itest", {
+        "status": "done", "rc": 0, "body": ["hi"],
+        "degraded": True, "degraded_reason": "exec unavailable"}, 10)
+    assert "已降级" in text and "exec unavailable" in text
+
+
+def test_configure_raises_the_session_history_limit(monkeypatch, lockdir):
+    scripts = []
+
+    async def fake(p, s, shell, script, timeout):
+        scripts.append(script)
+        return {"status": "done", "rc": 0,
+                "body": ["KCPREFIX", "prefix C-b", "KCCONTROL|@0|%0|0|0|80|40",
+                         "KCWINDOWS", "@0|1|dsh-tmux-unit|work"]}
+
+    monkeypatch.setattr(server, "_tmux_plain_run", fake)
+    run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                               "cc/" + TAG, True, TAG, False))
+    assert "history-limit" in scripts[0] and "50000" in scripts[0]
+
+
+def sh_syntax_ok(script: str) -> tuple[bool, str]:
+    """sh -n 只解析不执行：拼接少一个分号这类错，真机上是整条带外通道不可用。"""
+    import subprocess
+    r = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
+    return r.returncode == 0, r.stderr.strip()
+
+
+def test_history_ensure_only_raises_never_lowers():
+    """用户自己设过更大的值时不能被我们降回 50000。"""
+    script = server._tmux_history_ensure("agent")
+    assert "show-options" in script and "-ge 50000" in script
+    assert sh_syntax_ok(script)[0]
+
+
+def test_history_ensure_is_embedded_as_valid_shell_wherever_it_is_used(
+        monkeypatch, lockdir):
+    """每个拼接点都要能被 sh 解析：少个分号就会让带外通道整体不可用，
+    命令悄悄降级到屏幕通道，长输出于是取不回开头。"""
+    seen = []
+
+    async def fake_plain(p, s, shell, script, timeout):
+        seen.append(script)
+        return {"status": "done", "rc": 0,
+                "body": ["KCPREFIX", "prefix C-b", "KCCONTROL|@0|%0|0|0|80|40",
+                         "KCWINDOWS", "@0|1|dsh-tmux-unit|work"]}
+
+    monkeypatch.setattr(server, "_tmux_plain_run", fake_plain)
+    run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                               "cc/" + TAG, True, TAG, False))
+
+    # 带外探测脚本：把执行端换成记录脚本、并假装 has-session 成功。
+    async def fake_raw(p, s, tm, script, timeout):
+        seen.append(script)
+        return {"rc": 0, "lines": ["%0"]}
+
+    monkeypatch.setattr(server, "_tmux_oob_run_raw", fake_raw)
+    run(server._tmux_oob_probe(
+        None, {"id": TAB, "protocol": "local"}, tmux_state()))
+    assert any("has-session" in x for x in seen)
+
+    # 分配脚本：split 与 new-window 两条分支。
+    class Req:
+        def __init__(self, send):
+            self.send = send
+
+    for extra in ({"plan": {"action": "split", "dir": "-v",
+                            "target": "%0", "window": "@0"}},
+                  {"plan": {"action": "new-window"}, "new_name": "w"}):
+        item = {"req": Req("echo hi"), "task": "task-x", **extra}
+        seen.append(server._tmux_batch_script([item], "agent", 100))
+
+    bad = [(s, e) for s in seen for ok, e in [sh_syntax_ok(s)] if not ok]
+    assert not bad, bad[0][1]
