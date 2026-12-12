@@ -90,8 +90,9 @@ def _capture_script(monkeypatch, tm):
             return {"size": args[3]}
         return {}
 
-    async def fake_exec(p, s, command, timeout, sudo=False):
+    async def fake_exec(p, s, command, timeout, sudo=False, tag=None):
         seen["command"] = command
+        seen["tag"] = tag
         return {"status": "done", "rc": 0, "body": [], "oob": True}
 
     async def fake_temp(p, s, tmux, timeout):

@@ -45,7 +45,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -3470,7 +3470,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
             if tm:
                 # tmux 模式：上传成临时文件再执行，绝不用 send-keys 拼多行脚本。
                 out = await _tmux_run_script(p, s, tm, text, args, interpreter,
-                                             timeout, sudo)
+                                             timeout, sudo, tag=tag)
             else:
                 shell = await _ensure_shell(p, s)
                 kind = shell.get("kind")
@@ -3672,17 +3672,18 @@ async def close_tab(session: str, session_tag: str | None = None) -> str:
                                    f"(session_tag {tag!r}); refusing to close it")
             shared = _read_shared(s["id"])
             if shared:
-                me = (_client_prefix(), tag)
-                others = [m for m in _shared_members(shared)
-                          if (m.get("client"), m.get("tag")) != me]
-                if others:
-                    who = ", ".join(
-                        f"{m.get('client')}/{m.get('tag')}" for m in others)
+                # 成员表是「谁可以复用这个 tab」的凭据，不是「谁此刻在用」的信号：身份
+                # 加入一次就永远留着，所以拿它当关闭闸门会让 tab 永久关不掉。真正表示
+                # 「有人正在打字」的是 claim，而 claim 自己会按 pid 与空闲超时失效。
+                claim = _read_claim(s["id"])
+                if claim and not _mine(claim, tag):
                     raise RuntimeError(
                         f"tab {s['name']} ({s['id'][:8]}) 是共享 tmux tab，"
-                        f"还有其它身份在使用（{who}）；拒绝关闭。"
-                        "等这些身份都离开后再关，或让它们自己关闭。")
+                        f"此刻由 {_describe(claim)} 占用；拒绝关闭。"
+                        "等这次执行结束后再关。")
             await _close_tab_now(p, s, tag)
+            # 顺手退掉共享成员身份：tab 已经没了，留着记录只会让 sweep 多做一次清理。
+            _shared_leave(s["id"], tag)
             # Re-derive even when this was not the primary: the primary may have been
             # closed by hand and a legacy state may never have carried the flag at all.
             _sync_primary(await p.call("sessions"), tag)
@@ -8749,9 +8750,11 @@ async def _tmux_windows_temp(p: Page, s: dict, tm: dict,
 
 async def _tmux_run_script(p: Page, s: dict, tm: dict, text: str, args: str,
                            interpreter: str | None, timeout: int,
-                           sudo: bool) -> dict:
+                           sudo: bool, tag: str | None = None) -> dict:
     """tmux 模式下的 run_script：先上传成临时文件，再在 pane 里执行。
-    多行脚本绝不拼进 send-keys 的字符串。"""
+    多行脚本绝不拼进 send-keys 的字符串。`tag` 必须往 `_tmux_exec` 传：状态文件
+    按身份分节，缺了就只剩 `tmp/<token>` 那节，带 tag 的 tab 会被误判成「不在
+    tmux 模式」而整体失败。"""
     shebang = text.startswith("#!")
     words = shlex.split(interpreter) if interpreter else ([] if shebang else ["sh"])
     if interpreter is not None and not words:
@@ -8799,7 +8802,7 @@ async def _tmux_run_script(p: Page, s: dict, tm: dict, text: str, args: str,
             command = " ".join(shlex.quote(w) for w in words) + " " + shlex.quote(run_path)
         if args:
             command += " " + args
-        return await _tmux_exec(p, s, command, timeout, sudo=sudo)
+        return await _tmux_exec(p, s, command, timeout, sudo=sudo, tag=tag)
     finally:
         # 脚本是调用方的文本，任务结束后不留在主机上。POSIX 下删除正在执行的脚本是
         # 安全的（解释器持有 inode）；上传失败也会走到这里。

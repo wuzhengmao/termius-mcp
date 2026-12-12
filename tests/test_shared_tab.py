@@ -437,20 +437,23 @@ def test_shared_tab_is_never_auto_closed(monkeypatch, lockdir):
     assert any("shared tab" in item for item in kept)
 
 
-def test_close_tab_refuses_while_another_member_remains(monkeypatch, lockdir):
+def test_close_tab_refuses_while_another_member_is_typing(monkeypatch, lockdir):
+    """成员身份不是关闭闸门，正在执行的 claim 才是：身份加入一次就永远留在 members 里，
+    拿它当闸门会让共享 tab 永久关不掉。"""
     term = FakeTerm(TAB, name="tmux", protocol="local")
     bridge = FakeBridge([term])
     monkeypatch.setattr(server, "Page", lambda: bridge)
     server._shared_join(TAB, "mine", local_scope(), "tmux", client="cc")
     server._shared_join(TAB, "other", local_scope(), "tmux", client="dsh")
+    server._write_claim(TAB, tag="other", client="dsh")
 
     with pytest.raises(RuntimeError, match="共享 tmux tab"):
         run(server.close_tab(TAB[:8], session_tag="mine"))
     assert TAB in bridge.terms
     assert server._read_shared(TAB) is not None
 
-    # 只剩自己：允许关闭，并删掉 .shared。
-    server._shared_leave(TAB, "other", client="dsh")
+    # 别的身份只是还挂在 members 上、并没有在打字：允许关闭，并连 .shared 一起清掉。
+    server._claim_path(TAB).unlink(missing_ok=True)
     out = run(server.close_tab(TAB[:8], session_tag="mine"))
     assert "closed tab" in out
     assert TAB not in bridge.terms
@@ -549,3 +552,33 @@ def test_list_terminal_sessions_marks_shared(monkeypatch, lockdir):
 
     assert "[shared tmux members=1]" in out
     assert "user tab" not in out
+
+
+# ---- I. 按身份分节的状态别忘了传 tag ----------------------------------------
+
+def test_run_script_in_tmux_mode_forwards_its_tag(monkeypatch, lockdir):
+    """`_tmux_run_script` 必须把 tag 传给 `_tmux_exec`。
+
+    状态文件按身份分节，缺了 tag 的读取就只剩 `tmp/<token>` 那一节，带 tag 的 tab
+    于是被 `_tmux_exec` 当成「不在 tmux 模式」整体失败——这一条就是那个回归的护栏。
+    """
+    tag = "work"
+    server._write_tmux(TAB, tm_state(owner=server._tmux_owner(tag, False), tag=tag))
+    s = {"id": TAB, "name": "tmux", "title": "tmux", "protocol": "local",
+         "connected": True}
+    seen = {}
+
+    async def fake_exec(p, s_, command, timeout, sudo=False, tag=None):
+        seen["tag"] = tag
+        seen["command"] = command
+        return {"status": "done", "rc": 0, "body": ["ok"]}
+
+    monkeypatch.setattr(server, "_tmux_exec", fake_exec)
+
+    tm = server._read_tmux(TAB, tag)
+    out = run(server._tmux_run_script(BombPage(), s, tm, "echo hi\n", "", None,
+                                      30, False, tag=tag))
+
+    assert out["rc"] == 0
+    assert seen["tag"] == tag
+    assert "echo hi" not in seen["command"]      # 脚本走文件，不拼进命令

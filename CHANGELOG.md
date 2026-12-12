@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.1 - 2026-12-13
+
+### Fixed
+- **`run_script` failed on every tagged tab in tmux mode.** `_tmux_run_script` called
+  `_tmux_exec` without its `tag`, so the exec read the state file for this process's
+  temporary section instead of the caller's, found nothing, and reported `tab 不在 tmux
+  模式` — the script was never run. The tag is now forwarded, and a regression test pins
+  it.
+- **A shared tab could never be closed again.** `members` records who *may* reuse a tab,
+  and an identity is only ever added, so using it as the close gate made the tab
+  permanently unclosable once any second client had joined — one leftover member per
+  delegated task. `close_tab` now gates on the live claim instead (which expires by pid and
+  idle timeout, and is what actually means "someone is typing right now"), and drops this
+  identity's membership after a successful close.
+
 ## 0.6.0 - 2026-12-13
 
 ### Added
