@@ -6,11 +6,27 @@
 - **tmux hosting.** After a tab's shell is up, `connect_host`, `open_local_tab` and
   `run_on_host` probe tmux (inside WSL on Windows, never native). When present, the tab is
   attached to one session per host (`agent`, or `agent-<tag>` when another `session_tag`
-  owns `agent`), and every work window keeps one **control pane** — the pane the client
-  types into — beside up to three **task panes**, so one host stays one tab. Commands from
-  `run_command` / `run_bash` / `run_script` / `run_on_host` run in task panes: reuse an idle
-  one first, then split right, split the right pane downwards, split the control pane
-  downwards, and open a new work window for a fifth concurrent task. Before every keystroke
+  owns `agent`), so one host stays one tab. Commands from `run_command` / `run_bash` /
+  `run_script` / `run_on_host` run in the panes of those work windows: reuse an idle one
+  first, then split right, split the right pane downwards, split the left pane downwards
+  (four task panes per window), and open a new work window for a fifth concurrent task.
+  A **control pane** — the pane the client types into on the degraded (screen) path — is
+  created **only when it is actually needed**, in a window of its own
+  (`kcctl-<8hex>`, marked `@agent_window=control`), so a host whose out-of-band channel
+  works never shows one at all. Creating it types nothing into any pane (the tab's shell is
+  held by `tmux attach`, so the creation goes through tmux's own command mode) and if the
+  new pane's id cannot be read back from the status bar the call fails instead of typing
+  blind. The work panes are ordinary panes carrying no control marker, and a pane left over
+  from the old design that still carries one is migrated back to `idle` the next time it is
+  seen (a pane the user opened, which has no marker, is never touched). Once the
+  out-of-band channel is back and has stayed up for `TERMIUS_TMUX_CONTROL_GRACE` (default
+  60 s, and the count restarts on every degradation), the control window is torn down
+  again: `kill-window` when it holds nothing else, `kill-pane` plus
+  `set-option -u @agent_window` when a human has split something into it — their panes are
+  never killed, and a control pane busy in the foreground only defers the attempt by one
+  grace period. The check and the teardown run in one tmux invocation, so nothing can be
+  typed in between. Enabling tmux hosting also sets `mouse on` for that session (not
+  globally). Before every keystroke
   the client is switched back to the control window with the prefix read from tmux itself,
   the active pane is confirmed from the status-bar marker (`>>KCP:#{pane_id}<<`, with
   `status-interval 1`) and the visible cursor row as fallback, and a write command
@@ -164,6 +180,22 @@
   field keep working: the earliest live tab is treated as primary. `POLICY.md` /
   `SKILL.md` gained the matching tab discipline (use the primary tab, when `new_tab=true`
   is justified, and `close_extra_tabs` at the end of a task).
+- Version bumps for this release: `dsh-termius-mcp` 0.3.1 → 0.3.2 and `cc-termius-mcp`
+  0.2.1 → 0.2.2. `plugins/claude-code/.claude-plugin/plugin.json` and the marketplace entry
+  (`.claude-plugin/marketplace.json`) are bumped with them.
+- 控制 pane 不再常驻。它原本是每个工作窗口的 pane 0，`tmux attach` 一进来就占掉一格，而带外
+  通道正常时根本用不到它。现在工作窗的四格全是任务 pane（pane 0 也参与分配），控制窗只在降级
+  路径真的要键入命令时才建立，带外恢复并稳定一段宽限期后自动销毁——这正是用户提的「用不到的
+  时侯就不要显示」。顺带修掉两个旧缺陷：`_tmux_apply_control` 原先只在 `kind=work` 窗口里找
+  控制 pane，找不到就直接返回而不更新记录，导致 `tmux_status` 一直报一个早已被 kill 掉的
+  pane；早期架构留下的 `kind=control` / `kind=task` 旧窗口既不被认领也不被清理。
+- 焦点跟随，但绝不抢人的焦点（server.py:6853 `_tmux_focus_probe`、6865
+  `_tmux_focus_follow`）。新建窗口、切分 pane、批量分配任务之前先探测当前活动 pane 是不是
+  agent 自己打开的（判据：有 `@agent_state` 用户选项才算，没有标记的是用户自己开的）。是，
+  才 `select-window` + `select-pane` 跟过去；不是，创建照做但不移焦点。探测、创建、条件切焦
+  合在同一条 tmux 命令里，省掉一次往返、也不留竞态窗口。
+- tmux 会话上打开鼠标模式（`set-option mouse on`，server.py:6036）。只作用于本会话，不改
+  用全局配置。
 
 ### Fixed
 - `plugins/deepseek-harness/` 注册 skill 时补上 `source: "bundled"`。DSH 的
