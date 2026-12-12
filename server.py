@@ -45,7 +45,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -7093,21 +7093,26 @@ def _tmux_send_cmd(expr: str, send: str, fail: str = "KCSENDFAIL") -> str:
             f"tmux send-keys -t {expr} Enter ) || printf '{fail}\\n'")
 
 
-def _tmux_focus_probe(session_q: str, owner: str) -> str:
-    """创建窗口/pane 之前判定当前活动 pane 是不是本客户端自己的。
+def _tmux_focus_probe(session_q: str) -> str:
+    """判定当前活动 pane 是不是 agent 的，决定这次要不要把焦点跟到目标 pane。
 
-    带 @agent_state 还不够：共享会话里另一个客户端的任务 pane 也有这个标记。必须
-    pane 级 @agent_owner 也等于自己，才允许把焦点跟过去；用户手开的 pane（没有
-    标记）和别的客户端的 pane 上绝不抢焦点。判定放在创建同一条 tmux 命令里，避免
-    多一次往返和竞态。取的是会话的当前活动 pane：带外路径下命令在 tmux 之外执行，
-    不能拿本进程的 pane；降级路径下活动 pane 就是控制 pane（agent 自己的），同样
-    成立。末尾不带分号，由调用方决定分隔符。"""
-    qowner = shlex.quote(owner)
+    判据是「带 @agent_state 且带非空 @agent_owner」——即**任意** agent 客户端创建的
+    pane，不要求 owner 等于自己。共享会话里多个客户端（dsh / cc / agent…）各自拥有
+    工作窗，用户停在哪个 agent 的 pane 上，任何一个 agent 干活都该把焦点跟过去：
+    否则另一个客户端执行时用户完全看不见，只能自己手动切。用户手开的 pane 没有这两个
+    标记，永远不抢。
+
+    额外排除 copy-mode：用户正在翻历史（滚轮/翻页）时不动焦点，否则刚滚上去就被拽走。
+
+    判定放在下发同一条 tmux 命令里，避免多一次往返和竞态。取的是会话的当前活动 pane：
+    带外路径下命令在 tmux 之外执行，不能拿本进程的 pane；降级路径下活动 pane 就是
+    控制 pane（agent 自己的），同样成立。末尾不带分号，由调用方决定分隔符。"""
     return (f"kc_cur=$(tmux display-message -p -t {session_q} '#{{pane_id}}' "
             "2>/dev/null); kc_agent=0; "
             "case \"$(tmux show-options -p -t \"$kc_cur\" @agent_state 2>/dev/null)\" in "
-            f"@agent_state*) [ \"$(tmux show-options -p -t \"$kc_cur\" @agent_owner "
-            f"2>/dev/null)\" = \"@agent_owner {qowner}\" ] && kc_agent=1 ;; esac")
+            "@agent_state*) [ -n \"$(tmux show-options -p -t \"$kc_cur\" @agent_owner "
+            "2>/dev/null)\" ] && [ \"$(tmux display-message -p -t \"$kc_cur\" "
+            "'#{pane_in_mode}' 2>/dev/null)\" != 1 ] && kc_agent=1 ;; esac")
 
 
 def _tmux_focus_follow(window_expr: str, pane_expr: str) -> str:
@@ -7139,14 +7144,19 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
     pane = ""
     if plan["action"] == "reuse":
         pane = plan["pane"]
+        # 复用空闲 pane 也要跟焦点：否则用户在别的 agent 的 pane 上看时，这一条命令
+        # 的输出仍然发生在看不见的地方。probe 要求当前 pane 属于某个 agent，用户手开的
+        # pane 和 copy-mode 都不会被抢。
         out = await _tmux_control_locked(
-            p, s, tm, _tmux_busy_marks(shlex.quote(pane), task_id, now, owner)
+            p, s, tm, _tmux_focus_probe(q) + "; "
+            + _tmux_focus_follow(shlex.quote(plan["window"]), shlex.quote(pane))
+            + "; " + _tmux_busy_marks(shlex.quote(pane), task_id, now, owner)
             + ("; " + _tmux_send_cmd(shlex.quote(pane), send)
                if send is not None else ""))
     elif plan["action"] == "split":
         out = await _tmux_control_locked(
             p, s, tm,
-            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q, owner) + "; "
+            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q) + "; "
             + f"p=$(tmux split-window -d {plan['dir']} -t {shlex.quote(plan['target'])} "
             "-P -F '#{pane_id}'); "
             # split 失败时 p 为空；空 target 会落到当前 pane 上，绝不能这样标记。
@@ -7162,7 +7172,7 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
             windows, tm.get("work_base") or tm.get("work_name") or "work")
         out = await _tmux_control_locked(
             p, s, tm,
-            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q, owner) + "; "
+            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q) + "; "
             + f"wp=$(tmux new-window -d -t {q}: "
             f"-n {shlex.quote(name)} -P -F '#{{window_id}}|#{{pane_id}}'); "
             "w=${wp%%|*}; p=${wp#*|}; "
@@ -7273,7 +7283,8 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int,
         if plan["action"] == "reuse":
             qp = shlex.quote(item["pane"])
             parts.append(
-                _tmux_busy_marks(qp, task, now, owner) + "; "
+                _tmux_focus_follow(_tmux_batch_expr(plan["window"]), qp) + "; "
+                + _tmux_busy_marks(qp, task, now, owner) + "; "
                 + _tmux_send_cmd(qp, req.send, fail)
                 + f"; printf 'KCPANE-{i}=%s\\n' {qp}")
         elif plan["action"] == "split":
@@ -7302,12 +7313,14 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int,
                 + _tmux_focus_follow(f'"$w{i}"', f'"$p{i}"') + "; "
                 + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
                 + f"; fi; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
+    # 焦点判定排在动手之前：它要反映本批次开始前的活动 pane，而不是本批次已经切过去的
+    # 那个。复用空闲 pane 也要判定，所以 probe 不再只在有创建动作时才发。
+    head = ""
     if any(item["plan"]["action"] != "reuse" for item in plans):
         # Every pane this batch is about to create settles history-limit on birth,
-        # so the bump has to come first, in the same round trip. 焦点判定也放在最前：
-        # 它必须反映创建前的活动 pane，而不是本批次已经切过去的那个。
-        parts.insert(0, _tmux_history_ensure(q) + "; "
-                     + _tmux_focus_probe(q, owner))
+        # so the bump has to come first, in the same round trip.
+        head = _tmux_history_ensure(q) + "; "
+    parts.insert(0, head + _tmux_focus_probe(q))
     return "; ".join(parts)
 
 

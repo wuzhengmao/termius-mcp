@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.1 - 2026-12-13
+
+### Changed
+- **tmux focus follows any agent pane.** Before every dispatched command the client probes
+  the session's active pane and moves the focus to the pane the command runs in whenever that
+  pane belongs to *any* agent client — it carries both `@agent_state` and a non-empty
+  `@agent_owner` — instead of only to the client that is acting, and no longer only when a
+  pane is created: a reused idle pane is followed too. A human sitting on `dsh-<tag>` while
+  Claude Code works in `cc-<tag>` now sees that output. A pane the human opened carries
+  neither marker and is still never stolen, and a pane in copy-mode keeps the focus so a
+  scrollback read is not yanked away.
+- **Dispatching Claude Code through Termius.** `POLICY.md` and the `termius-remote-ops`
+  skill now spell out that delegating work to Claude Code means passing `allowedTools`
+  (`mcp__plugin_termius-mcp_termius__open_local_tab` / `connect_host` / `run_on_host` plus
+  the exec and `close_extra_tabs` tools) and telling it in the task text to run every
+  command through Termius with its own `session_tag`, so its output lands in a `cc-<tag>`
+  window of the shared tab instead of an invisible built-in `Bash`.
+
 ## 0.5.0 - 2026-12-13
 
 ### Added
