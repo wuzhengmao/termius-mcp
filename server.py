@@ -5109,12 +5109,22 @@ def _tmux_oob_rc_split(text: str, fallback: int) -> tuple[int, list[str]]:
 
 
 async def _tmux_oob_run_raw(p: Page, s: dict, tm: dict, script: str,
-                            timeout: float) -> dict:
+                            timeout: float, host_side: bool = False) -> dict:
+    """`host_side` 说的是「这段脚本要由主机自己的 shell 跑，不要进 WSL」。只有少数
+    需要问 Windows 自己问题的地方用它（比如临时目录在哪），因为 wsl 模式下带外通道
+    平时一律进 WSL。"""
     kind = _tmux_oob_kind(s)
     if kind == "local":
+        # A local Windows tab already runs the script through wsl.exe inside
+        # _tmux_oob_argv; wrapping again here would ask WSL to run wsl.exe.
         res = await _tmux_oob_local(tm, script, timeout)
         return {"rc": res["rc"], "lines": res["out"].splitlines()}
     if kind == "ssh":
+        # An SSH tab whose tmux lives in WSL (a Windows host: the default SSH shell is
+        # often GitHub Bash, which has no tmux) runs remote-side, so the wrap has to be
+        # inside the script that remote shell executes.
+        if tm.get("wsl") and not host_side:
+            script = f"wsl.exe -e sh -c {shlex.quote(script)}"
         res = await _tmux_oob_remote(p, s, tm, script, timeout)
         rc, lines = _tmux_oob_rc_split(res["out"], res["rc"])
         return {"rc": rc, "lines": lines}
@@ -5298,32 +5308,65 @@ def _tmux_section(lines: list[str], start: str, end: str | None = None) -> list[
 def _tmux_parse_probe(lines: list[str]) -> dict | None:
     for ln in reversed(lines or []):
         ln = ANSI.sub("", ln).strip()
-        m = re.match(r"KCTMUX v=(\S*)\|in=(\S*)$", ln)
+        # 每段用 [^|\s] 而不是 \S：`|` 是非空白字符，贪婪的 \S* 会把后面的
+        # `|w=1` 一起吃进 in= 里，wsl 标记于是永远解析成 False。
+        m = re.match(r"KCTMUX v=([^|\s]*)\|in=([^|\s]*)(?:\|w=([^|\s]*))?$", ln)
         if not m:
             continue
         version = m.group(1).replace("_", " ").strip()
         return {"version": None if version in ("", "none") else version,
-                "inside": m.group(2) == "1"}
+                "inside": m.group(2) == "1",
+                # An older tab can still answer the two-field line; treat that as
+                # "no WSL", which is what it meant when it was asked.
+                "wsl": m.group(3) == "1"}
     return None
 
 
 def _tmux_probe_script() -> str:
-    """一行、无引号依赖的探测：tmux 版本，以及当前 shell 是否已经在某个 tmux 里。
-    版本里的空格换成下划线，避免命令替换按词拆分；`none` 表示没装。"""
-    return ("printf 'KCTMUX v=%s|in=%s\\n' "
-            "$( { tmux -V 2>/dev/null || echo none; } | tr ' ' '_') "
-            "${TMUX:+1}")
+    """一行、无引号依赖的探测：tmux 版本、当前 shell 是否已在某个 tmux 里、以及
+    tmux 是不是只在 WSL 里。版本里的空格换成下划线，避免命令替换按词拆分；
+    `none` 表示没装。
+
+    Windows 没有原生 tmux，它只在 WSL 里。这个脚本在 Windows 上是由 Git Bash 执行
+    的（Termius 的 SSH 默认 shell 常常就是 Git Bash），那里 `tmux -V` 必然是 none；
+    只有再问一次 `wsl.exe` 才能看出 tmux 其实可用。`uname -s` 用来确认自己真的在
+    Windows 的 POSIX 层（MINGW/MSYS/CYGWIN）而不是 Linux —— 在 Linux 上探测 WSL 既
+    没意义，也会在装了 wsl.exe 的机器上问错地方。
+
+    全程不用双引号：这段脚本可能被 cmd 分支用双引号整段包住，里面的双引号会把命令
+    截断。判断空值一律写 `x$var = x...`。"""
+    return (
+        "v=$( { tmux -V 2>/dev/null || echo none; } | tr ' ' '_' ); w=0; "
+        "if [ x$v = xnone ]; then "
+        "case $( uname -s 2>/dev/null ) in "
+        "MINGW*|MSYS*|CYGWIN*) "
+        "v=$( { wsl.exe -e sh -c 'tmux -V 2>/dev/null || echo none' 2>/dev/null"
+        " || echo none; } | tr -d '\\r' | tr ' ' '_' ); "
+        "case x$v in x|xnone) v=none ;; *) w=1 ;; esac ;; "
+        "esac; fi; "
+        # i 而不是 ${TMUX:+1} 直接当参数：不在 tmux 里时它展开为空，未加引号的空
+        # 参数会被 shell 整个吞掉，后面的 %s 于是依次左移一格 —— 探测结果就成了
+        # in=0|w=，in 读的是 w 的值，w 读空。${i:-0} 保证三段永远都有值。
+        "i=${TMUX:+1}; "
+        "printf 'KCTMUX v=%s|in=%s|w=%s\\n' $v ${i:-0} $w")
 
 
-def _tmux_host_cmd(shell_kind: str, script: str) -> str:
+def _tmux_host_cmd(shell_kind: str, script: str, wsl: bool = False) -> str:
     """把一段 POSIX 脚本交给 tab 自己的 shell 执行。Windows 上进 WSL，不装原生 tmux。
-    script 只使用单引号，这样 PowerShell / cmd 的引号处理都不用猜。"""
-    if shell_kind == "fish":
-        return f"sh -c {shlex.quote(script)}"
+    script 只使用单引号，这样 PowerShell / cmd 的引号处理都不用猜。
+
+    `wsl` 说的是「tmux 只存在于 WSL 里」，与 shell 种类无关：Termius 用 SSH 连 Windows
+    时，默认 shell 往往是 Git Bash —— 那本身是 POSIX，但 `tmux` 不在 Git Bash 里，只在
+    WSL 里。这两种情况都要经 wsl.exe，区别只在于脚本原文有没有双引号可用
+    （PowerShell/cmd 要过 `_ps_quote`，Git Bash 可以直接单引号）。"""
     if shell_kind == "powershell":
         return f"wsl.exe -e sh -c {_ps_quote(script)}"
     if shell_kind == "cmd":
         return f'wsl.exe -e sh -c "{script}"'
+    if wsl:
+        return f"wsl.exe -e sh -c {shlex.quote(script)}"
+    if shell_kind == "fish":
+        return f"sh -c {shlex.quote(script)}"
     return script
 
 
@@ -5843,9 +5886,13 @@ async def _tmux_run_marked(p: Page, s: dict, command: str, timeout: int) -> dict
 async def _tmux_plain_run(p: Page, s: dict, shell: dict, script: str,
                           timeout: int) -> dict:
     """在 tab 自己的 shell 里跑一段 POSIX 脚本（Windows 上经 WSL）。
-    POSIX tab 用 marker 判完成（快）；其他 shell 走原来的通用路径。"""
+    POSIX tab 用 marker 判完成（快）；其他 shell 走原来的通用路径。
+
+    `shell["tmux_wsl"]` 由探测写上：tmux 只在 WSL 里时，脚本要先过 wsl.exe。放在
+    shell 上而不是逐个调用点传参，是因为 configure / pick_session / kill-session 这些
+    路径都从这里出去，漏一个就会在 Git Bash 里跑 tmux 命令然后报「没有 tmux」。"""
     kind = shell.get("kind") or "posix"
-    cmd = _tmux_host_cmd(kind, script)
+    cmd = _tmux_host_cmd(kind, script, bool(shell.get("tmux_wsl")))
     if kind == "posix":
         return await _tmux_run_marked(p, s, cmd, timeout)
     return await _run_one(p, s, cmd, timeout, shell=shell)
@@ -5999,7 +6046,9 @@ async def _tmux_attach(p: Page, s: dict, shell: dict, tm: dict) -> bool:
         raise RuntimeError("tab 当前不在干净 shell 提示符上，无法安全 attach tmux；"
                            "没有键入任何东西。")
     sess = shlex.quote(tm["session"])
-    if shell.get("kind") in ("powershell", "cmd"):
+    if shell.get("kind") in ("powershell", "cmd") or shell.get("tmux_wsl"):
+        # Windows 上没有原生 tmux；tab 可能是 PowerShell/cmd，也可能就是 GitHub Bash
+        # ——两种都得让 wsl.exe 去 attach，否则 shell 会报 command not found。
         cmd = f"wsl.exe -e env TMUX= tmux attach -t {sess}"
     else:
         cmd = f"env TMUX= tmux attach -t {sess}"
@@ -6034,6 +6083,10 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None, temp: bool,
     if not info["version"]:
         return {"version": None, "state": None,
                 "note": "该主机没有 tmux；plain 模式照常可用，需要时先征得用户同意再装。"}
+    if info.get("wsl"):
+        # 从这里开始，凡是要跑 tmux 的脚本都得先过 wsl.exe；写进 shell 让
+        # _tmux_plain_run 的每个出口都自动带上，免得漏掉 configure/kill 这些支线。
+        shell = dict(shell, tmux_wsl=True)
     if info["inside"]:
         return {"version": info["version"], "state": None,
                 "error": "tab 已经在另一个 tmux client 里（不是本服务器启动的）；"
@@ -6050,7 +6103,8 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None, temp: bool,
                            "没有把它当成 tmux 模式，也没有继续键入。"
                            "read_terminal 可查看 tab 现在停在什么界面。")
     tm.update({"version": info["version"], "tag": tag, "temp": bool(temp),
-               "wsl": shell.get("kind") in ("powershell", "cmd"),
+               "wsl": bool(info.get("wsl"))
+                      or shell.get("kind") in ("powershell", "cmd"),
                "shell_kind": shell.get("kind"), "at": time.time()})
     _write_tmux(s["id"], tm)
     # Establish the out-of-band channel now, so the first command never pays for it
@@ -6145,6 +6199,9 @@ async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
                            "也不在干净提示符上；没有键入任何东西。"
                            "read_terminal 查看后重试，或重新 connect_host。")
     shell = await _ensure_shell(p, s)
+    # 重新 attach 时不重新探测 WSL：tm 里记的就是这个 tab 的真相，重探一次反而可能
+    # 因为 WSL 正在重启而得出相反的答案。
+    shell = dict(shell, tmux_wsl=bool(tm.get("wsl")))
     async with _tab_lock(s):
         data = await p.call("read", s["id"])
         if _tmux_status_line(data):
@@ -7368,6 +7425,55 @@ def _wsl_path(path: Path) -> str:
     return posix
 
 
+def _win_drive_to_wsl(path: str) -> str:
+    """`C:/Users/x` → `/mnt/c/Users/x`；已经不是盘符路径就原样返回。"""
+    m = re.fullmatch(r"([A-Za-z]):[/\\](.*)", path)
+    if m:
+        return f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}"
+    return path
+
+
+async def _tmux_windows_temp(p: Page, s: dict, tm: dict,
+                             timeout: float) -> tuple[str, str] | None:
+    """SSH 到 Windows 的主机临时目录：SFTP 侧的 `C:/...`，以及 WSL 侧的 `/mnt/c/...`。
+
+    为什么必须两边各算一份：SFTP 是 Windows 的 OpenSSH 在看盘，写进 WSL 的 /tmp 它
+    根本看不见；而脚本最终是在 WSL 的 tmux pane 里执行的，Windows 的 C:\\ 在那边只有
+    /mnt/c 这一个名字。两边任一对不上，run_script 就只剩「上传成功却找不到文件」。
+
+    问的是主机自己的 shell（`host_side`），不是 WSL —— 这个路径本来只有 Windows
+    知道。答不出来就不要猜 `/tmp`，返回 None 让调用方明确失败。"""
+    cached = tm.get("win_temp")
+    if isinstance(cached, dict) and cached.get("sftp") and cached.get("wsl"):
+        return cached["sftp"], cached["wsl"]
+    script = ("d=$(cygpath -w /tmp 2>/dev/null); [ -n \"$d\" ] || d=$TEMP; "
+              "[ -n \"$d\" ] || d=$LOCALAPPDATA; "
+              "printf 'KCTMP=%s\\n' \"$d\"")
+    try:
+        res = await _tmux_oob_run_raw(p, s, tm, script, timeout, host_side=True)
+    except Exception:
+        return None
+    found = ""
+    for ln in res["lines"]:
+        m = re.match(r"\s*KCTMP=(.+?)\s*$", ln)
+        if m:
+            found = m.group(1)
+    if not found:
+        return None
+    sftp = found.replace("\\", "/").rstrip("/")
+    wsl = _win_drive_to_wsl(sftp)
+    if wsl == sftp:                        # 不是盘符路径：WSL 里根本到不了
+        return None
+    # 记到状态文件里，而不是只留在这次的 tm 上：下一个进程（或同一个进程的另一次
+    # run_script）不必再问一遍，也就少一次「带外通道恰好不可用」的机会。
+    with contextlib.suppress(Exception):
+        cur = _read_tmux(s["id"]) or {}
+        cur["win_temp"] = {"sftp": sftp, "wsl": wsl}
+        _write_tmux(s["id"], cur)
+    tm["win_temp"] = {"sftp": sftp, "wsl": wsl}
+    return sftp, wsl
+
+
 async def _tmux_run_script(p: Page, s: dict, tm: dict, text: str, args: str,
                            interpreter: str | None, timeout: int,
                            sudo: bool) -> dict:
@@ -7383,7 +7489,21 @@ async def _tmux_run_script(p: Page, s: dict, tm: dict, text: str, args: str,
     try:
         if (s.get("protocol") or "").lower() == "ssh":
             stage = _stage_content(text.encode())
-            remote = f"/tmp/.kc-{uuid.uuid4().hex[:8]}.sh"
+            name = f".kc-{uuid.uuid4().hex[:8]}.sh"
+            if tm.get("wsl"):
+                # Windows 主机：SFTP 落在 Windows 的盘上，执行的却是 WSL 里的 pane。
+                # 两边坐标不同，必须各算一份，否则上传成功了 pane 也找不到这个文件。
+                spots = await _tmux_windows_temp(p, s, tm, max(10, min(timeout, 30)))
+                if not spots:
+                    raise RuntimeError(
+                        "这台主机的 tmux 在 WSL 里，而 Windows 侧的临时目录没能问到；"
+                        "脚本无处可放，没有执行。请确认带外通道可用后重试。")
+                win_dir, wsl_dir = spots
+                remote = f"{win_dir}/{name}"
+                run_path = f"{wsl_dir}/{name}"
+            else:
+                remote = f"/tmp/{name}"
+                run_path = remote
             size = stage.stat().st_size
             got = await _sftp_call(
                 p, s, "sftpPut",
@@ -7392,7 +7512,6 @@ async def _tmux_run_script(p: Page, s: dict, tm: dict, text: str, args: str,
             if got.get("size") != size:
                 raise RuntimeError(f"脚本上传不完整（{got.get('size')} != {size} 字节）；"
                                    "没有执行。")
-            run_path = remote
         else:
             XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd, name = tempfile.mkstemp(dir=XFER_DIR, prefix=".kc-tmux-", suffix=".sh")
@@ -7720,9 +7839,9 @@ def _tmux_package_install_cmd(path: str) -> str:
 
 
 async def _tmux_install_script(p: Page, s: dict, skind: str, script: str,
-                               timeout: int) -> dict:
+                               timeout: int, wsl: bool = False) -> dict:
     """在普通 shell 里跑安装脚本。Windows 走 WSL（不装原生 tmux）。"""
-    cmd = _tmux_host_cmd(skind, script)
+    cmd = _tmux_host_cmd(skind, script, wsl)
     return await _exec(p, s, cmd, timeout, sudo=False, tag=None)
 
 
@@ -7917,14 +8036,32 @@ async def install_tmux(host: str | None = None, session: str | None = None,
     return result
 
 
+async def _tmux_needs_wsl(p: Page, s: dict, skind: str) -> bool:
+    """这个 tab 的 tmux 是不是只可能在 WSL 里。
+
+    PowerShell / cmd 显然只有 WSL 可走。麻烦的是 POSIX：SSH 连 Windows 时 Termius 给
+    的是 Git Bash，`kind` 就报 posix，可 tmux 并不在 Git Bash 里。所以对 posix 再问一次
+    `uname -s`，只有它说自己在 MINGW/MSYS/CYGWIN 才算 Windows。"""
+    if skind in ("powershell", "cmd"):
+        return True
+    if skind != "posix":
+        return False
+    out = await _tmux_plain_run(p, s, {"kind": "posix"},
+                                "uname -s 2>/dev/null || echo none",
+                                TMUX_PROBE_TIMEOUT)
+    first = (out["body"][0] if out["body"] else "").strip().upper()
+    return first.startswith(("MINGW", "MSYS", "CYGWIN"))
+
+
 async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
                             temp: bool, package_path: str | None,
                             package_url: str | None, timeout: int) -> str:
     """真正的安装步骤。失败必须把原因说清楚，不能假装成功。"""
     skind = shell.get("kind") or "posix"
-    if skind in ("powershell", "cmd"):
+    in_wsl = await _tmux_needs_wsl(p, s, skind)
+    if in_wsl:
         return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
-                                          timeout, where="WSL")
+                                          timeout, where="WSL", wsl=True)
     if skind == "fish":
         # fish 标签不能用 _exec(sudo=True)。走与 WSL 相同的 NOPASSWD 路径：
         # 脚本经 sh -c 执行，tmux 自己也支持 fish 作为控制 pane shell。
@@ -8002,14 +8139,18 @@ async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
 
 async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str | None,
                                package_url: str | None, timeout: int,
-                               where: str) -> str:
+                               where: str, wsl: bool = False) -> str:
     """没有 Termius sudo 预授权的目标（WSL、fish 标签）：要求 sudo 免密。
-    Windows 只装进 WSL，不装原生 tmux。"""
+    Windows 只装进 WSL，不装原生 tmux。
+
+    `wsl` 说的是「要装的东西在 WSL 里」，而不是「tab 是 PowerShell」：SSH 到 Windows
+    时 Termius 的默认 shell 是 Git Bash，它是 POSIX，可 tmux 仍然只能装进 WSL。"""
+    in_wsl = wsl or skind in ("powershell", "cmd")
     if package_path:
         src = Path(package_path)
         if not src.is_file():
             raise ValueError(f"package_path is not a file: {package_path}")
-        path = _wsl_path(src) if skind in ("powershell", "cmd") else str(src.resolve())
+        path = _wsl_path(src) if in_wsl else str(src.resolve())
         install = _tmux_package_install_cmd(path)
     elif package_url:
         suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(package_url).suffix) or ".bin"
@@ -8025,7 +8166,7 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
     # 会在这里非交互地卡住。
     script = ("sudo -n true || { echo KCSUDOFAIL; exit 1; }; "
               "sudo -n -- sh -c " + shlex.quote(install))
-    out = await _tmux_install_script(p, s, skind, script, timeout)
+    out = await _tmux_install_script(p, s, skind, script, timeout, wsl=in_wsl)
     body = "\n".join(out["body"])
     if "KCSUDOFAIL" in body:
         raise RuntimeError(f"{where} 里的 sudo 需要密码，安装器无法非交互运行；"
@@ -8035,7 +8176,8 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
                            f"{out['rc']}）：" + (" / ".join(out["body"][-5:])
                                                  or "no output"))
     probe = await _tmux_plain_run(p, s,
-                                  {"kind": skind, "family": skind, "version": "local"},
+                                  {"kind": skind, "family": skind,
+                                   "version": "local", "tmux_wsl": in_wsl},
                                   _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
     info = _tmux_parse_probe(probe["body"])
     if not info or not info["version"]:

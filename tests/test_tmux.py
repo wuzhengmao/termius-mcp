@@ -5,6 +5,7 @@
 """
 import asyncio
 import re
+import shlex
 
 import pytest
 
@@ -35,7 +36,18 @@ def tmux_state(index=1, prefix="C-b"):
 def test_the_probe_line_reports_version_and_whether_it_is_inside_tmux(
         line, version, inside):
     info = server._tmux_parse_probe([line])
-    assert info == {"version": version, "inside": inside}
+    assert info == {"version": version, "inside": inside, "wsl": False}
+
+
+@pytest.mark.parametrize("line,wsl", [
+    ("KCTMUX v=tmux_3.6|in=|w=1", True),
+    ("KCTMUX v=tmux_3.6|in=|w=0", False),
+    ("KCTMUX v=none|in=|w=0", False),
+])
+def test_the_probe_line_reports_whether_tmux_only_exists_in_wsl(line, wsl):
+    """Windows 的 SSH 默认 shell 常常是 GitHub Bash：那里 `tmux -V` 必然是 none，
+    只有再问一次 wsl.exe 才知道 tmux 其实可用。"""
+    assert server._tmux_parse_probe([line])["wsl"] is wsl
 
 
 def test_a_probe_without_the_marker_is_not_an_answer():
@@ -55,6 +67,91 @@ def test_windows_goes_through_wsl_and_never_probes_native_tmux():
     assert ps.startswith("wsl.exe -e sh -c ") and cmd.startswith("wsl.exe -e sh -c ")
     assert server._tmux_host_cmd("posix", script) == script
     assert server._tmux_host_cmd("fish", script).startswith("sh -c ")
+
+
+def test_a_posix_shell_whose_tmux_lives_in_wsl_also_goes_through_wsl():
+    """SSH 到 Windows 时 Termius 的默认 shell 常常是 GitHub Bash：它是 POSIX，能跑
+    `sh -c`，但 tmux 不在里面。wsl=True 说的正是这件事，与 shell 种类无关。"""
+    script = server._tmux_probe_script()
+    wrapped = server._tmux_host_cmd("posix", script, wsl=True)
+    assert wrapped.startswith("wsl.exe -e sh -c ")
+    # 脚本里本来就有单引号，shlex.quote 会把它改写成 '...'"'"'...' 的形式，
+    # 所以这里比的是"解出来还是原脚本"，不是原样包含。
+    assert shlex.split(wrapped) == ["wsl.exe", "-e", "sh", "-c", script]
+    # 没有 wsl 时行为完全不变，避免影响 Linux 主机
+    assert server._tmux_host_cmd("posix", script, wsl=False) == script
+
+
+def _run_probe_script(uname: str, native: str | None,
+                      wsl: str | None) -> list[str]:
+    """用假的 tmux / wsl.exe / uname 跑一遍真正的探测脚本，看它自己怎么判断。
+
+    native / wsl 传 None 表示这条命令根本不存在（exit 127），传字符串则原样打印。
+    wsl.exe 名字里带点，不是合法的 sh 函数名，所以放一个真文件进 PATH。"""
+    import os
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as td:
+        bindir = Path(td)
+
+        def fake(name: str, out: str | None) -> None:
+            f = bindir / name
+            f.write_text("#!/bin/sh\nexit 127\n" if out is None
+                         else f"#!/bin/sh\necho '{out}'\n")
+            f.chmod(0o755)
+
+        fake("uname", uname)
+        fake("tmux", native)
+        fake("wsl.exe", wsl)
+        env = dict(os.environ, PATH=f"{td}:{os.environ.get('PATH', '')}")
+        # 测试自身可能就跑在 tmux 里（Termius 的 tab 就是），那会让 ${TMUX:+1}
+        # 变成真，和被测主机的处境不符。
+        env.pop("TMUX", None)
+        env.pop("TMUX_PANE", None)
+        r = subprocess.run(["sh"], input=server._tmux_probe_script(), text=True,
+                           capture_output=True, env=env)
+        assert r.returncode == 0, r.stderr
+        return [ln for ln in r.stdout.splitlines() if ln.startswith("KCTMUX")]
+
+
+def test_the_probe_falls_back_to_wsl_when_the_windows_shell_has_no_tmux():
+    info = server._tmux_parse_probe(
+        _run_probe_script("MINGW64_NT-10.0-19045", None, "tmux 3.6"))
+    assert info == {"version": "tmux 3.6", "inside": False, "wsl": True}
+
+
+def test_the_probe_does_not_ask_wsl_on_linux():
+    """Linux 主机上 tmux 就在本机；去问 WSL 既没意义，也会在装了 wsl.exe 的机器上
+    问错地方。"""
+    info = server._tmux_parse_probe(_run_probe_script("Linux", "tmux 3.3a", None))
+    assert info == {"version": "tmux 3.3a", "inside": False, "wsl": False}
+
+
+def test_the_probe_does_not_ask_wsl_for_a_non_tmux_failure_on_linux():
+    """`uname -s` 不是 MINGW/MSYS/CYGWIN 时根本不碰 wsl.exe：这里给的 wsl.exe 是
+    会成功的，若脚本真去问了，wsl 标记就会是 True。"""
+    info = server._tmux_parse_probe(
+        _run_probe_script("Linux", None, "tmux 3.6"))
+    assert info == {"version": None, "inside": False, "wsl": False}
+
+
+def test_the_probe_stays_on_native_when_the_windows_shell_does_have_tmux():
+    info = server._tmux_parse_probe(
+        _run_probe_script("MSYS_NT-10.0", "tmux 3.4", "tmux 3.6"))
+    assert info == {"version": "tmux 3.4", "inside": False, "wsl": False}
+
+
+def test_the_probe_reports_none_when_wsl_has_no_tmux_either():
+    info = server._tmux_parse_probe(
+        _run_probe_script("MINGW64_NT-10.0", None, None))
+    assert info["version"] is None and info["wsl"] is False
+
+
+def test_the_probe_ignores_the_crlf_wsl_exe_appends_to_its_output():
+    info = server._tmux_parse_probe(
+        _run_probe_script("MINGW64_NT-10.0", None, "tmux 3.6\r"))
+    assert info["version"] == "tmux 3.6" and info["wsl"] is True
 
 
 @pytest.mark.parametrize("key,raw", [("C-b", b"\x02"), ("C-a", b"\x01"),
@@ -1381,3 +1478,46 @@ def test_history_ensure_is_embedded_as_valid_shell_wherever_it_is_used(
 
     bad = [(s, e) for s in seen for ok, e in [sh_syntax_ok(s)] if not ok]
     assert not bad, bad[0][1]
+
+
+# ---- 安装路径：tmux 到底要装进哪一边 ---------------------------------------
+
+def _needs_wsl(monkeypatch, skind, uname=None):
+    asked = []
+
+    async def fake_plain_run(p, s, shell, script, timeout):
+        asked.append(script)
+        return {"status": "done", "rc": 0, "body": [uname]}
+
+    monkeypatch.setattr(server, "_tmux_plain_run", fake_plain_run)
+    return run(server._tmux_needs_wsl(None, {"id": TAB}, skind)), asked
+
+
+@pytest.mark.parametrize("skind", ["powershell", "cmd"])
+def test_install_goes_into_wsl_for_native_windows_shells(monkeypatch, skind):
+    got, asked = _needs_wsl(monkeypatch, skind)
+    assert got is True
+    assert asked == []          # 不必再去问 uname
+
+
+@pytest.mark.parametrize("uname", ["MINGW64_NT-10.0-19045", "MSYS_NT-10.0",
+                                   "CYGWIN_NT-10.0"])
+def test_install_goes_into_wsl_for_a_windows_shell_that_reports_itself_posix(
+        monkeypatch, uname):
+    """SSH 连 Windows 时 shell 探测结果是 posix（Git Bash），可 tmux 只能在 WSL 里。"""
+    got, asked = _needs_wsl(monkeypatch, "posix", uname)
+    assert got is True
+    assert "uname -s" in asked[0]
+
+
+@pytest.mark.parametrize("uname", ["Linux", "Darwin", "none", ""])
+def test_install_stays_native_everywhere_else(monkeypatch, uname):
+    got, _ = _needs_wsl(monkeypatch, "posix", uname)
+    assert got is False
+
+
+def test_install_treats_a_fish_tab_as_native(monkeypatch):
+    """fish 是 Linux/macOS 上的 shell；它走的是 fish 自己那条 NOPASSWD 路径。"""
+    got, asked = _needs_wsl(monkeypatch, "fish")
+    assert got is False
+    assert asked == []

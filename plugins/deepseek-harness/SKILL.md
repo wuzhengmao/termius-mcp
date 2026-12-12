@@ -68,6 +68,29 @@ netstat -ano | grep 9222          # 有监听就正常
 - **没有 tmux**：不报错，照常 plain 模式，返回值里会说明。需要安装时**先问用户**，再调用
   `install_tmux`（可传离线安装包；Windows 只装进 WSL）。
 
+### Windows 主机：tmux 一律走 WSL
+
+Windows 没有原生 tmux，它只可能在 WSL 里。所以连上一台 Windows 主机时，探测会做两步：
+先问本机（`tmux -V`），没有再问 `wsl.exe -e sh -c 'tmux -V'`，**只有 `uname -s` 报
+MINGW/MSYS/CYGWIN 时才会去问 WSL**——Linux 主机上绝不会去碰 WSL。
+
+这一点很容易被误判：SSH 连 Windows 时 Termius 给的默认 shell 往往是 **Git Bash**，它是
+POSIX、能跑 `sh -c`，可 `tmux` 并不在里面。早期版本只按 shell 种类判断，于是在 Git Bash
+上直接报「该主机没有 tmux」，而 WSL 里其实装着一个。现在探测结果会带上「tmux 只在 WSL 里」
+这个事实，之后所有 tmux 命令——attach、configure、pick/kill session、带外通道——都自动
+经 `wsl.exe`，不需要调用方额外做什么。
+
+对你的影响只有一条：**tmux 里的命令跑在 WSL 的 Linux 里，不在 Git Bash 里**。于是
+
+- 路径是 WSL 视角：Windows 的 `C:\Users\me` 在那边叫 `/mnt/c/Users/me`。
+- `run_script` 的脚本会先落到 Windows 的临时目录、再用 `/mnt/...` 名字执行（两边各算一份，
+  否则 SFTP 写进去的文件 pane 根本看不见）。问不出 Windows 临时目录时会明确报错，不会瞎猜
+  一个 `/tmp`。
+- WSL 里能跑 Linux 工具链，但**看不到 Git Bash 的 PATH**；需要 Windows 侧的命令就显式
+  `wsl.exe ...` 或 `cmd.exe /c ...`。
+- 装了多个发行版时，`wsl.exe` 用的是**默认发行版**；要和 tab 里 attach 的那个一致，就在
+  `/etc/wsl.conf` 里设好默认发行版。
+
 agent 的键入**只落在控制窗**：每次键入前工具会切回控制窗并读状态栏标记确认，确认不了就
 返回错误、绝不盲打。所以用户随时可以自己切到任务窗看输出，agent 下一条命令会自动回到控制窗。
 
