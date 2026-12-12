@@ -6253,6 +6253,14 @@ async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
         with contextlib.suppress(Exception):
             await _tmux_oob_ready(p, s, state)
             state = _read_tmux(s["id"]) or state
+        # 复用已有会话时也校准一次：状态文件里的 control_pane 可能指向早已被 kill 的
+        # pane（降级过一次、之后又恢复），不校准就会在连接应答里报一个不存在的 pane。
+        # 只在带外可用时做——校准本身要走带外 exec，屏幕通道下多这一次往返不值得。
+        oob = state.get("oob") if isinstance(state.get("oob"), dict) else {}
+        if oob.get("ok"):
+            with contextlib.suppress(Exception):
+                await _tmux_live(p, s, state)
+                state = _read_tmux(s["id"]) or state
         return {"enabled": True, "version": state.get("version"), "state": state,
                 "note": "已在 tmux 模式"}
     try:
@@ -6285,8 +6293,13 @@ def _tmux_note(info: dict | None) -> str:
         else:
             extra = ""
         ctrl = st.get("control_pane")
-        where = (f"控制 pane {ctrl}（窗口 {st.get('control_name') or '?'}）；"
-                 if ctrl else "未建立控制 pane（正常路径不占屏幕）；")
+        # 带外通道正常时控制 pane 不参与编排，报它只会误导：状态文件里那条记录可能
+        # 指向早已被 kill 的 pane（_tmux_apply_control 要到下次 live 查询才清掉）。
+        if oob.get("ok"):
+            where = "带外通道承载，不需要控制 pane；"
+        else:
+            where = (f"控制 pane {ctrl}（窗口 {st.get('control_name') or '?'}）；"
+                     if ctrl else "控制 pane 尚未建立（降级时才建）；")
         return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
                 + where
                 + "任务在 dsh-<tag> 工作窗口的 pane 里并行执行（每窗 4 个），"

@@ -180,8 +180,8 @@
   field keep working: the earliest live tab is treated as primary. `POLICY.md` /
   `SKILL.md` gained the matching tab discipline (use the primary tab, when `new_tab=true`
   is justified, and `close_extra_tabs` at the end of a task).
-- Version bumps for this release: `dsh-termius-mcp` 0.3.1 → 0.3.2 and `cc-termius-mcp`
-  0.2.1 → 0.2.2. `plugins/claude-code/.claude-plugin/plugin.json` and the marketplace entry
+- Version bumps for this release: `dsh-termius-mcp` 0.3.1 → 0.3.3 and `cc-termius-mcp`
+  0.2.1 → 0.2.3. `plugins/claude-code/.claude-plugin/plugin.json` and the marketplace entry
   (`.claude-plugin/marketplace.json`) are bumped with them.
 - 控制 pane 不再常驻。它原本是每个工作窗口的 pane 0，`tmux attach` 一进来就占掉一格，而带外
   通道正常时根本用不到它。现在工作窗的四格全是任务 pane（pane 0 也参与分配），控制窗只在降级
@@ -198,6 +198,14 @@
   用全局配置。
 
 ### Fixed
+- 连接应答不再报一个已经不存在的控制 pane。`_tmux_after_connect` 复用已在 tmux 里的 tab
+  时只读状态文件、不做 live 校准，而 `control_pane` 记录要到下一次 live 查询才由
+  `_tmux_apply_control` 清掉；中间这段时间里降级过一次、控制窗又被回收的会话，`connect_host`
+  / `open_local_tab` 会说「控制 pane %3（窗口 work）」，`%3` 其实早被 kill。现在复用路径在
+  带外通道可用时顺手做一次 live 校准（`_tmux_live`，失败也不影响连接结果），并且
+  `_tmux_note` 在带外正常时干脆不报控制 pane——那时它本来就不参与编排，报它只会误导。
+  降级路径上正相反，控制 pane 就是编排通道，仍如实报出。实测部署后第一次 `open_local_tab`
+  就是这么被误导的，才回头补的这一条。
 - `plugins/deepseek-harness/` 注册 skill 时补上 `source: "bundled"`。DSH 的
   `skills.register()` 只给 `invocation` / `provider` 补默认值，`source` 没有默认：
   缺了它注册能通过、skill catalog 也照常列出来，但真正 `<skill>` 加载时抛

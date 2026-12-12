@@ -599,6 +599,29 @@ def test_tmux_note_tells_the_agent_plain_mode_is_still_usable():
     assert "plain 模式继续" in note
 
 
+def _note_state(oob_ok, **extra):
+    st = {"session": "agent", "oob": {"ok": oob_ok, "kind": "local"}}
+    st.update(extra)
+    return {"enabled": True, "version": "3.3a", "state": st, "note": ""}
+
+
+def test_tmux_note_never_reports_a_control_pane_the_oob_channel_makes_useless():
+    """带外通道正常时控制 pane 不参与编排：状态文件里的 control_pane 可能是早已被
+    kill 掉的残留（要等下一次 live 查询才清），报告它会让 agent 以为还有个活的控制窗。
+    降级时正相反——控制 pane 就是编排通道，必须如实报出来。"""
+    stale = _note_state(True, control_pane="%3", control_name="work")
+    note = server._tmux_note(stale)
+    assert "%3" not in note
+    assert "不需要控制 pane" in note
+
+    down = server._tmux_note(
+        _note_state(False, control_pane="%7", control_name="kcctl-abcd1234"))
+    assert "%7" in down and "kcctl-abcd1234" in down
+
+    missing = server._tmux_note(_note_state(False))
+    assert "尚未建立" in missing
+
+
 # ---- 只读快路径 / 自适应轮询 / 批量轮询 ------------------------------------
 
 class ControlPage:
@@ -1665,6 +1688,62 @@ def test_a_degradation_restarts_the_retire_grace(monkeypatch, lockdir):
     run(server._tmux_maybe_retire_control(None, s, tm, "local"))
     assert calls == []                              # 新宽限期还没走完
     assert tm["control_pane"] == CTRL_PANE
+
+
+def test_resuming_a_tab_calibrates_a_stale_control_pane(monkeypatch, lockdir):
+    """复用一个已经在 tmux 里的 tab 时要顺手校准一次：降级过、控制窗又被回收之后，
+    状态文件里的 control_pane 还指着那个早已不存在的 pane。不校准，连接应答就会把它
+    当成活的报出来，agent 会以为还有个控制窗在看屏幕。"""
+    tm = tmux_state()                      # 含 control_pane=%0
+    s = {"id": TAB, "name": "itest", "protocol": "local"}
+    server._write_tmux(TAB, tm)
+    calibrated = []
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+
+    async def ready(p, s, tm):
+        tm["oob"] = {"ok": True, "kind": "local"}
+        server._write_tmux(TAB, tm)
+        return "local", ""
+
+    async def live(p, s, tm):
+        calibrated.append(tm.get("control_pane"))
+        server._tmux_clear_control(tm)      # 现场确实没有控制 pane
+        server._write_tmux(TAB, tm)
+        return [], []
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_live", live)
+    out = run(server._tmux_after_connect(None, s, "tag"))
+    assert calibrated == [CTRL_PANE]        # 校准发生在报告之前
+    assert "control_pane" not in out["state"]
+    assert CTRL_PANE not in server._tmux_note(out)
+
+
+def test_resuming_a_tab_does_not_pay_for_calibration_on_the_screen_path(
+        monkeypatch, lockdir):
+    """带外通道不可用时不做这次 live 查询：那要多一次屏幕往返，而控制 pane 正要靠它
+    显示，多读一次屏只会把画面搅乱。"""
+    tm = tmux_state()
+    s = {"id": TAB, "name": "itest", "protocol": "local"}
+    server._write_tmux(TAB, tm)
+    live_calls = []
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+
+    async def ready(p, s, tm):
+        tm["oob"] = {"ok": False, "kind": "local", "error": "exec unavailable"}
+        server._write_tmux(TAB, tm)
+        return "local", "exec unavailable"
+
+    async def live(p, s, tm):
+        live_calls.append(1)
+        return [], []
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_live", live)
+    out = run(server._tmux_after_connect(None, s, "tag"))
+    assert live_calls == []
+    assert out["state"]["control_pane"] == CTRL_PANE
+    assert CTRL_PANE in server._tmux_note(out)
 
 
 def test_retire_leaves_a_busy_control_pane_alone(monkeypatch, lockdir):
