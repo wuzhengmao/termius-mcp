@@ -5755,22 +5755,35 @@ def _tmux_scrollback_capture(extra: int = 0) -> str:
 
 
 def _tmux_history_ensure(q: str) -> str:
-    """Raise the session's history-limit to TMUX_HISTORY_LIMIT when it is smaller.
+    """Raise history-limit to TMUX_HISTORY_LIMIT when it is smaller.
 
-    Never lowers it: a user who already chose a bigger value keeps theirs. A pane
-    settles history-limit when it is created, so calling this afterwards does nothing
-    for panes that already exist — every call site therefore runs it *before*
-    split-window / new-window, in the same round trip. Without it a tmux started from
-    the user's own config (history-limit 2000 by default) would push a long command's
-    start marker out of the scrollback before the command even finished."""
+    Both the global default and this session are checked: the global one decides the
+    sessions the user opens later, the session one decides ours. Only *smaller* values
+    are raised — a user who already chose something bigger keeps it. history-limit is a
+    ceiling that grows on demand, so raising it reserves no memory up front.
+
+    A pane settles history-limit when it is created, so calling this afterwards does
+    nothing for panes that already exist — every call site therefore runs it *before*
+    split-window / new-window, in the same round trip. Without it a tmux started from the
+    user's own config (history-limit 2000 by default) would push a long command's start
+    marker out of the scrollback before the command even finished."""
     n = str(TMUX_HISTORY_LIMIT)
-    return (f"hl=$(tmux show-options -t {q} history-limit 2>/dev/null "
-            "| awk 'NR==1{print $2}'); "
-            "case \"$hl\" in "
-            f"''|*[!0-9]*) tmux set-option -t {q} history-limit {n} 2>/dev/null ;; "
-            f"*) [ \"$hl\" -ge {n} ] 2>/dev/null "
-            f"|| tmux set-option -t {q} history-limit {n} 2>/dev/null ;; "
-            "esac")
+
+    def bump(target: str) -> str:
+        return (f"hl=$(tmux show-options {target} history-limit 2>/dev/null "
+                "| awk 'NR==1{print $2}'); "
+                "case \"$hl\" in "
+                # no value at all: adopt ours
+                f"'') tmux set-option {target} history-limit {n} 2>/dev/null ;; "
+                # something non-numeric (e.g. "default"): leave it alone
+                "*) case \"$hl\" in *[!0-9]*) ;; "
+                # numeric: only ever raise
+                f"*) [ \"$hl\" -ge {n} ] 2>/dev/null "
+                f"|| tmux set-option {target} history-limit {n} 2>/dev/null ;; "
+                "esac ;; "
+                "esac")
+
+    return bump("-g") + "; " + bump(f"-t {q}")
 
 
 async def _tmux_capture_deep(p: Page, s: dict, tm: dict, pane: str,

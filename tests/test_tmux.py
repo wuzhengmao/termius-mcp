@@ -1298,6 +1298,50 @@ def test_history_ensure_only_raises_never_lowers():
     assert sh_syntax_ok(script)[0]
 
 
+def test_history_ensure_covers_both_the_global_default_and_the_session():
+    """全局决定用户之后新开的会话，会话决定我们这一个，两处都要看。
+
+    history-limit 是上限、按需增长，调大不预占内存，所以统一拉高是安全的；
+    但用户已经设得更大时必须原样保留。"""
+    script = server._tmux_history_ensure("agent")
+    assert "show-options -g history-limit" in script
+    assert "set-option -g history-limit 50000" in script
+    assert "show-options -t agent history-limit" in script
+    assert "set-option -t agent history-limit 50000" in script
+    # 非数字（例如 "default"）不许当成 0 去覆盖
+    assert "*[!0-9]*" in script
+    assert sh_syntax_ok(script)[0]
+
+
+def test_history_ensure_script_behaves_on_a_real_shell():
+    """把脚本真的跑一遍：空值/更小/更大/非数字四种情况下的决定都要对。"""
+    import subprocess
+    script = server._tmux_history_ensure("s1")
+    for initial, expect_set in [(None, True), ("2000", True), ("50000", False),
+                                ("100000", False), ("default", False)]:
+        # `set` 是 sh 的内建保留名，函数必须换个名字
+        fake = script.replace("tmux show-options", "myshow").replace(
+            "tmux set-option", "myset")
+        shim = (
+            'myshow() { printf "%s\\n" "history-limit ' + (initial or "") + '"; }\n'
+            'myset() { echo "SET $*"; }\n'
+            + fake + "\n"
+        )
+        r = subprocess.run(["sh"], input=shim, text=True, capture_output=True)
+        assert r.returncode == 0, r.stderr
+        got = "SET" in r.stdout
+        assert got is expect_set, (initial, r.stdout)
+
+
+def test_history_ensure_never_treats_a_non_numeric_value_as_zero():
+    """`default` 这类值用 [ "$hl" -ge N ] 比较会落 2，必须被 *[!0-9*] 挡在前面，
+    否则用户写下的 default 会被我们改掉。"""
+    script = server._tmux_history_ensure("agent")
+    nested = script.index("*[!0-9]*")
+    compare = script.index("-ge 50000")
+    assert nested < compare
+
+
 def test_history_ensure_is_embedded_as_valid_shell_wherever_it_is_used(
         monkeypatch, lockdir):
     """每个拼接点都要能被 sh 解析：少个分号就会让带外通道整体不可用，

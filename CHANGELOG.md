@@ -37,14 +37,17 @@
   (unsupported protocol, a Termius build without exec, tmux unreachable), the old
   screen-confirmed path is used and the result says `已降级` with the reason; a write
   whose channel breaks after sending is never replayed through the screen (it might run
-  twice). The session's `history-limit` is raised to 50000 so a 2000-line output keeps
-  its first line; a pane settles `history-limit` when it is *born*, so the raise happens
-  before any window or pane of ours is created, and an already-existing pane keeps its
-  old value. Long output is read back by widening the capture range up to that limit when
-  the start marker is not in the 400-line window — on the out-of-band channel only, since
-  a wide capture on the screen path would flood the control pane. `_tmux_sudo` remains
-  the one path that must switch the client to the target pane, because Termius' renderer
-  types the saved password.
+  twice). `history-limit` is raised to 50000 when it is smaller, both the global default
+  and this session's value, so a 2000-line output keeps its first line — ours and the
+  sessions the user opens later alike, while a value the user already set higher is left
+  alone. It is a ceiling that grows on demand, so raising it reserves no memory. A pane
+  settles `history-limit` when it is *born*, so the raise happens before any window or
+  pane of ours is created, and an already-existing pane keeps its old value. Long output
+  is read back by widening the capture range up to that limit when the start marker is not
+  in the 400-line window — on the out-of-band channel only, since a wide capture on the
+  screen path would flood the control pane. `_tmux_sudo` remains the one path that must
+  switch the client to the target pane, because Termius' renderer types the saved
+  password.
 - `tmux_status` (session, live geometry), `tmux_reclaim` (kill
   idle task panes now; busy, copy-mode and human-split panes are never touched), and
   `install_tmux` (the non-interactive awslabs script, an offline `.deb`/`.rpm`/`.tar.gz`
