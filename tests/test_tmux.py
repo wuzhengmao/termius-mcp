@@ -1,4 +1,4 @@
-"""tmux 承载层：探测分支、控制窗安全切换、pane 分配/回收、只认 marker 的完成判据。
+"""tmux 承载层：探测分支、控制 pane 安全切换、pane 分配/回收、只认 marker 的完成判据。
 
 真实的 2×2 / 第 5 个窗口 / 切窗后不误投 / 复用不泄漏由 tests/tmux_live.py 用真 tmux
 验证；这里用纯函数和假 Page 把每条安全规则钉住。
@@ -13,12 +13,16 @@ from conftest import FakeBridge, FakeTerm, run
 
 TAB = "aaaa1111-0000-0000-0000-0000000000aa"
 TAG = "tmux-unit"
+CTRL_NAME = "dsh-tmux-unit"
+CTRL_PANE = "%0"
 
 
 def tmux_state(index=1, prefix="C-b"):
     return {"session": "agent", "owner": "cc/" + TAG, "prefix": prefix,
-            "control_name": "control", "control_window": "@0",
-            "control_index": index, "version": "tmux 3.3a", "tag": TAG}
+            "control_name": CTRL_NAME, "control_window": "@0",
+            "control_index": index, "control_pane": CTRL_PANE,
+            "control_rect": [0, 0, 80, 40], "work_name": CTRL_NAME,
+            "version": "tmux 3.3a", "tag": TAG}
 
 
 # ---- 探测 -------------------------------------------------------------------
@@ -65,15 +69,15 @@ def test_an_unknown_prefix_is_refused_instead_of_assumed():
     assert server._tmux_key_bytes("S-Tab") is None
 
 
-# ---- 控制窗切换：确认失败就报错，绝不盲打 -----------------------------------
+# ---- 控制 pane 切换：确认失败就报错，绝不盲打 -----------------------------------
 
 class SwitchPage:
-    """只模拟 client 所在窗口和键入通道。obey=False 时 tmux 不理会切换。"""
+    """只模拟 client 所在窗口/活动 pane 和键入通道。obey=False 时 tmux 不理会切换。"""
 
-    def __init__(self, active="task", obey=True):
+    def __init__(self, active="dsh-tmux-unit-2", pane="%9", obey=True):
         self.active = active
+        self.pane = pane
         self.obey = obey
-        self.windows = 1
         self.typed: list[str] = []
         self._prefix = False
         self._command = False
@@ -87,10 +91,12 @@ class SwitchPage:
         return False
 
     def _screen(self):
-        lines = ["task output", "│ border │"]
-        lines.append(f"{server.TMUX_STATUS_SENTINEL}>>KC:{self.active}<<")
+        lines = ["task output", "│ border │",
+                 f"{server.TMUX_STATUS_SENTINEL}>>KC:{self.active}<<"
+                 f">>KCP:{self.pane}<<"]
         return {"lines": lines, "prompt_row": 0, "prompt_line": "me@box $",
-                "before_cursor": "me@box $ ", "cursor_row": 0, "cols": 80}
+                "before_cursor": "me@box $ ", "cursor_row": 0, "cursor_x": 0,
+                "cols": 80}
 
     async def call(self, fn, *args):
         if fn == "read":
@@ -107,14 +113,15 @@ class SwitchPage:
             if data == ":":
                 self._command = True
             elif self.obey and str(data).isdigit():
-                self.active = server.TMUX_CONTROL_NAME
-                self.was_switched = True
+                # 切窗口只把窗口设为当前窗口，焦点仍停在该窗口原来的 pane 上。
+                self.active = CTRL_NAME
             return True
         if self._command:
             if data == "\r":
                 self._command = False
-                if self.obey and "select-window" in self._buf:
-                    self.active = server.TMUX_CONTROL_NAME
+                if self.obey and "select-pane" in self._buf:
+                    self.active = CTRL_NAME
+                    self.pane = CTRL_PANE
                     self.was_switched = True
                 self._buf = ""
             else:
@@ -123,19 +130,25 @@ class SwitchPage:
         return True
 
 
-def test_switching_back_to_the_control_window_is_confirmed(monkeypatch, lockdir):
-    page = SwitchPage(active="task", obey=True)
+def test_switching_back_to_the_control_pane_is_confirmed(monkeypatch, lockdir):
+    """# 新契约 D4: 切窗口后必须再 select-pane，窗口与 pane 标记都确认才算切回。"""
+    page = SwitchPage(active="dsh-tmux-unit-2", pane="%9", obey=True)
     s = {"id": TAB, "name": "itest"}
     run(server._tmux_enter_control(page, s, tmux_state()))
-    assert page.active == server.TMUX_CONTROL_NAME
-    # 只发了 prefix + 序号，没有把任何命令打进任务窗
-    assert page.typed[0] == b"\x02" and page.typed[1] == "1"
+    assert page.active == CTRL_NAME and page.pane == CTRL_PANE
+    # 先发 prefix + 序号快速切窗，再用 tmux 命令行 select-pane 定位第 0 格。
+    assert page.typed[0] == "\x02" and page.typed[1] == "1"
+    sent = "".join(str(x) for x in page.typed)
+    assert f"select-pane -t {CTRL_PANE}" in sent
+    assert "select-window" not in sent
     assert all("echo" not in str(x) for x in page.typed)
 
 
 def test_an_unconfirmed_switch_raises_and_types_no_command(monkeypatch, lockdir):
-    page = SwitchPage(active="task", obey=False)
+    """# 新契约 D4: 切 pane 得不到确认就报错，绝不向任何 pane 盲打命令。"""
+    page = SwitchPage(active="dsh-tmux-unit-2", pane="%9", obey=False)
     s = {"id": TAB, "name": "itest"}
+    monkeypatch.setattr(server, "TMUX_SWITCH_WAIT", 0.01)
 
     async def _bomb(*a, **kw):
         raise AssertionError("a command was typed after the switch failed")
@@ -144,15 +157,18 @@ def test_an_unconfirmed_switch_raises_and_types_no_command(monkeypatch, lockdir)
     with pytest.raises(RuntimeError, match="无法确认"):
         run(server._tmux_control_locked(page, s, tmux_state(), "echo SHOULD_NOT_RUN"))
     assert all("SHOULD_NOT_RUN" not in str(x) for x in page.typed)
-    # 回退通道也只发了 tmux 命令行内容（prefix + ':' + select-window），不是 shell 命令
-    assert "select-window" in "".join(str(x) for x in page.typed)
+    # 回退通道也只发了 tmux 命令行内容（prefix + ':' + select-pane），不是 shell 命令
+    sent = "".join(str(x) for x in page.typed)
+    assert "select-pane" in sent and "select-window" not in sent
 
 
-def test_a_tmux_tab_is_accepted_even_when_the_user_is_on_a_task_window(monkeypatch, lockdir):
+def test_a_tmux_tab_is_accepted_even_when_the_user_is_on_a_task_pane(monkeypatch,
+                                                                     lockdir):
+    """# 新契约 D3: 状态栏在就说明 attach 正常，用户焦点在任务 pane 也不影响接命令。"""
     server._write_tmux(TAB, tmux_state())
     s = {"id": TAB, "name": "itest"}
     data = {"lines": ["│ border │",
-                      f"{server.TMUX_STATUS_SENTINEL}>>KC:task<<"],
+                      f"{server.TMUX_STATUS_SENTINEL}>>KC:{CTRL_NAME}<<>>KCP:%7<<"],
             "prompt_row": 0, "prompt_line": "│ border │",
             "before_cursor": "", "cursor_row": 0, "cols": 80}
     # 提示符认不出来（坑 B），但 tmux 状态栏在，就算可接命令
@@ -160,104 +176,218 @@ def test_a_tmux_tab_is_accepted_even_when_the_user_is_on_a_task_window(monkeypat
     assert server._tab_accepts_input(s, data) is True
 
 
-# ---- pane 规划：顺序、4 个上限、第 5 个开新窗口 ------------------------------
+# ---- 活动 pane 判定：状态栏标记优先，cursor 矩形兜底 -------------------------
 
-def win(wid, index, name, kind):
+def screen(active=CTRL_NAME, pane=CTRL_PANE, row=0, col=0, marker=True):
+    line = f"{server.TMUX_STATUS_SENTINEL}>>KC:{active}<<"
+    if marker:
+        line += f">>KCP:{pane}<<"
+    return {"lines": [line], "cursor_row": row, "cursor_x": col}
+
+
+def test_the_active_pane_marker_names_the_focused_pane():
+    """# 新契约 D3: 活动 pane 只从状态栏的 >>KCP:%N<< 取。"""
+    assert server._tmux_active_pane(screen(pane="%7")) == "%7"
+    assert server._tmux_active_pane(screen(marker=False)) is None
+    assert server._tmux_active_pane({"lines": []}) is None
+
+
+def test_on_control_needs_both_the_window_and_the_pane_marker():
+    """# 新契约 D3: 窗口与 pane 两个条件同时成立才算在控制 pane 上。"""
+    tm = tmux_state()
+    assert server._tmux_on_control(screen(pane=CTRL_PANE), tm) is True
+    assert server._tmux_on_control(screen(pane="%7"), tm) is False
+    assert server._tmux_on_control(screen(active="dsh-tmux-unit-2"), tm) is False
+
+
+def test_without_the_pane_marker_the_cursor_rectangle_decides():
+    """# 新契约 D3: 标记被外部改掉时，用绝对 cursor 坐标与 control_rect 兜底。"""
+    tm = tmux_state()                       # control_rect = [0, 0, 80, 40]
+    assert server._tmux_on_control(screen(marker=False, row=5, col=10), tm) is True
+    assert server._tmux_on_control(screen(marker=False, row=40, col=10), tm) is False
+    assert server._tmux_on_control(screen(marker=False, row=5, col=80), tm) is False
+    # 别的窗口同坐标的 pane 不能因为矩形重合被误判
+    assert server._tmux_on_control(
+        screen(active="dsh-tmux-unit-2", marker=False, row=5, col=10), tm) is False
+    tm["control_rect"] = None
+    assert server._tmux_on_control(screen(marker=False, row=5, col=10), tm) is False
+
+
+# ---- pane 规划：顺序、每窗 4 格（含控制 pane）、满窗开新工作窗 ------------------
+
+def win(wid, index, name, kind=server.TMUX_WORK_KIND):
     return {"id": wid, "index": str(index), "name": name, "kind": kind}
 
 
 def pane(wid, pid, left=0, top=0, state="busy", cmd="bash", mode="0", since=1.0):
-    return {"window": wid, "id": pid, "index": "1", "cmd": cmd, "mode": mode,
+    return {"window": wid, "id": pid,
+            "index": "0" if state == server.TMUX_CONTROL_STATE else "1",
+            "cmd": cmd, "mode": mode,
             "state": state, "since": since, "task": "", "left": left, "top": top,
             "width": 80, "height": 40}
 
 
-CONTROL = win("@0", 1, "control", "control")
-TASK = win("@1", 2, "task", "task")
+WORK = win("@0", 1, "dsh-unit")
+WORK2 = win("@2", 3, "dsh-unit-2")
+
+
+def test_work_window_names_carry_the_session_tag():
+    """# 新契约 D1: 工作窗口名 dsh-<slug(tag)>，临时 tab 用 dsh-tmp-<token>。"""
+    assert server._tmux_work_name("tmux-unit", False) == "dsh-tmux-unit"
+    assert server._tmux_work_name("my tag!", False) == "dsh-my-tag"
+    assert server._tmux_work_name(None, True) == f"dsh-tmp-{server.OWNER['token'][:8]}"
+    assert server._tmux_work_name(TAG, True) == f"dsh-tmp-{server.OWNER['token'][:8]}"
+
+
+def test_only_windows_marked_work_are_managed():
+    """# 新契约 D1: @agent_window 统一写 work，用户窗口不参与分配。"""
+    user = win("@9", 9, "user", "")
+    assert server._tmux_work_windows([WORK, user]) == [WORK]
+
+
+def test_new_work_windows_are_numbered_from_two():
+    """# 新契约 D1: 第 2 个工作窗 dsh-<tag>-2，第 3 个 -3。"""
+    assert server._tmux_next_work_name([], "dsh-unit") == "dsh-unit"
+    assert server._tmux_next_work_name([WORK], "dsh-unit") == "dsh-unit-2"
+    assert server._tmux_next_work_name([WORK, WORK2], "dsh-unit") == "dsh-unit-3"
 
 
 def test_the_first_task_splits_left_and_right():
-    plan = server._tmux_plan_pane([CONTROL, TASK],
-                                  [pane("@0", "%0", state="control"),
-                                   pane("@1", "%1")])
-    assert plan == {"action": "split", "window": "@1", "target": "%1", "dir": "-h"}
+    """# 新契约 D2: n=1 时从第 0 格（控制 pane）往右拆，控制 pane 留在左上。"""
+    plan = server._tmux_plan_pane([WORK],
+                                  [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)])
+    assert plan == {"action": "split", "window": "@0", "target": "%0", "dir": "-h"}
 
 
 def test_the_second_task_splits_the_right_pane_down():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1", left=0), pane("@1", "%2", left=81)]
-    plan = server._tmux_plan_pane([CONTROL, TASK], panes)
+    """# 新契约 D2: n=2 时拆右侧（left 最大 = 任务1），任务1 右上、任务2 右下。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@0", "%1", left=41)]
+    plan = server._tmux_plan_pane([WORK], panes)
     assert plan["action"] == "split" and plan["dir"] == "-v"
-    assert plan["target"] == "%2"                 # 右侧那一格
+    assert plan["target"] == "%1"                 # 右侧那一格（任务1）
 
 
 def test_the_third_task_splits_the_left_pane_down():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1", left=0), pane("@1", "%2", left=81, top=0),
-             pane("@1", "%3", left=81, top=41)]
-    plan = server._tmux_plan_pane([CONTROL, TASK], panes)
+    """# 新契约 D2: n=3 时拆左侧（left 最小 = 控制 pane），任务3 落到左下。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@0", "%1", left=41, top=0),
+             pane("@0", "%2", left=41, top=21)]
+    plan = server._tmux_plan_pane([WORK], panes)
     assert plan["action"] == "split" and plan["dir"] == "-v"
-    assert plan["target"] == "%1"                 # 左侧那一格
+    assert plan["target"] == "%0"                 # 左侧那一格（控制 pane）
 
 
-def test_the_four_pane_limit_opens_a_new_window_for_the_fifth():
-    panes = [pane("@0", "%0", state="control")] + [
-        pane("@1", f"%{i}", left=(i - 1) % 2 * 81, top=(i - 1) // 2 * 41)
-        for i in range(1, 5)]
-    plan = server._tmux_plan_pane([CONTROL, TASK], panes)
+def test_the_four_pane_limit_opens_a_new_work_window_for_the_next_task():
+    """# 新契约 D1/D2: 每窗 4 个 pane 含控制 pane；满窗后开 dsh-<tag>-2。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
+        pane("@0", f"%{i}", left=(i - 1) % 2 * 41, top=(i - 1) // 2 * 21)
+        for i in range(1, 4)]
+    plan = server._tmux_plan_pane([WORK], panes)
     assert plan == {"action": "new-window"}
 
 
 def test_an_idle_pane_is_reused_before_splitting():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1"), pane("@1", "%2", state="idle", since=5)]
-    plan = server._tmux_plan_pane([CONTROL, TASK], panes)
-    assert plan == {"action": "reuse", "pane": "%2", "window": "@1"}
+    """# 新契约 D2/D5: 空闲任务 pane 优先复用；控制 pane 永不被当成任务。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@0", "%1"), pane("@0", "%2", state="idle", since=5)]
+    plan = server._tmux_plan_pane([WORK], panes)
+    assert plan == {"action": "reuse", "pane": "%2", "window": "@0"}
 
 
 def test_a_pane_a_human_opened_is_never_used_or_split_into():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1", state="")]          # 没有 @agent_state：不是我们的
-    assert server._tmux_plan_pane([CONTROL, TASK], panes) == {"action": "new-window"}
+    """# 新契约 D1: state 为空的 pane 不是本服务器的，整个窗口都不碰。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@0", "%1", state="")]          # 没有 @agent_state：不是我们的
+    assert server._tmux_plan_pane([WORK], panes) == {"action": "new-window"}
 
 
 def test_a_pane_running_a_program_or_in_copy_mode_is_not_idle():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1", state="idle", cmd="vim"),
-             pane("@1", "%2", state="idle", mode="1")]
+    """# 新契约 D2: vim / copy-mode 的 pane 不可复用，但仍可继续拆控制 pane。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@0", "%1", state="idle", cmd="vim"),
+             pane("@0", "%2", state="idle", mode="1")]
     # 这两个 pane 不能复用；但同窗口还能拆（拆本身不会往 pane 里键入）
-    assert server._tmux_plan_pane([CONTROL, TASK], panes) == {
-        "action": "split", "window": "@1", "target": "%2", "dir": "-v"}
+    assert server._tmux_plan_pane([WORK], panes) == {
+        "action": "split", "window": "@0", "target": "%0", "dir": "-v"}
 
 
 # ---- 回收器 -----------------------------------------------------------------
 
 def test_reclaim_kills_only_panes_past_their_idle_ttl():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1", state="idle", since=900),      # 100s 前
-             pane("@1", "%2", state="idle", since=990),      # 10s 前
-             pane("@1", "%3", state="busy", since=0)]
-    assert server._tmux_reclaim_plan([CONTROL, TASK], panes, now=1000, ttl=60) == ["%1"]
+    """# 新契约 D5: 只回收超过 TTL 的空闲任务 pane。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@0", "%1", state="idle", since=900),      # 100s 前
+             pane("@0", "%2", state="idle", since=990),      # 10s 前
+             pane("@0", "%3", state="busy", since=0)]
+    assert server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=60,
+                                     control_window="@0") == {
+        "panes": ["%1"], "windows": []}
 
 
 def test_reclaim_never_touches_busy_or_copy_mode_panes_even_when_old():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1", state="busy", since=1),
-             pane("@1", "%2", state="idle", mode="1", since=1)]
-    assert server._tmux_reclaim_plan([CONTROL, TASK], panes, now=1000, ttl=60) == []
+    """# 新契约 D5: busy / copy-mode / 控制 pane 永不被回收。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE, since=1),
+             pane("@0", "%1", state="busy", since=1),
+             pane("@0", "%2", state="idle", mode="1", since=1)]
+    assert server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=60,
+                                     control_window="@0") == {
+        "panes": [], "windows": []}
+
+
+def test_a_control_pane_is_never_reclaimed_even_with_an_ancient_since():
+    """# 新契约 D5: state=control 不是 idle，显式钉住控制 pane 不进回收名单。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE, since=-10 ** 9)]
+    assert server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=0,
+                                     control_window="@0") == {
+        "panes": [], "windows": []}
 
 
 def test_reclaim_removes_the_surplus_idle_panes_above_four_per_window():
-    panes = [pane("@0", "%0", state="control")] + [
-        pane("@1", f"%{i}", state="idle", since=i) for i in range(1, 7)]
-    killed = server._tmux_reclaim_plan([CONTROL, TASK], panes, now=1000, ttl=10 ** 9)
-    assert killed == ["%1", "%2"]          # 6 个里多出的 2 个，最旧的先回收
+    """# 新契约 D5: 每窗上限 4 含控制 pane，多出的空闲任务 pane 从最旧的开始回收。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
+        pane("@0", f"%{i}", state="idle", since=i) for i in range(1, 7)]
+    plan = server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=10 ** 9,
+                                     control_window="@0")
+    assert plan["panes"] == ["%1", "%2", "%3"]      # 7 格里多出的 3 个
+    assert plan["windows"] == []
 
 
 def test_a_foreign_pane_is_never_reclaimed():
-    panes = [pane("@0", "%0", state="control"),
-             pane("@1", "%1", state="", since=1)]
-    assert server._tmux_reclaim_plan([CONTROL, TASK], panes, now=1000, ttl=0) == []
+    """# 新契约 D5: 用户手工开的 pane 不回收，也不因它关闭窗口。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@0", "%1", state="", since=1)]
+    assert server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=0,
+                                     control_window="@0") == {
+        "panes": [], "windows": []}
+
+
+def test_a_secondary_window_goes_away_with_its_control_pane():
+    """# 新契约 D5: 第 2+ 工作窗任务 pane 全回收时只关窗口，控制 pane 一起释放。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@2", "%10", state=server.TMUX_CONTROL_STATE),
+             pane("@2", "%11", state="idle", since=1)]
+    plan = server._tmux_reclaim_plan([WORK, WORK2], panes, now=1000, ttl=60,
+                                     control_window="@0")
+    assert plan == {"panes": [], "windows": ["@2"]}
+
+
+def test_the_primary_window_is_never_closed_even_when_only_control_remains():
+    """# 新契约 D5: 第 1 工作窗是主控制入口，只剩控制 pane 也保留。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)]
+    assert server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=0,
+                                     control_window="@0") == {
+        "panes": [], "windows": []}
+
+
+def test_a_secondary_window_with_a_busy_task_is_left_alone():
+    """# 新契约 D5: 第 2+ 工作窗还有 busy 任务时不关窗。"""
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
+             pane("@2", "%10", state=server.TMUX_CONTROL_STATE),
+             pane("@2", "%11", state="busy", since=1)]
+    assert server._tmux_reclaim_plan([WORK, WORK2], panes, now=1000, ttl=60,
+                                     control_window="@0") == {
+        "panes": [], "windows": []}
 
 
 # ---- 完成判据只认 marker，不认提示符 ----------------------------------------
@@ -333,19 +463,22 @@ def test_tmux_note_tells_the_agent_plain_mode_is_still_usable():
 # ---- 只读快路径 / 自适应轮询 / 批量轮询 ------------------------------------
 
 class ControlPage:
-    """控制窗的假屏：read 返回稳定提示符，input 到 Enter 时把开始/结束标记画上去。
+    """控制 pane 的假屏：read 返回稳定提示符，input 到 Enter 时把开始/结束标记画上去。
     `change_on_read` 让第 N 次 read 返回另一块画面，用来验证写路径的 SETTLE 检查。"""
 
     def __init__(self, lines=None, prompt_line="me@box $", before="me@box $ ",
-                 status=True, active="control", change_on_read=None):
+                 status=True, active=CTRL_NAME, active_pane=CTRL_PANE,
+                 change_on_read=None):
         self.lines = list(lines or ["old output"])
         self.prompt_line = prompt_line
         self.before = before
         self.status = status
         self.active = active
+        self.active_pane = active_pane
         self.change_on_read = change_on_read or {}
         self.typed = []
         self.reads = 0
+        self.after = False           # 命令执行后（同窗结构下画面会被右侧边框污染）
         self._buf = ""
 
     async def __aenter__(self):
@@ -357,9 +490,11 @@ class ControlPage:
     def _screen(self):
         lines = list(self.lines)
         if self.status:
-            lines.append(f"{server.TMUX_STATUS_SENTINEL}>>KC:{self.active}<<")
+            lines.append(f"{server.TMUX_STATUS_SENTINEL}>>KC:{self.active}<<"
+                         f">>KCP:{self.active_pane}<<")
         return {"lines": lines, "prompt_row": 0, "prompt_line": self.prompt_line,
-                "before_cursor": self.before, "cursor_row": 0, "cols": 120}
+                "before_cursor": self.before, "cursor_row": 0, "cursor_x": 0,
+                "cols": 120}
 
     async def call(self, fn, *args):
         if fn == "read":
@@ -385,8 +520,47 @@ class ControlPage:
             m = re.search(r"KCS-(kcrc-[0-9a-f]+)", buf)
             if m:
                 mark = m.group(1)
-                self.lines += [f"KCS-{mark}", "control output", f"{mark}=0"]
+                # 控制命令末尾会打印自己的几何行（TMUX_GEOM_CMD）；它不在
+                # start..mark 正文区间内，只用来校准裁剪范围。
+                self.lines += [f"KCS-{mark}", "control output", f"{mark}=0",
+                               "KCG|0|0|80|40"]
+                self.after = True
         return True
+
+
+class RowControlPage(ControlPage):
+    """ControlPage whose read() also carries physical rows (raw_lines).
+
+    The first `height` rows are the control pane (self.lines, blank-padded); the rows
+    after them simulate a pane split below the control pane. `neighbor_on_read` swaps
+    those neighbour rows on a given read, which is exactly the pollution the row crop
+    must ignore. ControlPage's KCG line says 80x40, so the fake pane is 40 rows tall."""
+
+    def __init__(self, neighbor=(), neighbor_on_read=None, height=40,
+                 cursor_y=0, *a, **kw):
+        super().__init__(*a, **kw)
+        self.neighbor = list(neighbor)
+        self.neighbor_on_read = neighbor_on_read or {}
+        self.height = height
+        self.cursor_y = cursor_y
+
+    def _screen(self):
+        data = super()._screen()
+        rows = list(self.lines)
+        rows += [""] * max(0, self.height - len(rows))
+        rows += list(self.neighbor)
+        data["raw_lines"] = rows
+        data["base_y"] = 0
+        data["cursor_y"] = self.cursor_y
+        data["cols"] = 120
+        return data
+
+    async def call(self, fn, *args):
+        if fn == "read":
+            change = self.neighbor_on_read.get(self.reads + 1)
+            if change is not None:
+                self.neighbor = list(change)
+        return await super().call(fn, *args)
 
 
 def record_sleeps(monkeypatch):
@@ -402,13 +576,14 @@ def record_sleeps(monkeypatch):
 
 
 def test_a_readonly_control_command_does_not_pay_the_settle_wait(monkeypatch, lockdir):
+    """# 新契约 D3: 只读命令仍确认控制 pane，但不付 SETTLE 双读。"""
     page = ControlPage()
     sleeps = record_sleeps(monkeypatch)
     out = run(server._tmux_control_locked(
         page, {"id": TAB, "name": "itest"}, tmux_state(), "tmux list-windows",
         readonly=True))
     assert out["status"] == "done" and out["rc"] == 0
-    # 只读路径：进入控制窗一次 read + 第一次轮询一次 read，没有 SETTLE 双读。
+    # 只读路径：进入控制 pane 一次 read + 第一次轮询一次 read，没有 SETTLE 双读。
     assert page.reads == 2
     assert all(d < server.SETTLE for d in sleeps)
     assert server.SETTLE not in sleeps
@@ -416,6 +591,7 @@ def test_a_readonly_control_command_does_not_pay_the_settle_wait(monkeypatch, lo
 
 
 def test_a_control_command_types_the_body_and_the_enter_in_one_input(monkeypatch, lockdir):
+    """# 新契约 D4: 控制 pane 一直用单次 input 送达正文与回车。"""
     page = ControlPage()
     record_sleeps(monkeypatch)
     out = run(server._tmux_control_locked(
@@ -428,6 +604,7 @@ def test_a_control_command_types_the_body_and_the_enter_in_one_input(monkeypatch
 
 
 def test_a_half_typed_command_on_the_control_line_is_cleared(monkeypatch, lockdir):
+    """# 新契约 D4: 控制 pane 输入行的残留仍用编辑键清掉，绝不补回车。"""
     page = ControlPage(prompt_line="me@box $ tmux list-",
                        before="me@box $ tmux list-")
     record_sleeps(monkeypatch)
@@ -441,6 +618,7 @@ def test_a_half_typed_command_on_the_control_line_is_cleared(monkeypatch, lockdi
 
 
 def test_a_write_control_command_still_does_the_settle_stability_check(monkeypatch, lockdir):
+    """# 新契约 D3: 写命令仍要求控制 pane 画面在 SETTLE 后保持稳定。"""
     page = ControlPage()
     sleeps = record_sleeps(monkeypatch)
     out = run(server._tmux_control_locked(
@@ -448,10 +626,11 @@ def test_a_write_control_command_still_does_the_settle_stability_check(monkeypat
         "tmux set-option -p -t %3 @agent_state idle"))
     assert out["status"] == "done"
     assert sleeps[0] == server.SETTLE
-    assert page.reads == 3                 # 进入控制窗 + SETTLE 前 + SETTLE 后
+    assert page.reads == 3                 # 进入控制 pane + SETTLE 前 + SETTLE 后
 
 
 def test_a_write_control_command_still_refuses_a_moving_screen(monkeypatch, lockdir):
+    """# 新契约 D3: 控制 pane 画面仍在变化时拒绝键入。"""
     page = ControlPage(change_on_read={2: ["something changed"]})
     sleeps = record_sleeps(monkeypatch)
     with pytest.raises(RuntimeError, match="画面仍在变化"):
@@ -462,8 +641,85 @@ def test_a_write_control_command_still_refuses_a_moving_screen(monkeypatch, lock
     assert all("KCS-" not in str(x) for x in page.typed)
 
 
+def test_the_settle_check_ignores_output_in_panes_below_the_control_pane(monkeypatch, lockdir):
+    """# 新契约 D3: split -v 之后，控制 pane 的列范围下方是另一个任务 pane；它的
+    输出变化不能算控制 pane 画面变化（真实 CDP：新会话第 4 条并发命令被误拒）。"""
+    page = RowControlPage(neighbor=["", ""],
+                          neighbor_on_read={2: ["task1_DONE", "kcrc-next=0"]})
+    record_sleeps(monkeypatch)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest"}, tmux_state(),
+        "tmux set-option -p -t %3 @agent_state idle"))
+    assert out["status"] == "done"
+    assert any("KCS-" in str(x) and str(x).endswith("\r") for x in page.typed)
+
+
+def test_the_settle_check_still_refuses_a_change_inside_the_control_pane(
+        monkeypatch, lockdir):
+    page = RowControlPage(change_on_read={2: ["control pane changed"]})
+    record_sleeps(monkeypatch)
+    with pytest.raises(RuntimeError, match="画面仍在变化"):
+        run(server._tmux_control_locked(
+            page, {"id": TAB, "name": "itest"}, tmux_state(),
+            "tmux set-option -p -t %3 @agent_state idle"))
+    assert all("KCS-" not in str(x) for x in page.typed)
+
+
+def test_control_view_crops_rows_and_columns_to_the_pane():
+    """# 新契约 D3: 行（下方邻居 pane）和列（右侧邻居 pane）都必须裁掉。"""
+    tm = tmux_state()
+    tm["control_rect"] = [0, 0, 10, 3]
+    read = {"raw_lines": ["me@box $ ", "old output" + "│ TASK_SIDE", "",
+                          "TASK_BELOW", "TASK_BELOW2"],
+            "lines": ["joined logical line"], "prompt_line": "me@box $ ",
+            "before_cursor": "me@box $ ", "cursor_row": 0, "cursor_y": 0,
+            "base_y": 0, "cursor_x": 9, "cols": 120}
+    view = server._tmux_control_view(read, tm)
+    assert view["lines"] == ["me@box $ ", "old output", ""]
+    assert server._at_prompt(view) is True
+
+
+def test_extract_never_returns_lines_from_a_pane_below_the_control_pane():
+    """# 新契约 D3: 行裁剪后，邻居 pane 里同名的结束标记不会抢走控制 pane 的正文。"""
+    tm = tmux_state()
+    tm["control_rect"] = [0, 0, 80, 4]
+    read = {"raw_lines": ["KCS-kcrc-abc", "control output", "kcrc-abc=0", "",
+                          "kcrc-abc=99", "TASK_BELOW"],
+            "lines": [], "prompt_line": "me@box $ ", "before_cursor": "me@box $ ",
+            "cursor_row": 0, "cursor_y": 0, "base_y": 0, "cursor_x": 9, "cols": 120}
+    view = server._tmux_control_view(read, tm)
+    got = server._tmux_extract(server._clean(view["lines"]), "KCS-kcrc-abc",
+                               server._rc_re("kcrc-abc"))
+    assert got == (["control output"], 0)
+
+
+def test_a_rect_that_does_not_fit_the_screen_is_refused_without_typing(
+        monkeypatch, lockdir):
+    """# 新契约 D3: 几何行还没校准、rect 越界时不能拿它当控制 pane 判据，拒绝键入。"""
+    tm = tmux_state()
+    tm["control_rect"] = [0, 0, 80, 99]
+    page = RowControlPage()
+    record_sleeps(monkeypatch)
+    with pytest.raises(RuntimeError, match="几何与画面不一致"):
+        run(server._tmux_control_locked(
+            page, {"id": TAB, "name": "itest"}, tm, "tmux list-windows",
+            readonly=True))
+    assert page.typed == []
+
+
+def test_on_control_fallback_uses_the_visible_cursor_row():
+    """# 新契约 D3: control_rect 是可见屏坐标；scrollback 后的 cursor_row 要先减 baseY。"""
+    tm = tmux_state()
+    read = screen(marker=False, row=47, col=10)
+    read["base_y"], read["cursor_y"] = 25, 22
+    assert server._tmux_on_control(read, tm) is True
+    read["cursor_y"] = 47
+    assert server._tmux_on_control(read, tm) is False
+
+
 def test_a_control_command_is_refused_when_the_control_pane_is_not_at_a_prompt(
         monkeypatch, lockdir):
+    """# 新契约 D3: 控制 pane 被程序占用时只发编辑键，然后报错。"""
     page = ControlPage(prompt_line="", before="")
     record_sleeps(monkeypatch)
     monkeypatch.setattr(server, "TMUX_PROMPT_WAIT", 0.01)
@@ -478,6 +734,7 @@ def test_a_control_command_is_refused_when_the_control_pane_is_not_at_a_prompt(
 
 
 def test_a_control_command_is_refused_when_the_tab_left_tmux(monkeypatch, lockdir):
+    """# 新契约 D3: 状态栏消失（已离开 tmux）时不键入任何东西。"""
     page = ControlPage(status=False, active=None)
     record_sleeps(monkeypatch)
     with pytest.raises(RuntimeError, match="不在 tmux 界面"):
@@ -487,8 +744,9 @@ def test_a_control_command_is_refused_when_the_tab_left_tmux(monkeypatch, lockdi
     assert page.typed == []
 
 
-def test_a_readonly_command_still_confirms_the_active_window(monkeypatch, lockdir):
-    page = ControlPage(active="task")
+def test_a_readonly_command_still_confirms_the_active_pane(monkeypatch, lockdir):
+    """# 新契约 D3/D4: 窗口对但活动 pane 不是控制 pane，仍算未切回。"""
+    page = ControlPage(active=CTRL_NAME, active_pane="%9")
     record_sleeps(monkeypatch)
     monkeypatch.setattr(server, "TMUX_SWITCH_WAIT", 0.01)
     with pytest.raises(RuntimeError, match="无法确认"):
@@ -496,6 +754,123 @@ def test_a_readonly_command_still_confirms_the_active_window(monkeypatch, lockdi
             page, {"id": TAB, "name": "itest"}, tmux_state(),
             "tmux list-windows", readonly=True))
     assert all("list-windows" not in str(x) for x in page.typed)
+
+
+def test_control_markers_survive_the_pane_border_and_adjacent_output(monkeypatch,
+                                                                    lockdir):
+    """# 新契约 D3/D4: 控制 pane 只占左半时，整屏行右侧的 │ 边框和相邻任务 pane
+    内容会让 marker 行变成 `kcrc-...=0 │ ...`；命令末尾的 KCG 几何行必须先校准
+    裁剪范围，开始/结束标记与正文才读得到（同窗结构并发分配超时的根因）。"""
+    class SplitScreen(ControlPage):
+        def _screen(self):
+            data = super()._screen()
+            data["cols"] = 200             # 整窗宽 160 必须先于 KCG 校准通过边界检查
+            if not self.after:
+                return data                # 命令前控制 pane 还是整窗宽
+            data["lines"] = [ln.ljust(80) + "│ TASK_SIDE" for ln in data["lines"]]
+            data["prompt_line"] = (data["prompt_line"] or "").ljust(80) + "│ TASK_SIDE"
+            return data
+
+    page = SplitScreen()
+    tm = tmux_state()
+    tm["control_rect"] = [0, 0, 160, 40]   # 命令开始前的旧布局（整窗宽）
+    record_sleeps(monkeypatch)
+    out = run(server._tmux_control_locked(
+        page, {"id": TAB, "name": "itest"}, tm, "tmux list-windows", readonly=True))
+    assert out["status"] == "done" and out["rc"] == 0
+    assert out["body"] == ["control output"]
+    assert all("TASK_SIDE" not in ln for ln in out["body"])
+    assert tm["control_rect"] == [0, 0, 80, 40]
+
+
+def test_the_control_view_crops_the_prompt_at_a_stale_pane_border():
+    """# 新契约 D3: rect 过期时提示符行在光标右侧的 │ 处截断，_at_prompt 不被
+    相邻 pane 的内容骗过。"""
+    tm = tmux_state()
+    tm["control_rect"] = [0, 0, 160, 40]      # 比实际窗格宽：列裁剪救不了
+    read = {"lines": ["me@box $ " + " " * 60 + "│ TASK SIDE"],
+            "prompt_line": "me@box $ " + " " * 60 + "│ TASK SIDE",
+            "before_cursor": "me@box $ ", "cursor_row": 0, "cursor_x": 9}
+    view = server._tmux_control_view(read, tm)
+    assert view["prompt_line"] == "me@box $ " + " " * 60
+    assert server._at_prompt(view) is True
+
+
+def test_strip_removes_the_control_pane_marker_and_borders():
+    """# 新契约 D6: 状态栏上的 >>KCP:%N<< 和 pane 边框都不回给 agent。"""
+    lines = ["out", "│" + "─" * 10 + "│",
+             f"{server.TMUX_STATUS_SENTINEL}>>KC:{CTRL_NAME}<<>>KCP:%0<<",
+             "KC:dsh-tmux-unit-2", ">>KCP:%3<<", "KCG|0|0|80|40 │ TASK SIDE"]
+    assert server._tmux_strip(lines) == ["out"]
+
+
+def test_configure_marks_pane_zero_control_and_installs_the_pane_marker(monkeypatch):
+    """# 新契约 D1/D3: 配置时标记第 0 格为控制 pane 并安装活动 pane 标记。"""
+    scripts = []
+
+    async def fake(p, s, shell, script, timeout):
+        scripts.append(script)
+        return {"status": "done", "rc": 0,
+                "body": ["KCPREFIX", "prefix C-b", "KCCONTROL|@0|%0|0|0|80|40",
+                         "KCWINDOWS", "@0|1|dsh-tmux-unit|work"]}
+
+    monkeypatch.setattr(server, "_tmux_plain_run", fake)
+    tm = run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                                    "cc/" + TAG, True, TAG, False))
+    assert tm["control_name"] == CTRL_NAME
+    assert tm["control_window"] == "@0"
+    assert tm["control_pane"] == CTRL_PANE
+    assert tm["control_index"] == 1
+    assert tm["control_rect"] == [0, 0, 80, 40]
+    assert tm["work_name"] == CTRL_NAME
+    script = scripts[0]
+    assert "status-right" in script and server.TMUX_PANE_MARK in script
+    assert "status-interval" in script and "status-right-length" in script
+    assert "@agent_state control" in script
+    assert "@agent_window work" in script
+    assert "pane_index" in script
+
+
+def test_configure_refuses_to_enter_tmux_without_a_control_pane(monkeypatch):
+    """# 新契约 D1: 找不到第 0 格控制 pane 就不进入 tmux 模式。"""
+    async def fake(p, s, shell, script, timeout):
+        return {"status": "done", "rc": 0,
+                "body": ["KCPREFIX", "prefix C-b", "KCNOPANE",
+                         "KCWINDOWS", "@0|1|dsh-tmux-unit|work"]}
+
+    monkeypatch.setattr(server, "_tmux_plain_run", fake)
+    with pytest.raises(RuntimeError, match="控制 pane"):
+        run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                                   "cc/" + TAG, True, TAG, False))
+
+
+def test_a_batch_new_window_marks_pane_zero_control_before_splitting():
+    """# 新契约 D1/D2: 批量分配新窗口时先把第 0 格标成控制 pane，再拆任务 pane。"""
+    class Req:
+        def __init__(self, send):
+            self.send = send
+
+    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
+        pane("@0", f"%{i}", left=(i - 1) % 2 * 41, top=(i - 1) // 2 * 21)
+        for i in range(1, 4)]
+    reqs = [Req("echo one"), Req("echo two")]
+    plans = server._tmux_batch_plans([WORK], panes, reqs, 100, "dsh-unit")
+    assert plans[0]["plan"] == {"action": "new-window"}
+    assert plans[0]["new_name"] == "dsh-unit-2"
+    assert plans[0]["new_window"] == "@batch0"
+    assert plans[1]["plan"]["action"] == "split"
+    assert plans[1]["plan"]["target"] == "%batch0"      # 新窗口里的任务 pane
+    script = server._tmux_batch_script(plans, "agent", 100)
+    assert "@agent_state control" in script
+    assert 'split-window -d -h -t "$c0"' in script
+    assert "dsh-unit-2" in script
+
+
+def test_batch_placeholders_map_to_the_new_shell_variables():
+    """# 新契约 D1: 批量脚本里控制 pane 用 $cN，任务 pane 用 $pN，窗口用 $wN。"""
+    assert server._tmux_batch_expr("%batchc0") == '"$c0"'
+    assert server._tmux_batch_expr("%batch1") == '"$p1"'
+    assert server._tmux_batch_expr("@batch2") == '"$w2"'
 
 
 def test_the_batch_poll_script_asks_once_per_pane_and_marks_only_the_end_marker():

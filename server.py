@@ -215,14 +215,17 @@ Shells
 tmux hosting
 - connect_host, open_local_tab and run_on_host probe tmux after the shell is up. With
   tmux present the tab is attached to one session per host (`agent`, or `agent-<tag>`
-  when another session_tag owns `agent`). One host, one tab, one CONTROL window. Commands
-  from run_command / run_bash / run_script / run_on_host run in TASK panes: up to 4 per
-  window in the order left/right, then right top/bottom, then left top/bottom; a fifth
-  concurrent task opens another window.
-- Your keystrokes go ONLY to the control window. Every typing tool first switches back
-  to it with the tmux prefix read from tmux itself and confirms the status-bar marker;
-  when it cannot confirm, it returns an error and types nothing. You can keep working
-  while the human looks at any task pane; the next command switches back on its own.
+  when another session_tag owns `agent`). One host, one tab, one CONTROL pane. Work
+  windows are named `dsh-<tag>` (and `dsh-<tag>-2`, `-3`, ... when more are needed); each
+  holds at most 4 panes, the 0th always being the control pane and the rest TASK panes.
+  Commands from run_command / run_bash / run_script / run_on_host fill a window in the
+  order left/right, then right top/bottom, then left top/bottom; a task that arrives when
+  every window is full opens another work window.
+- Your keystrokes go ONLY to the control pane. Every typing tool first switches back to
+  it with the tmux prefix read from tmux itself, selects that pane, and confirms both the
+  active window and the active pane marker on the status bar; when it cannot confirm, it
+  returns an error and types nothing. You can keep working while the human looks at any
+  task pane; the next command switches back on its own.
 - DO NOT type tmux commands yourself: no `tmux attach`, `tmux new-session`, `send-keys`,
   `capture-pane` or manual window/pane management. Use the tools; the server owns the
   layout and the pane pool.
@@ -2218,7 +2221,7 @@ async def open_local_tab(new_tab: bool = False,
     rewrite a title. Reusing a shell keeps its working directory and variables -- that
     is what makes it one continuous work tab. When tmux is present a new tab is attached
     to this host's agent session (the result says so); commands then run in task panes
-    while the tab shows the control window. The returned session id works with
+    while the tab shows the control pane. The returned session id works with
     run_command / shell_info / rename_tab / close_tab / close_extra_tabs."""
     tag = _sanitize_session_tag(session_tag)
     if not tag:
@@ -2308,7 +2311,7 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
     async with Page() as p:
         live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
         if _read_tmux(live["id"]):
-            # tmux 模式：锁只在控制窗键入命令的那一小段持有，任务 pane 之间可并行。
+            # tmux 模式：锁只在控制 pane 键入命令的那一小段持有，任务 pane 之间可并行。
             _require_claim(live, tag)
             out = await _tmux_exec(p, live, command, timeout, sudo=sudo, tag=tag)
             _touch_claim(live, tag)
@@ -3579,6 +3582,7 @@ async def read_terminal(session: str | None = None, lines: int = 40,
     text = _clean(data["lines"])
     tm = _read_tmux(s["id"])
     active = _tmux_active_window(data) if tm else None
+    active_pane = _tmux_active_pane(data) if tm else None
     if tm:
         text = _tmux_strip(text)
     limit = MAX_LINES if scrollback else max(1, min(lines, MAX_LINES))
@@ -3591,7 +3595,10 @@ async def read_terminal(session: str | None = None, lines: int = 40,
         _LAST_ROW[s["id"]] = (data.get("cursor_row", 0), cursor_line)
     if new_only and not text:
         return f"[{s['name']}] (nothing new since the last read)"
-    head = f"[{s['name']}]" + (f" (tmux window: {active})" if active else "")
+    head = f"[{s['name']}]"
+    if active:
+        head += f" (tmux window: {active}" + (f", pane: {active_pane})" if active_pane
+                 else ")")
     return head + "\n" + _cap(text, limit) + (f"\n{warn}" if warn else "")
 
 
@@ -3602,7 +3609,7 @@ async def send_text(text: str, session: str | None = None,
     Use send_key('enter') to submit, or run_command to execute and collect output.
     `session_tag` is required and the tab must be claimed by that tag.
 
-    In tmux mode the text is typed into the CONTROL window (after switching back to it
+    In tmux mode the text is typed into the CONTROL PANE (after switching back to it
     and confirming); to write into a task pane, use run_command with pane targeting."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "send_text")
     if "\r" in text or "\n" in text:
@@ -3617,15 +3624,21 @@ async def send_text(text: str, session: str | None = None,
                     _require_claim(s, tag)
                     await _tmux_enter_control(p, s, tm)
                     data = await p.call("read", s["id"])
-                    if _tmux_active_window(data) != tm.get("control_name"):
-                        raise RuntimeError("无法确认已切回控制窗；文本没有键入。")
-                    if not _at_prompt(data):
-                        raise RuntimeError("控制窗当前不在 shell 提示符上；文本没有键入。")
+                    _tmux_read_geometry(data, tm)
+                    view = _tmux_control_view(data, tm)
+                    if not _tmux_on_control(data, tm):
+                        raise RuntimeError("无法确认已切回控制 pane；文本没有键入。")
+                    if not _tmux_rect_fits_screen(data, tm):
+                        raise RuntimeError("控制 pane 几何与画面不一致；文本没有键入。")
+                    if not _at_prompt(view):
+                        raise RuntimeError("控制 pane 当前不在 shell 提示符上；文本没有键入。")
                     await p.call("input", s["id"], text)
                     await asyncio.sleep(0.3)
                     data = await p.call("read", s["id"])
+                    _tmux_read_geometry(data, tm)
+                    view = _tmux_control_view(data, tm)
                 return (f"[{s['name']}]\n"
-                        + "\n".join(_tmux_strip(_clean(data["lines"]))[-3:]))
+                        + "\n".join(_tmux_strip(_clean(view["lines"]))[-3:]))
             async with _tab_lock(s):
                 _require_claim(s, tag)
                 _raise_if_dirty(s)
@@ -3643,10 +3656,10 @@ async def send_key(key: str, session: str | None = None,
     ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
     `session_tag` is required and the tab must be claimed by that tag.
 
-    In tmux mode the client is first switched back to the control window and confirmed.
+    In tmux mode the client is first switched back to the control pane and confirmed.
     ctrl-c / q / esc then go to the TASK pane that is running (or to `pane='%N'` when
-    given), not to whichever window the human is looking at; other keys go to the control
-    window. A tmux tab is never closed because a prompt could not be matched.
+    given), not to whichever pane the human is looking at; other keys go to the control
+    pane. A tmux tab is never closed because a prompt could not be matched.
 
     In plain mode a blocked tab accepts ctrl-c, q and esc: q/esc leave a pager or a dialog
     and ctrl-c interrupts a program. If the key does not bring back a clean prompt, q and
@@ -3664,7 +3677,7 @@ async def send_key(key: str, session: str | None = None,
             if tm:
                 tm = await _tmux_ensure_attached(p, s, tm)
                 _require_claim(s, tag)
-                # 先无条件回控制窗并确认；之后才决定按键投给谁。
+                # 先无条件回控制 pane 并确认；之后才决定按键投给谁。
                 await _tmux_enter_control(p, s, tm)
                 if pane:
                     windows, panes = await _tmux_live(p, s, tm)
@@ -3703,15 +3716,21 @@ async def send_key(key: str, session: str | None = None,
                 async with _tab_lock(s):
                     await _tmux_enter_control(p, s, tm)
                     data = await p.call("read", s["id"])
-                    if _tmux_active_window(data) != tm.get("control_name"):
-                        raise RuntimeError("无法确认已在控制窗；按键没有发送。")
-                    if key not in ("ctrl-c", "q", "esc") and not _at_prompt(data):
-                        raise RuntimeError("控制窗当前不在 shell 提示符上；按键没有发送。")
+                    _tmux_read_geometry(data, tm)
+                    view = _tmux_control_view(data, tm)
+                    if not _tmux_on_control(data, tm):
+                        raise RuntimeError("无法确认已在控制 pane；按键没有发送。")
+                    if not _tmux_rect_fits_screen(data, tm):
+                        raise RuntimeError("控制 pane 几何与画面不一致；按键没有发送。")
+                    if key not in ("ctrl-c", "q", "esc") and not _at_prompt(view):
+                        raise RuntimeError("控制 pane 当前不在 shell 提示符上；按键没有发送。")
                     await p.call("input", s["id"], seq)
                     await asyncio.sleep(PAGER_WAIT)
                     data = await p.call("read", s["id"])
+                    _tmux_read_geometry(data, tm)
+                    view = _tmux_control_view(data, tm)
                 return (f"[{s['name']}]\n"
-                        + "\n".join(_tmux_strip(_clean(data["lines"]))[-5:]))
+                        + "\n".join(_tmux_strip(_clean(view["lines"]))[-5:]))
             async with _tab_lock(s):
                 _require_claim(s, tag)
                 info = _dirty_info(s["id"])
@@ -4073,7 +4092,7 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
         # program that is still in the foreground. Nothing legitimate loses its marker
         # now that a swallowing comment is refused up front.
         if marker_only:
-            # tmux 控制窗：提示符匹配会被状态栏/边框干扰（坑 B），完成判据只认 marker。
+            # tmux 控制 pane：提示符匹配会被状态栏/边框干扰（坑 B），完成判据只认 marker。
             if cur and rc_re is not None and any(rc_re.match(ln.strip()) for ln in cur):
                 status = "done"
                 break
@@ -4572,35 +4591,50 @@ async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False
 
 # ---------- tmux hosting ------------------------------------------------------
 # 一个主机一个 tab：tab 常驻 attach 到 tmux 会话，人随时能看见 agent 在干什么。
-# 会话的第一个窗口是控制窗（单 pane、永不分割），agent 的键入只落在控制窗；任务用
-# 其它窗口的 pane 承载，命令一律通过 `tmux send-keys -t <pane>` 定向投递。
+# 工作窗口按 dsh-<tag> 命名，每个窗口的第 0 个 pane 永远是控制 pane
+# （@agent_state=control），任务 pane 与它同窗；agent 的键入只落在控制 pane，命令
+# 一律通过 `tmux send-keys -t <pane>` 定向投递。
 #
 # 两个必须绕开的坑：
-#   A. 用户切到任务窗时，直接 input() 会静默落进那个窗口的当前 pane。所以每次键入前
-#      无条件切回控制窗，并读屏确认；确认不了就报错，绝不盲打。
+#   A. 用户把焦点切到任务 pane 时，直接 input() 会静默落进那个 pane。所以每次键入前
+#      无条件切回控制 pane，并读屏确认；确认不了就报错，绝不盲打。
 #   B. tmux 的窗格边框 / 状态栏让 _at_prompt() 认不出提示符。所以 tmux 模式下完成判据
 #      只认结束标记（_run_locked(marker_only=True) / capture-pane 里的 kcrc 行），
 #      关 tab 前的空闲判断也不看提示符。
-TMUX_CONTROL_NAME = "control"
-TMUX_TASK_NAME = "task"
 TMUX_SESSION_DEFAULT = "agent"
 TMUX_STATUS_SENTINEL = "[[KCTMUX]]"
 # 当前窗口的可解析标记。活跃窗口名会出现在状态栏，读屏即可知道 client 停在哪个窗口。
 TMUX_CURRENT_FORMAT = ">>KC:#{window_name}<<"
 TMUX_INACTIVE_FORMAT = "KC:#{window_name}"
+# 当前活动 pane 的标记。只靠窗口名不够：同一个窗口里既有控制 pane 又有任务 pane，
+# 必须把 #{pane_id} 放进状态栏才能判断焦点在哪一格；取不到时退回 cursor 矩形判断。
+TMUX_PANE_MARK = ">>KCP:#{pane_id}<<"
+TMUX_PANE_MARK_RE = re.compile(r">>KCP:(%\d+)<<")
+# 控制命令结束时把控制 pane 的最新几何打印成一行。同窗结构下控制 pane 只占窗口
+# 一角，整屏读到的行右侧还拼着 `│` 边框和相邻任务 pane 的内容；marker 行会变成
+# `kcrc-...=0    │ task output`，按整行匹配永远读不到。轮询先用这一行校准裁剪范围
+# （布局可能在同一条命令里被 split/new-window 改掉），再只按控制 pane 的列裁剪。
+TMUX_GEOM_RE = re.compile(r"KCG\|(-?\d+)\|(-?\d+)\|(-?\d+)\|(-?\d+)")
+TMUX_GEOM_CMD = ("printf 'KCG|'; tmux display-message -p -t \"$TMUX_PANE\" "
+                 "'#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}'")
+# 窗口级标记：本服务器创建的窗口统一写 work（不再是 control / task 两种角色）。
+TMUX_WORK_KIND = "work"
+# pane 级标记：控制 pane 永远是第 0 格，任务 pane 只写 idle / busy。
+TMUX_CONTROL_STATE = "control"
+# 每个窗口 4 个 pane（含控制 pane），即 1 控制 + 最多 3 任务。
 TMUX_MAX_PANES = 4
 TMUX_PROBE_TIMEOUT = 12
 TMUX_SHELL_TIMEOUT = 8
 TMUX_SWITCH_WAIT = 2.5
 TMUX_ATTACH_WAIT = 12.0
 # 轮询从 TMUX_POLL_FAST 起指数退避，封顶 TMUX_POLL（tests/tmux_live.py 会把它调小）。
-# 短命令第一次判定只需一个很短的 sleep；长命令到封顶后也不再频繁占用控制窗。
+# 短命令第一次判定只需一个很短的 sleep；长命令到封顶后也不再频繁占用控制 pane。
 TMUX_POLL = float(os.environ.get("TERMIUS_TMUX_POLL", "0.5"))
 TMUX_POLL_FAST = float(os.environ.get("TERMIUS_TMUX_POLL_FAST", "0.04"))
 # 初始化 / attach 时把一行命令键入 tab 自己的 shell，正文与回车之间的最小间隔。
-# 控制窗命令不再用它：正文与回车必须同一次送达（见 _tmux_control_locked）。
+# 控制 pane 命令不再用它：正文与回车必须同一次送达（见 _tmux_control_locked）。
 TMUX_TYPE_GAP = float(os.environ.get("TERMIUS_TMUX_TYPE_GAP", "0.02"))
-# 控制窗输入行上可能残留“已键入但没执行”的半条命令（用户手敲了一半，或正文与
+# 控制 pane 输入行上可能残留“已键入但没执行”的半条命令（用户手敲了一半，或正文与
 # 回车之间被外部切窗撞开）。Ctrl-U + Ctrl-K 清空整行；它们不发回车，不会执行
 # 任何残留内容。
 TMUX_CLEAR_INPUT = "\x15\x0b"
@@ -4742,6 +4776,16 @@ def _tmux_slug(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "-", str(value)).strip("-")[:24] or "x"
 
 
+def _tmux_work_name(tag: str | None, temp: bool) -> str:
+    """工作窗口的名字前缀：dsh-<tag>；临时 tab / 无 tag 用 dsh-tmp-<token>。
+
+    窗口按会话共享，tag 进名字后人一眼能看出哪个窗口属于哪个 agent 会话；临时
+    tab 没有稳定 tag，用进程 token 前 8 位保证同一会话内不重名。"""
+    if temp or not tag:
+        return f"dsh-tmp-{OWNER['token'][:8]}"
+    return f"dsh-{_tmux_slug(tag)}"
+
+
 def _tmux_session_candidates(tag: str | None, temp: bool,
                              preferred: str | None = None) -> list[str]:
     """默认会话名 agent；已被别的 session_tag / 别的身份占着时退到 agent-<tag>。"""
@@ -4791,25 +4835,46 @@ def _tmux_parse_panes(lines: list[str]) -> list[dict]:
     return out
 
 
-def _tmux_task_windows(windows: list[dict]) -> list[dict]:
-    return [w for w in windows if w.get("kind") == TMUX_TASK_NAME]
+def _tmux_work_windows(windows: list[dict]) -> list[dict]:
+    """本服务器管理的工作窗口：@agent_window 统一是 work。
+
+    控制 pane 和任务 pane 同窗之后，窗口不再分 control / task 两种角色，唯一区分
+    只看窗口级标记；用户手工开的窗口没有这个标记，永远不碰。"""
+    return [w for w in windows if w.get("kind") == TMUX_WORK_KIND]
+
+
+def _tmux_next_work_name(windows: list[dict], base: str) -> str:
+    """新工作窗口的名字：第 1 个用 base，之后 -2 / -3 顺延。
+
+    按现有窗口的真实名字（不只 work 窗口）避开重名，免得 select-window -t <name>
+    一类按名字定位的命令撞到用户窗口。"""
+    names = {w.get("name") for w in windows}
+    if base not in names:
+        return base
+    n = 2
+    while f"{base}-{n}" in names:
+        n += 1
+    return f"{base}-{n}"
 
 
 def _tmux_plan_pane(windows: list[dict], panes: list[dict]) -> dict:
-    """pane 分配顺序：复用空闲 → 左右 → 右侧上下 → 左侧上下 → 第 5 个开新窗口。
+    """pane 分配顺序：复用空闲 → 左右 → 右侧上下 → 左侧上下 → 满 4 格开新窗口。
 
     纯函数，便于单测。panes 里 state=idle 且前台是 shell、不在 copy-mode 的才算空闲；
-    state 为空的 pane 不是本服务器创建的，不碰。窗口内 pane 数到 4 就开新窗口。"""
-    tasks = {w["id"] for w in _tmux_task_windows(windows)}
+    state 为空的 pane 不是本服务器创建的，不碰。控制 pane 的 state 是 control，
+    天然进不了复用列表。每个窗口 pane 数（含控制 pane）到 4 就开新工作窗口。
+    新窗口的名字由调用方用 _tmux_next_work_name 生成。"""
     idle = sorted((p for p in panes
-                   if p["window"] in tasks and p["state"] == "idle"
+                   if p["state"] == "idle"
                    and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"),
                   key=lambda p: (p["since"] or 0, p["id"]))
+    work_ids = {w["id"] for w in _tmux_work_windows(windows)}
+    idle = [p for p in idle if p["window"] in work_ids]
     if idle:
         p = idle[0]
         return {"action": "reuse", "pane": p["id"], "window": p["window"]}
     writable = []
-    for w in _tmux_task_windows(windows):
+    for w in _tmux_work_windows(windows):
         mine = [p for p in panes if p["window"] == w["id"]]
         if not mine or any(p["state"] == "" for p in mine):
             continue                    # 用户手工开的 pane：不往里塞，也不拆它
@@ -4821,30 +4886,48 @@ def _tmux_plan_pane(windows: list[dict], panes: list[dict]) -> dict:
     w, mine = sorted(writable, key=lambda item: (-len(item[1]),
                                                  int(item[0].get("index") or 0)))[0]
     if len(mine) == 1:
-        target, direction = mine[0]["id"], "-h"
+        # 新窗口第一次拆：从控制 pane 往右分，控制 pane 留在左上。
+        control = next((p for p in mine if p["state"] == TMUX_CONTROL_STATE), mine[0])
+        target, direction = control["id"], "-h"
     elif len(mine) == 2:
-        # 右侧那一格（left 最大），上下拆
+        # 右侧那一格（left 最大 = 第一个任务 pane），上下拆
         target, direction = sorted(mine, key=lambda p: (p["left"], p["top"]))[-1]["id"], "-v"
     else:
-        # 左侧那一格（left 最小），上下拆
+        # 左侧那一格（left 最小 = 控制 pane），上下拆
         target, direction = sorted(mine, key=lambda p: (p["left"], p["top"]))[0]["id"], "-v"
     return {"action": "split", "window": w["id"], "target": target,
             "dir": direction}
 
 
 def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
-                       ttl: float) -> list[str]:
-    """该销毁哪些 pane：空闲超过 TTL，或同窗口超过 4 个时多出来的空闲 pane。
-    只看 state=idle、前台是 shell、不在 copy-mode 的 pane；正在跑任务的一律不碰。"""
-    tasks = {w["id"] for w in _tmux_task_windows(windows)}
+                       ttl: float, control_window: str | None = None) -> dict:
+    """该销毁哪些 pane / 哪些工作窗口。
+
+    返回 {"panes": [...], "windows": [...]}。规则：
+      - 空闲超过 TTL 的 pane 回收；busy、copy-mode、用户手工开的 pane 一律不碰。
+      - 同窗口超过 4 个（含控制 pane）时多出来的空闲 pane 也回收。
+      - 第 2+ 工作窗里任务 pane 全被回收（或本来就没有任务 pane）时，只关窗口：
+        kill-window 会连它的控制 pane 一起释放，下次需要时再 new-window。
+      - 第 1 工作窗是主控制入口，永不关闭。
+    控制 pane 的 state 是 control，不是 idle，天然进不了回收列表；下面再显式断言一次，
+    防止以后改过滤条件时误杀。"""
+    work = _tmux_work_windows(windows)
+    if not work:
+        return {"panes": [], "windows": []}
+    work_ids = {w["id"] for w in work}
+    primary = control_window if control_window in work_ids else None
+    if primary is None:
+        primary = min(work, key=lambda w: int(w.get("index") or 0))["id"]
+    control_ids = {p["id"] for p in panes if p["state"] == TMUX_CONTROL_STATE}
     idle = [p for p in panes
-            if p["window"] in tasks and p["state"] == "idle"
+            if p["window"] in work_ids and p["state"] == "idle"
             and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"]
+    assert not (control_ids & {p["id"] for p in idle})
     kill: list[str] = []
     for p in sorted(idle, key=lambda p: (p["since"] or 0, p["id"])):
         if now - (p["since"] or 0) > ttl:
             kill.append(p["id"])
-    for w in _tmux_task_windows(windows):
+    for w in work:
         mine = [p for p in panes if p["window"] == w["id"]]
         excess = len(mine) - TMUX_MAX_PANES
         if excess <= 0:
@@ -4856,12 +4939,27 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
         for p in spare[:excess]:
             if p["id"] not in kill:
                 kill.append(p["id"])
-    return kill
+    # 非主工作窗：任务 pane 全部都在回收名单里（或根本没有任务 pane）就整窗关掉。
+    # 用户手工开的 pane（state=""）和 busy pane 会让窗口保留，绝不误伤。
+    kill_set = set(kill)
+    close = []
+    for w in work:
+        if w["id"] == primary:
+            continue
+        tasks = [p for p in panes
+                 if p["window"] == w["id"] and p["id"] not in control_ids]
+        if all(p["id"] in kill_set for p in tasks):
+            close.append(w["id"])
+    close_set = set(close)
+    if close_set:
+        window_of = {p["id"]: p["window"] for p in panes}
+        kill = [pid for pid in kill if window_of.get(pid) not in close_set]
+    return {"panes": kill, "windows": close}
 
 
 def _tmux_status_line(read: dict) -> str | None:
     """真正的 tmux 状态栏行：status-left 固定以 [[KCTMUX]] 开头。只认行首，
-    避免把控制窗里刚键入的 `set-option ... '[[KCTMUX]]'` 回显误当成状态栏。"""
+    避免把控制 pane 里刚键入的 `set-option ... '[[KCTMUX]]'` 回显误当成状态栏。"""
     for ln in reversed(read.get("lines") or []):
         text = ANSI.sub("", ln)
         if text.startswith(TMUX_STATUS_SENTINEL):
@@ -4879,17 +4977,161 @@ def _tmux_active_window(read: dict) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def _tmux_active_pane(read: dict) -> str | None:
+    """状态栏上的 >>KCP:<pane_id><< 就是当前活动 pane。
+
+    窗口名不够用：控制 pane 和任务 pane 同处一个窗口，只有 pane id 能说明焦点在哪
+    一格。取不到（status-right 被外部改掉 / 老会话还没装标记）返回 None，由
+    _tmux_on_control 退回 cursor 矩形判断。"""
+    line = _tmux_status_line(read)
+    if not line:
+        return None
+    m = TMUX_PANE_MARK_RE.search(line)
+    return m.group(1) if m else None
+
+
+def _tmux_cursor_row(read: dict) -> int | None:
+    """光标在可见屏里的行号，与 control_rect（tmux 的 pane_top）同一坐标系。
+
+    bridge 的 cursor_row 是 buffer 绝对行（baseY + cursorY），终端滚出 scrollback 后
+    会整体偏移；cursor_y 才是可见屏行。没有 cursor_y 的旧 bridge 用 base_y 换算。"""
+    y = read.get("cursor_y")
+    if isinstance(y, int):
+        return y
+    try:
+        row = int(read.get("cursor_row"))
+    except (TypeError, ValueError):
+        return None
+    base = read.get("base_y")
+    return row - int(base) if isinstance(base, (int, float)) else row
+
+
+def _tmux_on_control(read: dict, tm: dict) -> bool:
+    """当前焦点是否就在控制 pane。这是所有“可以安全键入”判定的唯一入口。
+
+    首选状态栏：活动窗口 == 控制 pane 所在窗口 且 活动 pane == 控制 pane，两者来自同一行，
+    不需要额外读屏。回退（活动 pane 标记缺失）：用 Termius 的可见屏 cursor 坐标
+    ——与 tmux 自报的 pane 内光标逐点相等——判断 cursor 是否落在 control_rect 里；
+    窗口仍必须对得上，否则别的窗口同坐标的 pane 会误判。"""
+    if _tmux_active_window(read) != tm.get("control_name"):
+        return False
+    active = _tmux_active_pane(read)
+    if active is not None:
+        return active == tm.get("control_pane")
+    rect = tm.get("control_rect")
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return False
+    try:
+        left, top, width, height = (int(x) for x in rect)
+        row = _tmux_cursor_row(read)
+        col = int(read.get("cursor_x"))
+    except (TypeError, ValueError):
+        return False
+    if row is None:
+        return False
+    return (0 <= row - top < height and 0 <= col - left < width)
+
+
+def _tmux_read_geometry(read: dict, tm: dict) -> bool:
+    """从整屏读里找控制命令末尾打印的 KCG|left|top|width|height，刷新裁剪范围。
+
+    布局可能就在同一条控制命令里变化（split / new-window），所以不能只用命令开始
+    前的 control_rect；命令结束后自己报一次几何，轮询下一拍就能按新范围裁剪。"""
+    for ln in reversed(read.get("lines") or []):
+        m = TMUX_GEOM_RE.search(ANSI.sub("", ln))
+        if not m:
+            continue
+        rect = [int(x) for x in m.groups()]
+        changed = tm.get("control_rect") != rect
+        tm["control_rect"] = rect
+        return changed
+    return False
+
+
+def _tmux_control_view(read: dict, tm: dict) -> dict:
+    """只保留控制 pane 那一块：先按 top/height 裁行，再按 left/width 裁列。
+
+    同窗结构下控制 pane 只占窗口一角：右侧是相邻任务 pane 的列，下方（split -v
+    之后）是另一个任务 pane 的行。整屏读里两者都会混进控制 pane 的列范围；只裁列
+    挡不住上下邻居的输出，稳定性比较、提示符和正文都会被污染。bridge 的 raw_lines
+    是可见屏的物理行，与 tmux 的 pane_top/pane_height 同一坐标系；lines 会把软换行
+    拼成逻辑行，行号不可靠，只在旧 bridge 上回退使用。
+
+    rect 未知时原样返回（旧的整窗结构）。"""
+    rect = tm.get("control_rect")
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return read
+    try:
+        left, top, width, height = (int(x) for x in rect)
+    except (TypeError, ValueError):
+        return read
+    if width <= 0 or height <= 0:
+        return read
+    left, top = max(0, left), max(0, top)
+    right = left + width
+    source = read.get("raw_lines")
+    if not isinstance(source, list) or not source:
+        source = read.get("lines") or []
+    rows = source[top:top + height]
+
+    def cut(text: str | None) -> str:
+        return (text or "")[left:right]
+
+    out = dict(read)
+    out["lines"] = [cut(ln) for ln in rows]
+    prompt = cut(read.get("prompt_line"))
+    before = cut(read.get("before_cursor"))
+    # rect 也可能过期（用户手动分屏/缩放）：光标右侧若已经出现 pane 竖向边框，
+    # 提示符行就在边框处截断；否则 _at_prompt 会以为光标后面还有别的内容。
+    edge = prompt.find("│", len(before))
+    if edge >= 0:
+        prompt = prompt[:edge]
+    out["prompt_line"] = prompt
+    out["before_cursor"] = before
+    column = read.get("cursor_x")
+    if isinstance(column, int):
+        out["cursor_x"] = column - left
+    return out
+
+
+def _tmux_rect_fits_screen(read: dict, tm: dict) -> bool:
+    """control_rect 是否落在这次读屏的可见范围内。
+
+    行的边界只在 bridge 带回 raw_lines 时才可验证；旧 bridge / 假 Page 没有这一项，
+    按通过处理。rect 完全缺失是旧的整窗结构，同样按通过处理；但一个明确给出的
+    rect 越界（终端刚缩放过、几何行还没刷新）不能拿它裁——裁出来的不是控制 pane，
+    继续键入就没有可靠的提示符/稳定性判据，宁可拒绝。"""
+    rect = tm.get("control_rect")
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return True
+    try:
+        left, top, width, height = (int(x) for x in rect)
+    except (TypeError, ValueError):
+        return True
+    if left < 0 or top < 0 or width <= 0 or height <= 0:
+        return False
+    cols = read.get("cols")
+    if isinstance(cols, int) and cols > 0 and left + width > cols:
+        return False
+    raw = read.get("raw_lines")
+    if isinstance(raw, list) and raw and top + height > len(raw):
+        return False
+    return True
+
+
 def _tmux_strip(lines: list[str]) -> list[str]:
-    """去掉 tmux 状态栏和窗格边框，命令输出要干净地回给 agent。"""
+    """去掉 tmux 状态栏、控制 pane 几何行和窗格边框，命令输出要干净地回给 agent。"""
     out = []
     border = re.compile(r"^[│─┌┐└┘├┤┬┴┼╭╮╰╯║═╔╗╚╝╠╣╦╩╬ ]+$")
-    status = re.compile(r"^(?:>>KC:[^<]+<<|KC:[^ ]+)(?:[ ]*"
-                        r"(?:>>KC:[^<]+<<|KC:[^ ]+))*$")
+    geom = re.compile(r"^KCG\|-?\d+\|-?\d+\|-?\d+\|-?\d+")
+    token = r"(?:>>KC:[^<]+<<|>>KCP:%\d+<<|KC:[^ ]+)"
+    status = re.compile(rf"^{token}(?:[ ]*{token})*$")
     for ln in lines or []:
         text = ANSI.sub("", ln)
         if TMUX_STATUS_SENTINEL in text:
             continue
-        if text.strip() and (border.match(text.strip()) or status.match(text.strip())):
+        if text.strip() and (border.match(text.strip()) or geom.match(text.strip())
+                             or status.match(text.strip())):
             continue
         out.append(ln)
     return out
@@ -4897,7 +5139,7 @@ def _tmux_strip(lines: list[str]) -> list[str]:
 
 def _tab_accepts_input(s: dict, data: dict) -> bool:
     """这个 tab 现在能不能接新命令。tmux 模式下状态栏标记在就说明 attach 正常：
-    agent 会先切回控制窗，所以用户此刻停在哪个任务窗都不影响（坑 A 的处理）。"""
+    agent 会先切回控制 pane，所以用户此刻把焦点放在哪个任务 pane 都不影响（坑 A）。"""
     if _read_tmux(s["id"]):
         return bool(_tmux_status_line(data))
     return _at_prompt(data)
@@ -5016,30 +5258,39 @@ async def _tmux_pick_session(p: Page, s: dict, shell: dict, tag: str | None,
 
 
 async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
-                          owner: str, exists: bool) -> dict:
-    """建/复用会话，设置状态栏标记和窗口选项，返回控制窗信息。
+                          owner: str, exists: bool,
+                          tag: str | None = None, temp: bool = False) -> dict:
+    """建/复用会话，设置状态栏标记和窗口选项，返回控制 pane 信息。
 
-    建会话、9 条 set-option、prefix、控制窗窗口选项和 pane 标记合并成一条普通 shell
+    建会话、set-option、prefix、工作窗口选项、控制 pane 标记合并成一条普通 shell
     命令：旧实现每条各付一次 SETTLE + 轮询，实测 13 条串行要 6~8 秒，是
-    open_local_tab 慢的主因。"""
+    open_local_tab 慢的主因。
+
+    控制 pane 固定是工作窗口的第 0 格：已有窗口按 @agent_window=work 认领（老会话
+    或用户改名都不影响），没有就新建并以 dsh-<tag> 命名。状态栏装两枚标记：窗口名
+    和活动 pane id，_tmux_on_control 只靠这一行判断焦点。"""
     q = shlex.quote(sess)
+    work_name = _tmux_work_name(tag, temp)
+    qwork = shlex.quote(work_name)
     options = [
         ("renumber-windows", "off"),
         ("status", "on"),
         ("status-left", TMUX_STATUS_SENTINEL),
-        ("status-right", ""),
+        ("status-right", TMUX_PANE_MARK),
+        ("status-right-length", "30"),
+        ("status-interval", "1"),
         ("window-status-current-format", TMUX_CURRENT_FORMAT),
         ("window-status-format", TMUX_INACTIVE_FORMAT),
         ("automatic-rename", "off"),
         ("@agent_owner", owner),
         ("@agent_owned", "1"),
     ]
-    critical = {"window-status-current-format", "status-left",
+    critical = {"status-right", "window-status-current-format", "status-left",
                 "window-status-format", "@agent_owner"}
     fmt = "#{window_id}|#{window_index}|#{window_name}|#{@agent_window}"
     parts = []
     if not exists:
-        parts.append(f"tmux new-session -d -s {q} -n {TMUX_CONTROL_NAME} "
+        parts.append(f"tmux new-session -d -s {q} -n {qwork} "
                      "|| printf 'KCNEWFAIL\\n'")
     parts += [
         f"tmux set-option -t {q} {shlex.quote(name)} {shlex.quote(value)} "
@@ -5047,23 +5298,38 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         for name, value in options]
     parts += [
         "printf '\\nKCPREFIX\\n'; tmux show-options -g prefix",
-        "wid=$(tmux list-windows -t " + q + " -F '#{window_id}|#{window_name}' "
-        "2>/dev/null | awk -F'|' '$2==\"control\"{print $1; exit}'); "
-        "[ -n \"$wid\" ] || wid=$(tmux new-window -t " + q + " -n control "
+        "wid=$(tmux list-windows -t " + q
+        + " -F '#{window_id}|#{window_name}|#{@agent_window}' 2>/dev/null "
+        f"| awk -F'|' '$3==\"{TMUX_WORK_KIND}\"{{print $1; exit}}'); "
+        "[ -n \"$wid\" ] || wid=$(tmux list-windows -t " + q
+        + " -F '#{window_id}|#{window_name}' 2>/dev/null "
+        f"| awk -F'|' '$2==\"{work_name}\"{{print $1; exit}}'); "
+        "[ -n \"$wid\" ] || wid=$(tmux new-window -t " + q + f" -n {qwork} "
         "-P -F '#{window_id}'); "
         "[ -n \"$wid\" ] || printf 'KCNOWIN\\n'; "
         "tmux set-option -w -t \"$wid\" automatic-rename off 2>/dev/null; "
-        "tmux set-option -w -t \"$wid\" @agent_window control 2>/dev/null; "
-        "p=$(tmux list-panes -t \"$wid\" -F '#{pane_id}' 2>/dev/null | head -1); "
-        "[ -n \"$p\" ] && tmux set-option -p -t \"$p\" @agent_state control "
-        "2>/dev/null; "
+        f"tmux set-option -w -t \"$wid\" @agent_window {TMUX_WORK_KIND} 2>/dev/null; "
+        "p=$(tmux list-panes -t \"$wid\" -F '#{pane_id}|#{pane_index}' 2>/dev/null "
+        "| awk -F'|' '$2==\"0\"{print $1; exit}'); "
+        # 用户的 tmux 配置可能把 pane-base-index 设成 1（oh-my-tmux 就是这样）；
+        # 找不到编号 0 时取第一个 pane —— 它仍然是“第 0 格”，只是编号随配置偏移。
+        "[ -n \"$p\" ] || p=$(tmux list-panes -t \"$wid\" -F '#{pane_id}' "
+        "2>/dev/null | head -1); "
+        "[ -n \"$p\" ] || printf 'KCNOPANE\\n'; "
+        f"tmux set-option -p -t \"$p\" @agent_state {TMUX_CONTROL_STATE} 2>/dev/null; "
+        "printf '\\nKCCONTROL|%s|%s|' \"$wid\" \"$p\"; "
+        "tmux display-message -p -t \"$p\" "
+        "'#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}'; "
         f"printf '\\nKCWINDOWS\\n'; tmux list-windows -t {q} -F '{fmt}'; true",
     ]
     out = await _tmux_plain_run(p, s, shell, "; ".join(parts), TMUX_SHELL_TIMEOUT)
     body = [ANSI.sub("", ln).strip() for ln in out["body"]]
     if any(ln == "KCNOWIN" for ln in body):
-        raise RuntimeError("tmux 控制窗创建失败："
+        raise RuntimeError("tmux 工作窗口创建失败："
                            + (" / ".join(body[-2:]) or "no output"))
+    if any(ln == "KCNOPANE" for ln in body):
+        raise RuntimeError("tmux 工作窗口里找不到控制 pane；不进入 tmux 模式。"
+                           + (" " + " / ".join(body[-2:]) if body else ""))
     failed = {ln.split(":", 1)[1] for ln in body if ln.startswith("KCFAIL:")}
     bad = sorted(failed & critical)
     if bad:
@@ -5072,16 +5338,28 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
     prefix = _tmux_parse_prefix(_tmux_section(body, "KCPREFIX", "KCWINDOWS"))
     if not prefix or _tmux_key_bytes(prefix) is None:
         raise RuntimeError("读不到可用的 tmux prefix（tmux show-options -g prefix）；"
-                           "无法安全地切回控制窗，因此不进入 tmux 模式。")
+                           "无法安全地切回控制 pane，因此不进入 tmux 模式。")
     windows = _tmux_parse_windows(_tmux_section(body, "KCWINDOWS"))
-    control = next((w for w in windows if w["name"] == TMUX_CONTROL_NAME), None)
+    line = next((ln for ln in body if ln.startswith("KCCONTROL|")), "")
+    fields = line.split("|")
+    if len(fields) < 7:
+        raise RuntimeError("tmux 会话里找不到控制 pane；不进入 tmux 模式。"
+                           + (" " + " / ".join(body[-2:]) if body else ""))
+    wid, pane = fields[1], fields[2]
+    try:
+        rect = [int(fields[3] or 0), int(fields[4] or 0),
+                int(fields[5] or 0), int(fields[6] or 0)]
+    except ValueError:
+        rect = None
+    control = next((w for w in windows if w["id"] == wid), None)
     if control is None:
-        raise RuntimeError("tmux 会话里找不到控制窗；不进入 tmux 模式。"
+        raise RuntimeError("tmux 会话里找不到控制 pane 所在的窗口；不进入 tmux 模式。"
                            + (" " + " / ".join(body[-2:]) if body else ""))
     return {"session": sess, "owner": owner, "prefix": prefix,
-            "control_name": TMUX_CONTROL_NAME, "control_window": control["id"],
+            "control_name": control["name"], "control_window": wid,
             "control_index": int(control["index"] or 0),
-            "created": not exists}
+            "control_pane": pane, "control_rect": rect,
+            "work_name": work_name, "created": not exists}
 
 
 async def _tmux_attach(p: Page, s: dict, shell: dict, tm: dict) -> bool:
@@ -5106,9 +5384,10 @@ async def _tmux_attach(p: Page, s: dict, shell: dict, tm: dict) -> bool:
     while loop.time() < deadline:
         await asyncio.sleep(delay)
         data = await p.call("read", s["id"])
-        # 状态栏会先于控制窗提示符出现；两者都就绪才算 attach 完成，否则第一条
+        _tmux_read_geometry(data, tm)
+        # 状态栏会先于控制 pane 的提示符出现；两者都就绪才算 attach 完成，否则第一条
         # 控制命令会在“提示符还没画出来”的瞬间被安全判据拒绝。
-        if _tmux_status_line(data) and _at_prompt(data):
+        if _tmux_status_line(data) and _at_prompt(_tmux_control_view(data, tm)):
             return True
         delay = _tmux_next_poll(delay)
     return False
@@ -5132,7 +5411,7 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None, temp: bool,
                 "error": "tab 已经在另一个 tmux client 里（不是本服务器启动的）；"
                          "为避免把按键打进用户的 pane，没有接管。请先 detach 或换一个 tab。"}
     sess, exists, owner = await _tmux_pick_session(p, s, shell, tag, temp, preferred)
-    tm = await _tmux_configure(p, s, shell, sess, owner, exists)
+    tm = await _tmux_configure(p, s, shell, sess, owner, exists, tag, temp)
     if not await _tmux_attach(p, s, shell, tm):
         if not exists:
             with contextlib.suppress(Exception):
@@ -5178,8 +5457,10 @@ def _tmux_note(info: dict | None) -> str:
     if info.get("state"):
         st = info["state"]
         return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
-                f"控制窗序号 {st['control_index']}；任务在 pane 里并行执行，"
-                "agent 的键入只会落在控制窗。")
+                f"控制 pane {st.get('control_pane') or '?'}"
+                f"（窗口 {st.get('control_name') or '?'} #{st.get('control_index')}）；"
+                "任务在同一个工作窗口的其它 pane 里并行执行（满格后开新窗口），"
+                "agent 的键入只会落在控制 pane。")
     note = (info.get("note") or "").strip()
     if note:
         return " " + note
@@ -5207,7 +5488,8 @@ async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
             raise RuntimeError("tab 在重新 attach 前被别的输入占用了；没有键入。")
         sess, exists, owner = await _tmux_pick_session(
             p, s, shell, tm.get("tag"), bool(tm.get("temp")), tm["session"])
-        fresh = await _tmux_configure(p, s, shell, sess, owner, exists)
+        fresh = await _tmux_configure(p, s, shell, sess, owner, exists,
+                                      tm.get("tag"), bool(tm.get("temp")))
         if not await _tmux_attach(p, s, shell, fresh):
             raise RuntimeError("重新 attach tmux 失败（读不到状态栏标记）；"
                                "没有继续键入。")
@@ -5233,14 +5515,22 @@ async def _tmux_command_mode(p: Page, s: dict, tm: dict, command: str) -> None:
 
 
 async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> dict:
-    """无条件切回控制窗并读屏确认。确认不了就报错；绝不把命令盲打进当前 pane。
-    返回最后一次读屏结果：调用方可以直接用它做“活动窗 + 提示符”判定，省掉一次
-    CDP 读（正常路径只读一次）。"""
+    """无条件切回控制 pane 并读屏确认。确认不了就报错；绝不把命令盲打进当前 pane。
+    返回最后一次读屏结果：调用方可以直接用它做“控制 pane + 提示符”判定，省掉一次
+    CDP 读（正常路径只读一次）。
+
+    切换用 select-pane：tmux 会自动把该 pane 所在窗口设为当前窗口，一条命令就够。
+    控制 pane 所在窗口的序号在 0-9 时仍先用 prefix+数字快速切窗（少一次命令行往返），随后照样
+    发 select-pane —— 切窗只保证窗口对，不保证焦点落在第 0 格。"""
     data = await p.call("read", s["id"])
-    if _tmux_active_window(data) == tm.get("control_name"):
+    if _tmux_on_control(data, tm):
         return data
     if not _tmux_status_line(data):
         raise RuntimeError("tab 已不在 tmux 界面里（状态栏标记消失）；没有键入任何东西。")
+    pane = tm.get("control_pane")
+    if not pane:
+        raise RuntimeError("tmux 记录里没有控制 pane（旧结构或状态不完整）；"
+                           "没有键入任何东西。")
     loop = asyncio.get_running_loop()
     index = tm.get("control_index")
     used_index = isinstance(index, int) and 0 <= index <= 9
@@ -5251,37 +5541,33 @@ async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> dict:
         await p.call("input", s["id"], _tmux_key_text(prefix))
         await asyncio.sleep(TMUX_TYPE_GAP)
         await p.call("input", s["id"], str(index))
-    else:
-        await _tmux_command_mode(
-            p, s, tm, f"select-window -t {tm['session']}:{tm['control_name']}")
+    await _tmux_command_mode(p, s, tm, f"select-pane -t {pane}")
     deadline = loop.time() + TMUX_SWITCH_WAIT
     delay = TMUX_POLL_FAST
     while loop.time() < deadline:
         await asyncio.sleep(delay)
         data = await p.call("read", s["id"])
-        if _tmux_active_window(data) == tm.get("control_name"):
+        if _tmux_on_control(data, tm):
             return data
         delay = _tmux_next_poll(delay)
-    if used_index:
-        # 序号可能过期（renumber 被外部改过）：走 tmux 命令行重新选一次。
-        await _tmux_command_mode(
-            p, s, tm, f"select-window -t {tm['session']}:{tm['control_name']}")
-        deadline = loop.time() + TMUX_SWITCH_WAIT
-        delay = TMUX_POLL_FAST
-        while loop.time() < deadline:
-            await asyncio.sleep(delay)
-            data = await p.call("read", s["id"])
-            if _tmux_active_window(data) == tm.get("control_name"):
-                return data
-            delay = _tmux_next_poll(delay)
-    seen = _tmux_active_window(data) or "unknown"
-    raise RuntimeError(f"无法确认已切回控制窗（状态栏当前显示 {seen!r}）；"
+    # 序号或 pane 记录可能过期（renumber 被外部改过）：走 tmux 命令行再选一次。
+    await _tmux_command_mode(p, s, tm, f"select-pane -t {pane}")
+    deadline = loop.time() + TMUX_SWITCH_WAIT
+    delay = TMUX_POLL_FAST
+    while loop.time() < deadline:
+        await asyncio.sleep(delay)
+        data = await p.call("read", s["id"])
+        if _tmux_on_control(data, tm):
+            return data
+        delay = _tmux_next_poll(delay)
+    seen = f"{_tmux_active_window(data) or 'unknown'} / {_tmux_active_pane(data) or 'unknown'}"
+    raise RuntimeError(f"无法确认已切回控制 pane（状态栏当前显示 {seen!r}）；"
                        "没有向任何 pane 键入命令。请人工确认 tab 后重试。")
 
 
 async def _tmux_clear_control_input(p: Page, s: dict, tm: dict) -> dict | None:
-    """清掉控制窗输入行上的残留文字，返回清空后的读屏；清不掉（真有程序占着
-    控制窗）返回 None。只发行编辑键、绝不发回车，所以不可能执行残留内容。"""
+    """清掉控制 pane 输入行上的残留文字，返回清空后的读屏；清不掉（真有程序占着
+    控制 pane）返回 None。只发行编辑键、绝不发回车，所以不可能执行残留内容。"""
     await p.call("input", s["id"], TMUX_CLEAR_INPUT)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TMUX_PROMPT_WAIT
@@ -5289,9 +5575,10 @@ async def _tmux_clear_control_input(p: Page, s: dict, tm: dict) -> dict | None:
     while True:
         await asyncio.sleep(delay)
         data = await p.call("read", s["id"])
-        if _tmux_active_window(data) != tm.get("control_name"):
+        _tmux_read_geometry(data, tm)
+        if not _tmux_on_control(data, tm):
             return None
-        if _at_prompt(data):
+        if _at_prompt(_tmux_control_view(data, tm)):
             return data
         if loop.time() >= deadline:
             return None
@@ -5301,53 +5588,75 @@ async def _tmux_clear_control_input(p: Page, s: dict, tm: dict) -> dict | None:
 async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
                                timeout: int = TMUX_SHELL_TIMEOUT,
                                readonly: bool = False) -> dict:
-    """在控制窗里跑一条 tmux 命令。调用方必须已持有 tab 锁。
+    """在控制 pane 里跑一条 tmux 命令。调用方必须已持有 tab 锁。
 
-    readonly=True 只用于 capture-pane / display-message / list-*：仍然确认“当前活动窗
-    就是控制窗、控制窗在提示符上”，但不付 SETTLE 双读——这些命令不改任何状态，控制窗
-    的画面变化（状态栏、任务 pane 的活动标记）不影响它们。写命令保持原来的三项检查，
-    判据不满足就报错、绝不键入。
+    readonly=True 只用于 capture-pane / display-message / list-*：仍然确认“活动 pane
+    就是控制 pane、控制 pane 在提示符上”，但不付 SETTLE 双读——这些命令不改任何状态，
+    控制 pane 的画面变化（状态栏、任务 pane 的活动标记）不影响它们。写命令保持原来的
+    三项检查，判据不满足就报错、绝不键入。
 
     用「开始标记 + kcrc 结束标记」从整屏提取输出，不靠提示符、也不靠 echo 行号：
     换行/滚动/状态栏都不会影响完成判据（坑 B）。"""
     data = await _tmux_enter_control(p, s, tm)
-    if _tmux_active_window(data) != tm.get("control_name"):
-        raise RuntimeError("控制窗确认失败；没有键入。")
-    if not _at_prompt(data):
+    _tmux_read_geometry(data, tm)
+    if not _tmux_on_control(data, tm):
+        raise RuntimeError("控制 pane 确认失败；没有键入。")
+    if not _tmux_rect_fits_screen(data, tm):
+        raise RuntimeError("控制 pane 几何与画面不一致；没有键入。")
+    view = _tmux_control_view(data, tm)
+    if not _at_prompt(view):
         # 上一条控制命令的结束标记可能先于提示符重绘被读到。先等提示符出现。
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TMUX_PROMPT_WAIT
         delay = TMUX_POLL_FAST
-        while not _at_prompt(data) and loop.time() < deadline:
+        while not _at_prompt(view) and loop.time() < deadline:
             await asyncio.sleep(delay)
             delay = _tmux_next_poll(delay)
             data = await p.call("read", s["id"])
-            if _tmux_active_window(data) != tm.get("control_name"):
+            _tmux_read_geometry(data, tm)
+            if not _tmux_on_control(data, tm):
                 data = await _tmux_enter_control(p, s, tm)
-                if _tmux_active_window(data) != tm.get("control_name"):
-                    raise RuntimeError("控制窗确认失败；没有键入。")
-        if not _at_prompt(data):
-            # 控制窗里可能残留一条已键入、未执行的命令（用户手敲了一半，或正文与
-            # 回车之间被外部切窗撞开）。shell 会把光标停在这行文字上，_at_prompt
-            # 永远为假；先清掉这行再继续。清不掉说明真有程序占着控制窗，仍然拒绝。
+                _tmux_read_geometry(data, tm)
+                if not _tmux_on_control(data, tm):
+                    raise RuntimeError("控制 pane 确认失败；没有键入。")
+            view = _tmux_control_view(data, tm)
+        if not _at_prompt(view):
+            # 控制 pane 里可能残留一条已键入、未执行的命令（用户手敲了一半，或正文与
+            # 回车之间被外部切 pane 撞开）。shell 会把光标停在这行文字上，_at_prompt
+            # 永远为假；先清掉这行再继续。清不掉说明真有程序占着控制 pane，仍然拒绝。
             data = await _tmux_clear_control_input(p, s, tm)
-            if data is None or not _at_prompt(data):
-                raise RuntimeError("控制窗当前不在 shell 提示符上（有程序在里面运行？）；"
+            if data is None:
+                raise RuntimeError("控制 pane 当前不在 shell 提示符上（有程序在里面运行？）；"
                                    "没有键入。任务 pane 不受影响。")
+            _tmux_read_geometry(data, tm)
+            view = _tmux_control_view(data, tm)
+            if not _at_prompt(view):
+                raise RuntimeError("控制 pane 当前不在 shell 提示符上（有程序在里面运行？）；"
+                                   "没有键入。任务 pane 不受影响。")
+    if not _tmux_rect_fits_screen(data, tm):
+        raise RuntimeError("控制 pane 几何与画面不一致；没有键入。")
     if not readonly:
         await asyncio.sleep(SETTLE)
         again = await p.call("read", s["id"])
-        # 状态栏可能因任务 pane 的活动标记而变，比较时先去掉它。
-        if _tmux_active_window(again) != tm.get("control_name") \
-                or _tmux_strip(_clean(again["lines"])) \
-                != _tmux_strip(_clean(data["lines"])) \
-                or again["cursor_row"] != data["cursor_row"] or not _at_prompt(again):
-            raise RuntimeError("控制窗画面仍在变化；没有键入。")
+        _tmux_read_geometry(again, tm)
+        again_view = _tmux_control_view(again, tm)
+        # 状态栏可能因任务 pane 的活动标记而变，比较时先去掉它；裁剪后相邻任务
+        # pane 的输出也不会被误当成控制 pane 画面变化。
+        if not _tmux_on_control(again, tm) \
+                or not _tmux_rect_fits_screen(again, tm) \
+                or _tmux_strip(_clean(again_view["lines"])) \
+                != _tmux_strip(_clean(view["lines"])) \
+                or _tmux_cursor_row(again) != _tmux_cursor_row(data) \
+                or not _at_prompt(again_view):
+            raise RuntimeError("控制 pane 画面仍在变化；没有键入。")
     mark = _rc_mark()
     start = f"KCS-{mark}"
-    wrapped = f"printf '\\n{start}\\n'; " + _with_rc_posix(script, mark)
+    # 控制命令自己的几何行放在结束标记之后：轮询先拿它校准裁剪范围，再按控制 pane
+    # 的列匹配开始/结束标记；正文（start..mark）里不会混进这一行。
+    wrapped = (f"printf '\\n{start}\\n'; " + _with_rc_posix(script, mark)
+               + "; " + TMUX_GEOM_CMD)
     # 正文和回车必须在同一次 input 里送达：两次输入之间的空档正是外部切窗插进来
-    # 的窗口，回车会落到别的 pane，控制窗留下半条未执行的命令。
+    # 的窗口，回车会落到别的 pane，控制 pane 留下半条未执行的命令。
     await p.call("input", s["id"], wrapped + "\r")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -5355,19 +5664,21 @@ async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
     while loop.time() < deadline:
         await asyncio.sleep(delay)
         data = await p.call("read", s["id"])
-        got = _tmux_extract(_clean(data["lines"]), start, _rc_re(mark))
+        _tmux_read_geometry(data, tm)
+        view = _tmux_control_view(data, tm)
+        got = _tmux_extract(_clean(view["lines"]), start, _rc_re(mark))
         if got is not None:
             body, rc = got
             return {"status": "done", "rc": rc, "body": _tmux_strip(body)}
         delay = _tmux_next_poll(delay)
     raise RuntimeError(f"tmux 控制命令未完成（{timeout}s 内没等到结束标记）；"
-                       "没有继续键入。用 read_terminal / tmux_status 查看控制窗。")
+                       "没有继续键入。用 read_terminal / tmux_status 查看控制 pane。")
 
 
 async def _tmux_control(p: Page, s: dict, tm: dict, script: str,
                         timeout: int = TMUX_SHELL_TIMEOUT,
                         readonly: bool = False) -> dict:
-    """控制窗命令的公共入口：锁只在“往控制窗打字”这一小段持有。
+    """控制 pane 命令的公共入口：锁只在“往控制 pane 打字”这一小段持有。
     tmux 模式没有跨任务的长锁，等一会儿比直接失败更合适（并发任务会短时争用）。"""
     async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
         return await _tmux_control_locked(p, s, tm, script, timeout,
@@ -5380,8 +5691,34 @@ TMUX_PANE_FMT = ("#{window_id}|#{pane_id}|#{pane_index}|#{pane_current_command}|
                  "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}")
 
 
+def _tmux_apply_control(tm: dict, windows: list[dict],
+                        panes: list[dict]) -> bool:
+    """用一次 live 查询刷新 tm 里的控制 pane 记录，返回是否有变化。
+
+    控制 pane 的矩形会随拆分/回收变化，持久化的旧值可能过期；cursor 回退判定依赖
+    它，所以每次取窗口/pane 表时顺手校准。主控制 pane 按 tm 记录认；记录里的窗口没了
+    （用户手工 kill）才退到索引最小的工作窗口。"""
+    work = _tmux_work_windows(windows)
+    win = next((w for w in work if w["id"] == tm.get("control_window")), None)
+    if win is None and work:
+        win = min(work, key=lambda w: int(w.get("index") or 0))
+    if win is None:
+        return False
+    ctl = next((p for p in panes if p["window"] == win["id"]
+                and p["state"] == TMUX_CONTROL_STATE), None)
+    if ctl is None:
+        return False
+    fresh = {"control_window": win["id"], "control_pane": ctl["id"],
+             "control_name": win["name"],
+             "control_index": int(win["index"] or 0),
+             "control_rect": [ctl["left"], ctl["top"], ctl["width"], ctl["height"]]}
+    changed = any(tm.get(k) != v for k, v in fresh.items())
+    tm.update(fresh)
+    return changed
+
+
 async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], list[dict]]:
-    """一次控制窗命令取回窗口和 pane 两张表：分配/回收要尽快，锁只占这一小段。"""
+    """一次控制 pane 命令取回窗口和 pane 两张表：分配/回收要尽快，锁只占这一小段。"""
     q = shlex.quote(tm["session"])
     script = (f"tmux list-windows -t {q} -F '{TMUX_WIN_FMT}'; "
               "printf '\\nKCLIST\\n'; "
@@ -5391,7 +5728,10 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
     cut = next((i for i, ln in enumerate(body) if ln.strip() == "KCLIST"), None)
     if cut is None:
         return _tmux_parse_windows(body), []
-    return _tmux_parse_windows(body[:cut]), _tmux_parse_panes(body[cut + 1:])
+    windows, panes = _tmux_parse_windows(body[:cut]), _tmux_parse_panes(body[cut + 1:])
+    if _tmux_apply_control(tm, windows, panes) and s.get("id"):
+        _write_tmux(s["id"], tm)
+    return windows, panes
 
 
 async def _tmux_live(p: Page, s: dict, tm: dict) -> tuple[list[dict], list[dict]]:
@@ -5437,14 +5777,13 @@ def _tmux_send_cmd(expr: str, send: str, fail: str = "KCSENDFAIL") -> str:
 
 async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
                              send: str | None = None) -> tuple[str, str]:
-    """分配 pane：空闲复用 → 左右 → 右侧上下 → 左侧上下 → 第 5 个开新窗口。
-    创建、标记 busy 和（可选）把任务命令 send-keys 进 pane 合并成一条控制窗命令：
-    分配与下发之间不再有第二个 SETTLE 等待，也没有“已 busy 但还没下发”的空档。"""
+    """分配 pane：空闲复用 → 左右 → 右侧上下 → 左侧上下 → 满 4 格开新工作窗口。
+    创建、标记 busy 和（可选）把任务命令 send-keys 进 pane 合并成一条控制 pane 命令：
+    分配与下发之间不再有第二个 SETTLE 等待，也没有“已 busy 但还没下发”的空档。
+
+    新工作窗口的第一个 pane 必须立刻标成控制 pane，再从它 split 出任务 pane；
+    否则第 0 格会被任务占用，之后切回控制 pane 的判定就失去锚点。"""
     windows, panes = await _tmux_live_locked(p, s, tm)
-    control = next((w for w in windows if w["id"] == tm.get("control_window")), None)
-    if control is not None:
-        tm["control_index"] = int(control["index"] or 0)
-        _write_tmux(s["id"], tm)
     plan = _tmux_plan_pane(windows, panes)
     task_id = f"task-{uuid.uuid4().hex[:8]}"
     now = int(time.time())
@@ -5467,13 +5806,16 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
         pane = next((ln.split("=", 1)[1].strip() for ln in out["body"]
                      if ln.startswith("KCPANE=")), "")
     else:
+        name = _tmux_next_work_name(windows, tm.get("work_name") or "work")
         out = await _tmux_control_locked(
             p, s, tm,
-            f"w=$(tmux new-window -d -t {shlex.quote(tm['session'])} -n {TMUX_TASK_NAME} "
-            "-P -F '#{window_id}'); "
+            f"wp=$(tmux new-window -d -t {shlex.quote(tm['session'])} "
+            f"-n {shlex.quote(name)} -P -F '#{{window_id}}|#{{pane_id}}'); "
+            "w=${wp%%|*}; c=${wp#*|}; "
             "tmux set-option -w -t \"$w\" automatic-rename off; "
-            f"tmux set-option -w -t \"$w\" @agent_window {TMUX_TASK_NAME}; "
-            "p=$(tmux list-panes -t \"$w\" -F '#{pane_id}' | head -1); "
+            f"tmux set-option -w -t \"$w\" @agent_window {TMUX_WORK_KIND}; "
+            f"tmux set-option -p -t \"$c\" @agent_state {TMUX_CONTROL_STATE}; "
+            "p=$(tmux split-window -d -h -t \"$c\" -P -F '#{pane_id}'); "
             + _tmux_busy_marks('"$p"', task_id, now) + launch
             + "; printf 'KCWIN=%s KCPANE=%s\\n' \"$w\" \"$p\"")
         pane = ""
@@ -5500,9 +5842,12 @@ class _TmuxAllocRequest:
 
 
 def _tmux_batch_plans(windows: list[dict], panes: list[dict],
-                      reqs: list[_TmuxAllocRequest], now: int) -> list[dict]:
+                      reqs: list[_TmuxAllocRequest], now: int,
+                      work_name: str = "work") -> list[dict]:
     """按顺序在快照上模拟 _tmux_plan_pane，得到每个请求的分配计划。
-    新 pane / 新窗口用 %batchN / @batchN 占位，脚本里对应 $pN / $wN。"""
+    新 pane / 新窗口用 %batchN / @batchN 占位，脚本里对应 $pN / $wN；新窗口的控制
+    pane 用 %batchcN 占位，对应 $cN。模拟时必须把控制 pane 也加进快照，否则下一个
+    请求会误以为新窗口只有 1 格、拆错方向。"""
     w = [dict(x) for x in windows]
     p = [dict(x) for x in panes]
     next_index = max((int(x.get("index") or 0) for x in w), default=0) + 1
@@ -5514,7 +5859,8 @@ def _tmux_batch_plans(windows: list[dict], panes: list[dict],
             pane = next(x for x in p if x["id"] == plan["pane"])
             pane.update(state="busy", since=now, task=task_id)
             plans.append({"req": req, "plan": plan, "task": task_id,
-                          "pane": plan["pane"], "new_pane": "", "new_window": ""})
+                          "pane": plan["pane"], "new_pane": "", "new_window": "",
+                          "new_name": ""})
         elif plan["action"] == "split":
             target = next(x for x in p if x["id"] == plan["target"])
             oldw, oldh = target["width"], target["height"]
@@ -5533,29 +5879,35 @@ def _tmux_batch_plans(windows: list[dict], panes: list[dict],
             p.append(new)
             plans.append({"req": req, "plan": plan, "task": task_id,
                           "pane": f"%batch{i}", "new_pane": f"%batch{i}",
-                          "new_window": ""})
+                          "new_window": "", "new_name": ""})
         else:
-            base = next((x for x in p if x["state"] == "control"), None)
-            if base is None:
-                base = max(p, key=lambda x: x["width"] * x["height"], default=None)
+            base = next((x for x in p if x["state"] == TMUX_CONTROL_STATE), None)
+            width = base["width"] if base else 80
+            height = base["height"] if base else 24
             wid = f"@batch{i}"
-            p.append({"window": wid, "id": f"%batch{i}", "index": str(next_index),
+            name = _tmux_next_work_name(w, work_name)
+            half = width // 2
+            p.append({"window": wid, "id": f"%batchc{i}", "index": "0",
+                      "cmd": "bash", "mode": "0", "state": TMUX_CONTROL_STATE,
+                      "since": now, "task": "", "left": 0, "top": 0,
+                      "width": half, "height": height})
+            p.append({"window": wid, "id": f"%batch{i}", "index": "1",
                       "cmd": "bash", "mode": "0", "state": "busy", "since": now,
-                      "task": task_id,
-                      "left": base["left"] if base else 0,
-                      "top": base["top"] if base else 0,
-                      "width": base["width"] if base else 80,
-                      "height": base["height"] if base else 24})
-            w.append({"id": wid, "index": str(next_index), "name": TMUX_TASK_NAME,
-                      "kind": TMUX_TASK_NAME})
+                      "task": task_id, "left": half + 1, "top": 0,
+                      "width": max(1, width - half - 1), "height": height})
+            w.append({"id": wid, "index": str(next_index),
+                      "name": name, "kind": TMUX_WORK_KIND})
             next_index += 1
             plans.append({"req": req, "plan": plan, "task": task_id,
                           "pane": f"%batch{i}", "new_pane": f"%batch{i}",
-                          "new_window": wid})
+                          "new_window": wid, "new_name": name})
     return plans
 
 
 def _tmux_batch_expr(pid: str) -> str:
+    # 先判 %batchc：它同样以 %batch 开头，反过来会解析成 $pcN。
+    if pid.startswith("%batchc"):
+        return f'"$c{pid[len("%batchc"):]}"'
     if pid.startswith("%batch"):
         return f'"$p{pid[len("%batch"):]}"'
     if pid.startswith("@batch"):
@@ -5586,12 +5938,15 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int) -> str:
                 + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
                 + f"; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
         else:
+            name = shlex.quote(item.get("new_name") or "work")
             parts.append(
-                f"wp{i}=$(tmux new-window -d -t {q} -n {TMUX_TASK_NAME} "
+                f"wp{i}=$(tmux new-window -d -t {q} -n {name} "
                 "-P -F '#{window_id}|#{pane_id}'); "
-                f"w{i}=${{wp{i}%%|*}}; p{i}=${{wp{i}#*|}}; "
+                f"w{i}=${{wp{i}%%|*}}; c{i}=${{wp{i}#*|}}; "
                 f"tmux set-option -w -t \"$w{i}\" automatic-rename off; "
-                f"tmux set-option -w -t \"$w{i}\" @agent_window {TMUX_TASK_NAME}; "
+                f"tmux set-option -w -t \"$w{i}\" @agent_window {TMUX_WORK_KIND}; "
+                f"tmux set-option -p -t \"$c{i}\" @agent_state {TMUX_CONTROL_STATE}; "
+                f"p{i}=$(tmux split-window -d -h -t \"$c{i}\" -P -F '#{{pane_id}}'); "
                 + _tmux_busy_marks(f'"$p{i}"', task, now) + "; "
                 + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
                 + f"; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
@@ -5608,7 +5963,7 @@ def _tmux_batch_pane(body: list[str], i: int) -> str:
 
 
 class _TmuxAllocBatch:
-    """把同一批并发 run_command 的分配 + 下发合并成一条控制窗写命令。
+    """把同一批并发 run_command 的分配 + 下发合并成一条控制 pane写命令。
 
     第一个请求进来时启动；live 查询（约 0.2s）期间到达的请求会加入同一批。这样
     4 个并发任务共享一次 SETTLE 检查，而不是 4 次串行分配。"""
@@ -5644,11 +5999,6 @@ class _TmuxAllocBatch:
                     try:
                         windows, panes = await _tmux_live_locked(
                             reqs[0].page, self.s, self.tm)
-                        control = next((w for w in windows
-                                        if w["id"] == self.tm.get("control_window")), None)
-                        if control is not None:
-                            self.tm["control_index"] = int(control["index"] or 0)
-                            _write_tmux(self.s["id"], self.tm)
                         # live 查询期间到达的请求并入同一批写入。
                         reqs += [r for r in self.requests if not r.future.done()]
                         self.requests = []
@@ -5657,7 +6007,8 @@ class _TmuxAllocBatch:
                             continue
                         self.page = reqs[0].page
                         now = int(time.time())
-                        plans = _tmux_batch_plans(windows, panes, reqs, now)
+                        plans = _tmux_batch_plans(windows, panes, reqs, now,
+                                                  self.tm.get("work_name") or "work")
                         script = _tmux_batch_script(plans, self.tm["session"], now)
                         out = await _tmux_control_locked(self.page, self.s,
                                                          self.tm, script)
@@ -5695,6 +6046,8 @@ _TMUX_ALLOCS: dict[str, _TmuxAllocBatch] = {}
 
 async def _tmux_mark_idle(p: Page, s: dict, tm: dict, pane: str,
                           rc: int | None = None) -> None:
+    if pane == tm.get("control_pane"):
+        return                      # 控制 pane 永远不是任务，状态不能被改成 idle
     try:
         qp = shlex.quote(pane)
         now = int(time.time())
@@ -5711,7 +6064,7 @@ async def _tmux_mark_idle(p: Page, s: dict, tm: dict, pane: str,
 
 
 async def _tmux_send_literal(p: Page, s: dict, tm: dict, pane: str, text: str) -> None:
-    """正文和 Enter 合成一条控制窗命令：tmux 按顺序写进任务 pane 的 pty，
+    """正文和 Enter 合成一条控制 pane 命令：tmux 按顺序写进任务 pane 的 pty，
     不需要两次 SETTLE 检查，也不会在正文发出后、Enter 前留下一个空档。"""
     qp = shlex.quote(pane)
     out = await _tmux_control(
@@ -5762,11 +6115,11 @@ class _TmuxPaneWaiter:
 
 
 class _TmuxPanePoller:
-    """每个 tab 一条共享轮询：一条控制窗命令取回所有等待中 pane 的结束标记。
+    """每个 tab 一条共享轮询：一条控制 pane 命令取回所有等待中 pane 的结束标记。
 
-    四个任务并发时，旧实现每个任务各发一条 capture-pane，控制窗被 4 倍的轮询塞满；
+    四个任务并发时，旧实现每个任务各发一条 capture-pane，控制 pane被 4 倍的轮询塞满；
     这里无论多少任务都只占一条。命令只回传“这个 pane 的 kcrc 到了没有”，正文仍由
-    完成的那个任务自己取，避免把整屏内容倒进控制窗。"""
+    完成的那个任务自己取，避免把整屏内容倒进控制 pane。"""
 
     def __init__(self, tab_id: str, s: dict, tm: dict, page: Page):
         self.tab_id = tab_id
@@ -5808,7 +6161,7 @@ class _TmuxPanePoller:
             if self.page is waiter.page:
                 self.page = next(iter(self.waiters.values())).page
             # 只唤醒重排，不重置退避：每完成一个任务都重置会让长任务的轮询永远
-            # 停在快速档，4 个并发时控制窗被轮询塞满。
+            # 停在快速档，4 个并发时控制 pane被轮询塞满。
             self.wake.set()
         else:
             if _TMUX_POLLERS.get(self.tab_id) is self:
@@ -5924,13 +6277,13 @@ async def _tmux_poll_panes(p: Page, s: dict, tm: dict,
                            deep: bool = False) -> set[str]:
     async with _tab_lock_try(s) as got:
         if not got:
-            return set()                 # 控制窗正被分配/完成命令占着，下一轮再来
+            return set()                 # 控制 pane正被分配/完成命令占着，下一轮再来
         if not deep:
             out = await _tmux_control_locked(p, s, tm, _tmux_poll_hint_script(tm),
                                              readonly=True)
             return _tmux_parse_hint(out["body"], {w.pane for w in waiters})
         done: set[str] = set()
-        # 一条脚本太长会把控制窗的 start 标记顶出可见区；按 2×2 的 pane 数分批。
+        # 一条脚本太长会把控制 pane 的 start 标记顶出可见区；按 2×2 的 pane 数分批。
         for i in range(0, len(waiters), TMUX_MAX_PANES):
             out = await _tmux_control_locked(
                 p, s, tm, _tmux_poll_script(waiters[i:i + TMUX_MAX_PANES]),
@@ -6031,7 +6384,7 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
                           sent: bool = False) -> dict:
     """把包装后的命令 send-keys 进 pane，等结束标记，然后取输出并归还 pane。
     超时保留 pane 不回收，返回已经产出的输出。调用方用 `sent=True` 表示命令已经
-    和 busy 标记一起在分配阶段下发（少一次 SETTLE 级别的控制窗写入）。"""
+    和 busy 标记一起在分配阶段下发（少一次 SETTLE 级别的控制 pane写入）。"""
     mark = mark or _rc_mark()
     start = start or f"KCS-{mark}"
     loop = asyncio.get_running_loop()
@@ -6129,8 +6482,8 @@ async def _tmux_sudo(p: Page, s: dict, tm: dict, pane: str, timeout: int) -> Non
                                   "已中断，不会重复键入。")
             # 把 client 切到这个 pane，让渲染器把密码打进 sudo 的提示。
             # 这一段必须独占 tab 锁：否则另一个任务的编排命令可能在
-            # select-window 与 typeHostPassword 之间把 client 切回控制窗，
-            # 密码就会被打进控制窗的 shell（灾难性误投）。
+            # select-window 与 typeHostPassword 之间把 client 切回控制 pane，
+            # 密码就会被打进控制 pane 的 shell（灾难性误投）。
             async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
                 panes_out = await _tmux_control_locked(
                     p, s, tm,
@@ -6140,7 +6493,7 @@ async def _tmux_sudo(p: Page, s: dict, tm: dict, pane: str, timeout: int) -> Non
                 if not win:
                     raise RuntimeError("无法定位任务 pane 所在窗口，密码没有键入。")
                 # 一条命令完成 select-window + select-pane；执行后 client 会离开
-                # 控制窗，所以不等待 marker，而是直接读屏确认 sudo 提示已可见。
+                # 控制 pane，所以不等待 marker，而是直接读屏确认 sudo 提示已可见。
                 await p.call("input", s["id"],
                              f"tmux select-window -t {shlex.quote(win)}; "
                              f"tmux select-pane -t {shlex.quote(pane)}")
@@ -6161,7 +6514,7 @@ async def _tmux_sudo(p: Page, s: dict, tm: dict, pane: str, timeout: int) -> Non
                     raise RuntimeError("切到任务 pane 后看不到 sudo 提示；密码没有键入。")
                 await p.call("typeHostPassword", s["id"])
                 asked = prompts
-                # 立刻回到控制窗并确认；确认不了就明确报错。
+                # 立刻回到控制 pane并确认；确认不了就明确报错。
                 await _tmux_enter_control(p, s, tm)
             await asyncio.sleep(0.5)
     raise SudoRefused(f"sudo 授权没有在 {timeout}s 内完成；密码未被重复键入。")
@@ -6173,7 +6526,7 @@ _LAST_RECLAIM: dict[str, float] = {}
 async def _tmux_exec(p: Page, s: dict, command: str, timeout: int,
                      sudo: bool = False, tag: str | None = None) -> dict:
     """tmux 模式下的 run_command：分配 pane → send-keys → 等 marker → 归还。
-    普通命令把“标记 busy + send-keys”合成一次控制窗写入；sudo 需要先单独预授权，
+    普通命令把“标记 busy + send-keys”合成一次控制 pane写入；sudo 需要先单独预授权，
     保持原来的两段。"""
     tm = _read_tmux(s["id"])
     if tm is None:
@@ -6205,15 +6558,28 @@ async def _tmux_exec(p: Page, s: dict, command: str, timeout: int,
 
 
 async def _tmux_reclaim_now(p: Page, s: dict, tm: dict) -> list[str]:
+    """按 TTL 回收 pane。非主工作窗里的任务 pane 全部到期时只 kill-window，
+    连它的控制 pane 一起释放；主工作窗永远保留。"""
     windows, panes = await _tmux_live(p, s, tm)
-    killed = []
-    for pane in _tmux_reclaim_plan(windows, panes, time.time(), TMUX_IDLE_TTL):
+    plan = _tmux_reclaim_plan(windows, panes, time.time(), TMUX_IDLE_TTL,
+                              tm.get("control_window"))
+    window_of = {x["id"]: x["window"] for x in panes}
+    killed: list[str] = []
+    for pane in plan["panes"]:
         try:
             await _tmux_control(p, s, tm,
                                 f"tmux kill-pane -t {shlex.quote(pane)}")
         except Exception:
             continue
         killed.append(pane)
+    for wid in plan["windows"]:
+        try:
+            await _tmux_control(p, s, tm,
+                                f"tmux kill-window -t {shlex.quote(wid)}")
+        except Exception:
+            continue
+        killed += [pid for pid, win in window_of.items()
+                   if win == wid and pid not in killed]
     return killed
 
 
@@ -6237,7 +6603,10 @@ async def _tmux_busy_panes(p: Page, s: dict, tm: dict,
 async def _tmux_cleanup(p: Page, s: dict, tm: dict,
                         kill_session: bool = False, locked: bool = False) -> dict:
     """归还/回收：空闲 pane 可以销毁；busy 的、用户手工开的 pane 一律不碰。
-    tab 关闭时 kill_session=true；只要还有 busy 就不杀会话，让任务继续跑。"""
+    tab 关闭时 kill_session=true；只要还有 busy 就不杀会话，让任务继续跑。
+
+    非主工作窗里只要任务 pane 全是 idle（或本来就没有任务 pane），就整窗关掉，
+    而不是逐格 kill-pane 留下一个空的控制 pane。"""
     ctl = _tmux_control_locked if locked else _tmux_control
     try:
         if locked:
@@ -6249,8 +6618,24 @@ async def _tmux_cleanup(p: Page, s: dict, tm: dict,
     busy = [p for p in panes if p["state"] == "busy"]
     foreign = [p for p in panes if p["state"] == ""]
     killed = []
+    closed: list[str] = []
+    closed_ids: set[str] = set()
+    for w in _tmux_work_windows(windows):
+        if w["id"] == tm.get("control_window"):
+            continue                    # 主工作窗是控制入口，永不关闭
+        mine = [p for p in panes if p["window"] == w["id"]]
+        tasks = [p for p in mine if p["state"] != TMUX_CONTROL_STATE]
+        if not all(p["state"] == "idle" for p in tasks):
+            continue                    # 还有 busy / 用户 pane：保留窗口
+        try:
+            await ctl(p, s, tm, f"tmux kill-window -t {shlex.quote(w['id'])}")
+        except Exception:
+            continue
+        closed.append(w["id"])
+        closed_ids.add(w["id"])
+        killed += [p["id"] for p in mine if p["state"] == "idle"]
     for item in panes:
-        if item["state"] != "idle":
+        if item["state"] != "idle" or item["window"] in closed_ids:
             continue
         try:
             await ctl(p, s, tm, f"tmux kill-pane -t {shlex.quote(item['id'])}")
@@ -6266,7 +6651,7 @@ async def _tmux_cleanup(p: Page, s: dict, tm: dict,
             _clear_tmux(s["id"])
     return {"killed": killed, "busy": [p["id"] for p in busy],
             "foreign": [p["id"] for p in foreign],
-            "session_killed": session_killed}
+            "closed": closed, "session_killed": session_killed}
 
 
 def _wsl_path(path: Path) -> str:
@@ -6632,10 +7017,11 @@ async def _tmux_install_script(p: Page, s: dict, skind: str, script: str,
 @mcp.tool(annotations=READ)
 async def tmux_status(session: str | None = None,
                       session_tag: str | None = None) -> str:
-    """Show this tab's tmux hosting state: session name, control window, and every pane
-    with its state (control / idle / busy), foreground command, idle time and last exit
-    code. Use it to see whether a timed-out task is still running and whether the pane
-    pool converged (no leaked panes). A plain tab reports that it has no tmux state.
+    """Show this tab's tmux hosting state: session name, control pane, and every window /
+    pane with its state (control / idle / busy), foreground command, idle time and last
+    exit code. The control pane is the 0th pane of its window and is marked explicitly.
+    Use it to see whether a timed-out task is still running and whether the pane pool
+    converged (no leaked panes). A plain tab reports that it has no tmux state.
     `session_tag` is required so another tag's tab cannot be inspected."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_status")
     async with Page() as p:
@@ -6650,12 +7036,16 @@ async def tmux_status(session: str | None = None,
         try:
             tm = await _tmux_ensure_attached(p, s, tm)
             windows, panes = await _tmux_live(p, s, tm)
-            active = _tmux_active_window(await p.call("read", s["id"]))
+            data = await p.call("read", s["id"])
+            active = _tmux_active_window(data)
+            active_pane = _tmux_active_pane(data)
         except Exception as e:
             return f"[{s['name']}] tmux 状态无法读取：{e}"
     lines = [f"[{s['name']}] tmux={tm.get('version') or '?'} session={tm['session']} "
-             f"control={tm.get('control_window')} (index {tm.get('control_index')}) "
-             f"active={active or '?'}"]
+             f"control-window={tm.get('control_window')} (index {tm.get('control_index')}) "
+             f"control-pane={tm.get('control_pane')} "
+             f"active-window={active or '?'} active-pane={active_pane or '?'}"
+             + (" [on control pane]" if _tmux_on_control(data, tm) else "")]
     for w in windows:
         kind = w.get("kind") or "other"
         lines.append(f"  window {w['id']} #{w['index']} {w['name']} ({kind})")
@@ -6667,6 +7057,8 @@ async def tmux_status(session: str | None = None,
         copy_mode = "yes" if x["mode"] == "1" else "no"
         bits = [f"  pane {x['id']} win={x['window']} state={x['state'] or 'foreign'}",
                 f"cmd={x['cmd'] or '?'}", f"copy-mode={copy_mode}"]
+        if x["id"] == tm.get("control_pane"):
+            bits.append("(control pane)")
         if idle != "-":
             bits.append(f"idle={idle}")
         if x.get("task"):
@@ -6680,9 +7072,11 @@ async def tmux_reclaim(session: str | None = None,
                        session_tag: str | None = None,
                        close_session: bool = False) -> str:
     """Reclaim idle task panes now: kill panes idle longer than TERMIUS_TMUX_IDLE_TTL
-    and surplus idle panes above 4 per window. Busy panes, panes in copy-mode and panes
-    a human opened are never killed. `close_session=true` also kills the tmux session
-    when nothing is running (and no foreign pane remains)."""
+    and surplus idle panes above 4 per window (control pane included). A secondary work
+    window whose task panes are all idle is closed as a whole, control pane and all; the
+    first work window is never closed. Busy panes, panes in copy-mode and panes a human
+    opened are never killed. `close_session=true` also kills the tmux session when
+    nothing is running (and no foreign pane remains)."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_reclaim")
     async with _tag_lock(tag):
         async with Page() as p:
@@ -6697,6 +7091,8 @@ async def tmux_reclaim(session: str | None = None,
     killed = ", ".join(rec["killed"]) or "none"
     busy = ", ".join(rec["busy"]) or "none"
     text = f"[{s['name']}] reclaimed {len(rec['killed'])} pane(s): {killed}; busy left: {busy}"
+    if rec.get("closed"):
+        text += "; closed work window(s): " + ", ".join(rec["closed"])
     if rec["foreign"]:
         text += "; foreign panes left: " + ", ".join(rec["foreign"])
     if close_session:
@@ -6807,7 +7203,7 @@ async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
                                           timeout, where="WSL")
     if skind == "fish":
         # fish 标签不能用 _exec(sudo=True)。走与 WSL 相同的 NOPASSWD 路径：
-        # 脚本经 sh -c 执行，tmux 自己也支持 fish 作为控制窗 shell。
+        # 脚本经 sh -c 执行，tmux 自己也支持 fish 作为控制 pane shell。
         return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
                                           timeout, where="当前 fish shell")
     cleanup: list[str] = []

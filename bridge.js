@@ -510,7 +510,9 @@
 
     // Logical lines (soft-wrapped rows joined) from absolute row `from`
     // (default: top of the visible screen) to the end. `prompt_row` / `prompt_line`
-    // are the logical line holding the cursor.
+    // are the logical line holding the cursor. `raw_lines` keeps one entry per
+    // physical row of the visible screen, so pane_top/pane_height from tmux index
+    // it directly; joining soft wraps makes `lines` unusable for row cropping.
     read(id, from) {
       const a = api(id);
       if (!a) throw new Error('terminal not found in Termius (neither mediator pool nor DOM) — switch to its tab once');
@@ -524,6 +526,16 @@
       const curRow = b.getLine(b.baseY + b.cursorY);
       return {
         lines: logical(b, start, b.length),
+        raw_lines: (() => {
+          const out = [];
+          for (let i = b.baseY; i < b.length; i++) {
+            const ln = b.getLine(i);
+            out.push(ln ? ln.translateToString(true) : '');
+          }
+          return out;
+        })(),
+        base_y: b.baseY,
+        cursor_y: b.cursorY,
         prompt_row: pr,
         prompt_line: logical(b, pr, b.length)[0] || '',
         cursor_row: b.baseY + b.cursorY,

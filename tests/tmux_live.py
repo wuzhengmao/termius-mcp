@@ -7,11 +7,12 @@
     TMUX_TMPDIR=/tmp/... python3 -I tests/tmux_live.py
 
 验收点：
-  1. 4 个任务并发，布局为 2×2；
-  2. 第 5 个任务开新窗口；
-  3. client 切到任务窗后再下发命令，命令不会落进任务 pane；
-  4. 任务完成后 pane 复用/回收，重复几十次数量收敛；
-  5. run_script 也走 pane。
+  1. 4 个任务并发：首个工作窗 2×2（控制 pane + 3 个任务 pane），第 4 个任务开
+     第 2 个工作窗；
+  2. 已有工作窗全部满格时，下一个任务开新窗口；
+  3. client 把焦点切到任务 pane 后再下发命令，命令不会落进那个 pane；
+  4. 任务完成后 pane 复用/回收，重复几十次数量收敛；回收会整窗关掉空的工作窗；
+  5. run_script 也走 pane；每个工作窗的第 0 格始终是控制 pane。
 """
 from __future__ import annotations
 
@@ -45,9 +46,27 @@ def tmux(*args: str, check: bool = True, env: dict | None = None) -> str:
     return r.stdout
 
 
+def _inner_socket() -> str | None:
+    """内层（被测 server）的 socket 路径。
+
+    tmux 客户端不会因为我们往子进程环境里塞 TMUX_TMPDIR 就改变连接路径：那个变量
+    只在 server 建 socket 时生效，而且路径还要再套一层 `tmux-<uid>`。不加 -S 就会连
+    到这台机器上默认的 agent 会话——验证的是别的服务端，断言却看起来通过。"""
+    tmpdir = os.environ.get("TMUX_TMPDIR")
+    if not tmpdir:
+        return None
+    for name in ("default", "kctab"):
+        p = Path(tmpdir) / f"tmux-{os.getuid()}" / name
+        if p.exists():
+            return str(p)
+    return None
+
+
 def inner(*args: str, check: bool = True) -> str:
-    """对内层（默认 socket）tmux 发命令，用于检查 pane 布局。"""
-    r = subprocess.run(["tmux", *args], capture_output=True, text=True,
+    """对内层（隔离 socket）tmux 发命令，用于检查 pane 布局。"""
+    sock = _inner_socket()
+    argv = ["tmux", *(["-S", sock] if sock else []), *args]
+    r = subprocess.run(argv, capture_output=True, text=True,
                        env=dict(os.environ))
     if check and r.returncode != 0:
         raise RuntimeError(f"tmux {' '.join(args)}: {r.stderr.strip()}")
@@ -154,18 +173,18 @@ async def wait_for(pred, timeout=10.0, what="condition"):
 
 
 def pane_list() -> list[dict]:
-    fmt = ("#{window_id}|#{window_name}|#{pane_id}|#{pane_left}|#{pane_top}|"
-           "#{pane_width}|#{pane_height}|#{@agent_state}")
+    fmt = ("#{window_id}|#{window_name}|#{pane_id}|#{pane_index}|#{pane_left}|"
+           "#{pane_top}|#{pane_width}|#{pane_height}|#{@agent_state}")
     out = inner("list-panes", "-a", "-F", fmt)
     rows = []
     for ln in out.splitlines():
         parts = ln.split("|")
-        if len(parts) < 8:
+        if len(parts) < 9:
             continue
         rows.append({"window": parts[0], "name": parts[1], "pane": parts[2],
-                     "left": int(parts[3]), "top": int(parts[4]),
-                     "width": int(parts[5]), "height": int(parts[6]),
-                     "state": parts[7]})
+                     "index": int(parts[3]), "left": int(parts[4]),
+                     "top": int(parts[5]), "width": int(parts[6]),
+                     "height": int(parts[7]), "state": parts[8]})
     return rows
 
 
@@ -178,6 +197,31 @@ def window_list() -> list[dict]:
         if len(p) >= 4:
             rows.append({"id": p[0], "name": p[1], "index": int(p[2]), "kind": p[3]})
     return rows
+
+
+def work_windows() -> list[dict]:
+    return sorted((w for w in window_list() if w["kind"] == "work"),
+                  key=lambda w: w["index"])
+
+
+def panes_of(wid: str) -> list[dict]:
+    return [p for p in pane_list() if p["window"] == wid]
+
+
+def task_panes() -> list[dict]:
+    return [p for p in pane_list() if p["state"] != "control"]
+
+
+def assert_one_control_pane_per_window() -> None:
+    for w in work_windows():
+        rows = panes_of(w["id"])
+        controls = [p for p in rows if p["state"] == "control"]
+        assert len(controls) == 1, (w, rows)
+        # 用户配置可能把 pane-base-index 设成 1：断言控制 pane 是编号最小的
+        # 那一格（“第 0 格”），而不是硬编码 0。
+        assert controls[0]["index"] == min(p["index"] for p in rows), (w, rows)
+        assert controls[0]["left"] == min(p["left"] for p in rows), (w, rows)
+        assert controls[0]["top"] == min(p["top"] for p in rows), (w, rows)
 
 
 async def main() -> int:
@@ -212,9 +256,12 @@ async def main() -> int:
     print("attach:", info)
     assert info.get("state"), info
     ctl = info["state"]
-    print("session:", ctl["session"], "control index:", ctl["control_index"])
+    print("session:", ctl["session"], "control pane:", ctl["control_pane"],
+          "control window:", ctl["control_name"], "index:", ctl["control_index"])
+    assert ctl["control_pane"].startswith("%")
+    assert work_windows()[0]["name"] == f"dsh-{TAG}", work_windows()
 
-    # 2) 四个任务并发 → 2×2
+    # 2) 四个任务并发：首窗 2×2（控制 + 3 任务），第 4 个开第 2 个工作窗
     tasks = [asyncio.create_task(server.run_command(
         f"sleep 15; echo TASK{i}_DONE", session=TAB[:8], timeout=40, session_tag=TAG))
         for i in range(1, 5)]
@@ -222,7 +269,7 @@ async def main() -> int:
     def sleeping_panes() -> int:
         n = 0
         for p in pane_list():
-            if p["name"] != "task":
+            if p["state"] == "control":
                 continue
             cmd = inner("display-message", "-p", "-t", p["pane"],
                         "#{pane_current_command}").strip()
@@ -237,28 +284,37 @@ async def main() -> int:
         print(f"task {i}:", out.splitlines()[0])
         assert f"TASK{i}_DONE" in out and "exit=0" in out, out
 
-    panes = [p for p in pane_list() if p["name"] == "task"]
+    panes = task_panes()
     print("task panes after 4:", len(panes))
     assert len(panes) == 4, panes
-    left = sorted(p["left"] for p in panes)
-    top = sorted(p["top"] for p in panes)
-    assert len(set(left)) == 2 and len(set(top)) == 2, panes   # 2×2
-    assert len(window_list()) == 2, window_list()              # control + one task window
+    wins = work_windows()
+    assert len(wins) == 2, wins
+    assert [w["name"] for w in wins] == [f"dsh-{TAG}", f"dsh-{TAG}-2"], wins
+    first = panes_of(wins[0]["id"])
+    assert len(first) == 4, first                       # 控制 + 3 任务
+    left = sorted(p["left"] for p in first)
+    top = sorted(p["top"] for p in first)
+    assert len(set(left)) == 2 and len(set(top)) == 2, first   # 2×2
+    assert_one_control_pane_per_window()
 
-    # 2b) 四个任务都在跑时，第 5 个任务开新窗口
-    async def fifth():
+    # 2b) 所有工作窗满格后，再来的任务开新窗口
+    async def seventh():
         await asyncio.sleep(0.8)
-        return await server.run_command("sleep 15; echo TASK5_DONE", session=TAB[:8],
+        return await server.run_command("sleep 15; echo TASK7_DONE", session=TAB[:8],
                                         timeout=40, session_tag=TAG)
 
-    five = await asyncio.gather(
+    seven = await asyncio.gather(
         *[server.run_command(f"sleep 15; echo AGAIN{i}", session=TAB[:8], timeout=40,
-                             session_tag=TAG) for i in range(1, 5)],
-        fifth())
-    assert "TASK5_DONE" in five[-1], five[-1]
-    wins = window_list()
-    print("windows after 5th:", [(w["name"], w["index"]) for w in wins])
-    assert len([w for w in wins if w["kind"] == "task"]) == 2, wins
+                             session_tag=TAG) for i in range(1, 7)],
+        seventh())
+    assert "TASK7_DONE" in seven[-1], seven[-1]
+    wins = work_windows()
+    print("windows after 7 concurrent:", [(w["name"], w["index"]) for w in wins])
+    assert len(wins) == 3, wins
+    assert [w["name"] for w in wins] == [
+        f"dsh-{TAG}", f"dsh-{TAG}-2", f"dsh-{TAG}-3"], wins
+    assert len(task_panes()) == 7, task_panes()
+    assert_one_control_pane_per_window()
 
     # 3) client 切到任务窗，再下发命令：不能落进该 pane
     busy_task = asyncio.create_task(server.run_command(
@@ -296,17 +352,19 @@ async def main() -> int:
         await busy_task
 
     # 4) 串行重复 30 次：pane 数量收敛（复用）
+    before = len(pane_list())
     for i in range(30):
         out = await server.run_command(f"echo REPEAT{i}", session=TAB[:8], timeout=15,
                                        session_tag=TAG)
         assert f"REPEAT{i}" in out, out
-    count = len(pane_list())
-    print("pane count after 30 repeats:", count)
-    # 最多 5 个任务 pane + 1 个控制 pane；复用后不再增长。
-    assert count <= 6, pane_list()
-    assert len([p for p in pane_list() if p["state"] != "control"]) <= 5
+    after = pane_list()
+    print("pane count before/after 30 repeats:", before, len(after))
+    # 复用后不再增长：每个工作窗最多 3 个任务 pane，控制 pane 永远在第 0 格。
+    assert len(after) == before, (before, after)
+    assert len(task_panes()) <= 9, after
+    assert_one_control_pane_per_window()
 
-    # 显式回收：空闲超过 TTL 的 pane 清掉
+    # 显式回收：空闲超过 TTL 的 pane 清掉；空的工作窗整窗关闭
     server.TMUX_IDLE_TTL = 1.0
     await asyncio.sleep(1.5)                 # 现在 TTL=1s
     print("status before reclaim:\n" +
@@ -318,6 +376,9 @@ async def main() -> int:
     after = pane_list()
     print("pane count after reclaim:", len(after))
     assert len(after) == 1 and after[0]["state"] == "control", after
+    # 只剩第 1 工作窗的控制 pane：第 2+ 工作窗连控制 pane 一起释放了
+    assert len(work_windows()) == 1, work_windows()
+    assert after[0]["pane"] == ctl["control_pane"], after
 
     # 5) run_script 走 pane
     script = "echo SCRIPT_HELLO\nprintf 'rc=%s\\n' \"$1\"\n"
@@ -325,6 +386,7 @@ async def main() -> int:
                                   args="ARGS", timeout=20, session_tag=TAG)
     print("script:", out.splitlines()[0])
     assert "SCRIPT_HELLO" in out and "rc=ARGS" in out and "exit=0" in out, out
+    assert_one_control_pane_per_window()
 
     print("LIVE OK")
     return 0

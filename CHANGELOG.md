@@ -6,18 +6,25 @@
 - **tmux hosting.** After a tab's shell is up, `connect_host`, `open_local_tab` and
   `run_on_host` probe tmux (inside WSL on Windows, never native). When present, the tab is
   attached to one session per host (`agent`, or `agent-<tag>` when another `session_tag`
-  owns `agent`), and the first window is a single-pane **control window**. Commands from
-  `run_command` / `run_bash` / `run_script` / `run_on_host` run in **task panes**: up to 4
-  per window in the order left/right, right split, left split, then a new window for a
-  fifth concurrent task. Before every keystroke the client is switched back to the control
-  window using the prefix read from tmux itself and the window index read from
-  `list-windows`, then the status-bar marker is confirmed — if confirmation fails the call
-  returns an error and types nothing. Completion is the exit-code marker, never a prompt
-  (pane borders and the status bar make prompt matching unreliable). A task still running
-  at `timeout` returns the output so far as `status=running` and keeps its pane. Idle panes
-  are reused and reclaimed after `TERMIUS_TMUX_IDLE_TTL` (default 600 s). No tmux means the
-  tab stays in plain mode, unchanged; `TERMIUS_TMUX=off` disables automatic hosting.
-- `tmux_status` (read the session, control window and pane pool), `tmux_reclaim` (kill
+  owns `agent`), and every work window keeps one **control pane** — the pane the client
+  types into — beside up to three **task panes**, so one host stays one tab. Commands from
+  `run_command` / `run_bash` / `run_script` / `run_on_host` run in task panes: reuse an idle
+  one first, then split right, split the right pane downwards, split the control pane
+  downwards, and open a new work window for a fifth concurrent task. Before every keystroke
+  the client is switched back to the control window with the prefix read from tmux itself,
+  the active pane is confirmed from the status-bar marker (`>>KCP:#{pane_id}<<`, with
+  `status-interval 1`) and the visible cursor row as fallback, and a write command
+  additionally proves that the control pane's own rectangle did not change — if any check
+  fails the call returns an error and types nothing. Everything read back is cropped to
+  that rectangle row by row and column by column (`raw_lines` from the bridge keeps
+  physical rows, because soft-wrapped logical lines cannot be indexed by `pane_top`), so
+  output from the panes above, below and beside it can never be mistaken for the control
+  pane's own. Completion is the exit-code marker, never a prompt (pane borders and the
+  status bar make prompt matching unreliable). A task still running at `timeout` returns the
+  output so far as `status=running` and keeps its pane. Idle panes are reused and reclaimed
+  after `TERMIUS_TMUX_IDLE_TTL` (default 600 s). No tmux means the tab stays in plain mode,
+  unchanged; `TERMIUS_TMUX=off` disables automatic hosting.
+- `tmux_status` (session, live geometry), `tmux_reclaim` (kill
   idle task panes now; busy, copy-mode and human-split panes are never touched), and
   `install_tmux` (the non-interactive awslabs script, an offline `.deb`/`.rpm`/`.tar.gz`
   package, or a package URL; WSL on Windows; only installed when the human agrees). After
