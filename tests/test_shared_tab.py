@@ -582,3 +582,88 @@ def test_run_script_in_tmux_mode_forwards_its_tag(monkeypatch, lockdir):
     assert out["rc"] == 0
     assert seen["tag"] == tag
     assert "echo hi" not in seen["command"]      # 脚本走文件，不拼进命令
+
+
+# ---- J. 直接执行类工具也要落到那一个 tab 上 ---------------------------------
+
+def test_run_command_joins_the_shared_tab_instead_of_opening_a_second_one(
+        monkeypatch, lockdir):
+    """没有自己 tab 的身份执行 run_command 时先加入共享 tab。
+
+    「一个主机一个 tab」对直接执行同样成立：CC 开一个新的会话跑命令，不该在 `tmux`
+    旁边再开一个 `cc-...`，否则共享只是名义上的。
+    """
+    term = FakeTerm(TAB, name="tmux", protocol="local", prompt="me@box %")
+    bridge = FakeBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    server._write_tmux(TAB, tm_state(owner=server._tmux_owner("other", False),
+                                     tag="other", work_name="cc-other",
+                                     work_base="cc-other"))
+    server._shared_join(TAB, "other", local_scope(), "tmux", client="dsh")
+
+    opened = []
+
+    def no_open():
+        opened.append(1)
+        raise AssertionError("openLocalTab must not be called: a shared tab exists")
+    monkeypatch.setattr(bridge, "_openLocalTab", no_open)
+
+    async def ready(p, s, tm):
+        return "local", ""
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+    seen = {}
+
+    async def fake_exec(p, s_, command, timeout, sudo=False, tag=None):
+        seen["tag"] = tag
+        seen["command"] = command
+        seen["name"] = s_["name"]
+        return {"status": "done", "rc": 0, "body": ["ok"]}
+
+    monkeypatch.setattr(server, "_tmux_exec", fake_exec)
+
+    out = run(server.run_command("echo hi", session_tag="mine"))
+
+    assert opened == []
+    assert len(bridge.terms) == 1                 # 还是那一个 tab
+    assert seen == {"tag": "mine", "command": "echo hi", "name": "tmux"}
+    assert out.startswith("[tmux] exit=0")
+    rec = server._read_shared(TAB)
+    assert ("cc", "mine") in {(m["client"], m["tag"]) for m in rec["members"]}
+    own = server._read_tmux(TAB, "mine")
+    assert own["work_base"] == "cc-mine"
+    assert server._mine(server._read_claim(TAB), "mine", client="cc")
+
+
+def test_put_file_joins_the_shared_tab_too(monkeypatch, lockdir):
+    """`_target`（put_file / get_file / run_script 的公共入口）走同一条路径。"""
+    term = FakeTerm(TAB, name="tmux", protocol="local", prompt="me@box %")
+    bridge = FakeBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    server._write_tmux(TAB, tm_state(owner=server._tmux_owner("other", False),
+                                     tag="other", work_name="cc-other",
+                                     work_base="cc-other"))
+    server._shared_join(TAB, "other", local_scope(), "tmux", client="dsh")
+
+    def no_open():
+        raise AssertionError("openLocalTab must not be called: a shared tab exists")
+    monkeypatch.setattr(bridge, "_openLocalTab", no_open)
+
+    async def ready(p, s, tm):
+        return "local", ""
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+    got = {}
+
+    async def use():
+        async with server._target(None, None, 30, tag="mine", create_local=True,
+                                  tmux=True) as (p, s):
+            got["id"] = s["id"]
+            got["tm"] = server._read_tmux(s["id"], "mine")
+
+    run(use())
+
+    assert got["id"] == TAB
+    assert got["tm"]["work_base"] == "cc-mine"

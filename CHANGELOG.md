@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.2 - 2026-12-13
+
+### Fixed
+- **`run_command` / `run_bash` / `run_script` / `put_file` still opened a second tab.**
+  0.6.0 taught `open_local_tab`, `connect_host` and `run_on_host` to join the shared tab,
+  but the direct-execution tools resolved their tab on their own: with no idle tab of
+  their own they called `openLocalTab` straight away, so a fresh Claude Code session ran
+  next to the shared `tmux` tab in a second tab of its own and 0.6.1's `run_script` fix
+  landed in that duplicate. They now share one resolver (`_tab_for_run`): own idle tab →
+  join the local shared tmux tab → open a new one. A joined tab keeps this identity's
+  claim only for the duration of the call, exactly like `open_local_tab`.
+- `_target` (the common entry for `put_file`, `get_file` and `run_script`) releases the
+  claim it created only when it really opened a tab, so joining a shared tab no longer
+  looks like an opened tab in its cleanup path.
+
 ## 0.6.1 - 2026-12-13
 
 ### Fixed

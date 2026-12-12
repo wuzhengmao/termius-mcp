@@ -45,7 +45,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -2305,6 +2305,26 @@ async def _open_tagged_local(p: Page, tag: str) -> dict:
     return s
 
 
+async def _tab_for_run(p: Page, sessions: list[dict],
+                       tag: str) -> tuple[dict, bool]:
+    """(the tab a tagged one-shot call should use, whether this call opened it).
+
+    Order: an idle tab of this identity, then the local shared tmux tab this identity may
+    join, and only then a new tab. Without the shared step a client that owns no tab of
+    its own -- a fresh CC session next to a running DSH one -- would open a second,
+    similarly named tab and the shared tab would be shared in name only.
+    """
+    s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
+    if s is not None:
+        return s, False
+    joined, _new_claim = await _join_shared_tab(
+        p, sessions, {"scope": "local", "host_local_id": None,
+                      "address": None, "label": None}, None, None, tag)
+    if joined is not None:
+        return joined, False
+    return await _open_tagged_local(p, tag), True
+
+
 async def _open_temp_local(p: Page) -> dict:
     """Open a visibly temporary Local Terminal. No tag owns it and no claim is written;
     the caller must close it before returning."""
@@ -2811,9 +2831,8 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
             if session is None:
                 sessions = await p.call("sessions")
                 _sweep_markers(sessions, tag=tag)
-                s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
-                if s is None:
-                    s = await _open_tagged_local(p, tag)
+                s, opened = await _tab_for_run(p, sessions, tag)
+                if opened:
                     tid = s["id"]
             else:
                 s = await _resolve(p, tid[:8] if tid else session, strict=True, tag=tag)
@@ -8925,9 +8944,7 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
             else:
                 sessions = await p.call("sessions")
                 _sweep_markers(sessions, tag=tag)
-                s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
-                if s is None:
-                    s = await _open_tagged_local(p, tag)
+                s, _opened = await _tab_for_run(p, sessions, tag)
             tm = _read_tmux(s["id"], tag)
             if tm is None:
                 async with _tab_lock(s):
@@ -9016,9 +9033,7 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
             else:
                 sessions = await p.call("sessions")
                 _sweep_markers(sessions, tag=tag)
-                s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
-                if s is None:
-                    s = await _open_tagged_local(p, tag)
+                s, _opened = await _tab_for_run(p, sessions, tag)
             tm = _read_tmux(s["id"], tag)
             if tm is None:
                 async with _tab_lock(s):
@@ -9284,9 +9299,7 @@ async def install_tmux(host: str | None = None, session: str | None = None,
                         s = await _resolve(p, session, strict=True, tag=tag)
                     else:
                         sessions = await p.call("sessions")
-                        s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
-                        if s is None:
-                            s = await _open_tagged_local(p, tag)
+                        s, _opened = await _tab_for_run(p, sessions, tag)
                     _require_claim(s, tag)
                 tm = _read_tmux(s["id"], tag)
                 if tm:

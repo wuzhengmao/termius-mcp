@@ -76,6 +76,8 @@ netstat -ano | grep 9222          # 有监听就正常
   能一起看着同一块屏工作。加入不键入、不读屏：会话级字段从状态文件里取，自己的
   `<前缀>-<tag>` 工作窗口由第一条命令自动建出来。已有自己的空闲 tab 仍然优先；`new_tab=true`
   永不加入，它新开的 tab attach 后自己也会变成共享 tab（`tmux-2`、`tmux-3`…）。
+  直接执行类工具同样走这条路：`run_command` / `run_bash` / `run_script` / `put_file` /
+  `get_file` 在别处没有自己可用的 tab 时也先加入共享 tab，不会在旁边再开一个同名 tab。
   `list_terminal_sessions` 会标 `[shared <标题> members=N]`。共享 tab 还有几条硬规矩：
   `close_tab` 在别的身份还在用时会拒绝；自动收敛绝不关它；带外通道不可用时它**拒绝**
   走屏幕通道（直接报错让你用 `new_tab=true` 单独开），因为往一块多人共用的屏里键入没法
