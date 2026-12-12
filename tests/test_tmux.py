@@ -6,6 +6,9 @@
 import asyncio
 import re
 import shlex
+import shutil
+import subprocess
+import time
 
 import pytest
 
@@ -254,9 +257,11 @@ def test_an_unconfirmed_switch_raises_and_types_no_command(monkeypatch, lockdir)
     with pytest.raises(RuntimeError, match="无法确认"):
         run(server._tmux_control_locked(page, s, tmux_state(), "echo SHOULD_NOT_RUN"))
     assert all("SHOULD_NOT_RUN" not in str(x) for x in page.typed)
-    # 回退通道也只发了 tmux 命令行内容（prefix + ':' + select-pane），不是 shell 命令
+    # 旧控制 pane 切不过去时，懒建立也只走 tmux command mode（prefix + ':' 后的
+    # 裸命令），不是敲进 shell 的 `tmux ...`；SHOULD_NOT_RUN 始终没有发出去。
     sent = "".join(str(x) for x in page.typed)
-    assert "select-pane" in sent and "select-window" not in sent
+    assert "select-pane" in sent and "new-window" in sent
+    assert "tmux " not in sent
 
 
 def test_a_tmux_tab_is_accepted_even_when_the_user_is_on_a_task_pane(monkeypatch,
@@ -310,7 +315,7 @@ def test_without_the_pane_marker_the_cursor_rectangle_decides():
     assert server._tmux_on_control(screen(marker=False, row=5, col=10), tm) is False
 
 
-# ---- pane 规划：顺序、每窗 4 格（含控制 pane）、满窗开新工作窗 ------------------
+# ---- pane 规划：顺序、每窗 4 个任务 pane、满窗开新工作窗 ---------------------
 
 def win(wid, index, name, kind=server.TMUX_WORK_KIND):
     return {"id": wid, "index": str(index), "name": name, "kind": kind}
@@ -350,7 +355,7 @@ def test_new_work_windows_are_numbered_from_two():
 
 
 def test_the_first_task_splits_left_and_right():
-    """# 新契约 D2: n=1 时从第 0 格（控制 pane）往右拆，控制 pane 留在左上。"""
+    """# 新契约 D2: n=1 时从唯一的 pane 往右拆，原 pane 留在左上。"""
     plan = server._tmux_plan_pane([WORK],
                                   [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)])
     assert plan == {"action": "split", "window": "@0", "target": "%0", "dir": "-h"}
@@ -376,7 +381,7 @@ def test_the_third_task_splits_the_left_pane_down():
 
 
 def test_the_four_pane_limit_opens_a_new_work_window_for_the_next_task():
-    """# 新契约 D1/D2: 每窗 4 个 pane 含控制 pane；满窗后开 dsh-<tag>-2。"""
+    """# 新契约 D1/D2: 每窗 4 个任务 pane；满窗后开 dsh-<tag>-2。"""
     panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
         pane("@0", f"%{i}", left=(i - 1) % 2 * 41, top=(i - 1) // 2 * 21)
         for i in range(1, 4)]
@@ -441,13 +446,22 @@ def test_a_control_pane_is_never_reclaimed_even_with_an_ancient_since():
 
 
 def test_reclaim_removes_the_surplus_idle_panes_above_four_per_window():
-    """# 新契约 D5: 每窗上限 4 含控制 pane，多出的空闲任务 pane 从最旧的开始回收。"""
+    """# 新契约 D5: 每窗上限 4 个任务 pane，多出的空闲 pane 从最旧的开始回收。"""
     panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
         pane("@0", f"%{i}", state="idle", since=i) for i in range(1, 7)]
     plan = server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=10 ** 9,
                                      control_window="@0")
     assert plan["panes"] == ["%1", "%2", "%3"]      # 7 格里多出的 3 个
     assert plan["windows"] == []
+
+
+def test_reclaim_never_empties_the_primary_work_window():
+    """主窗 pane 全是 idle 时也要留一格：清空会让 tmux 关窗，唯一窗口时还会杀会话。"""
+    panes = [pane("@0", "%0", state="idle", since=1),
+             pane("@0", "%1", state="idle", since=2)]
+    assert server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=60,
+                                     control_window="@0") == {
+        "panes": ["%0"], "windows": []}
 
 
 def test_a_foreign_pane_is_never_reclaimed():
@@ -459,8 +473,8 @@ def test_a_foreign_pane_is_never_reclaimed():
         "panes": [], "windows": []}
 
 
-def test_a_secondary_window_goes_away_with_its_control_pane():
-    """# 新契约 D5: 第 2+ 工作窗任务 pane 全回收时只关窗口，控制 pane 一起释放。"""
+def test_a_secondary_window_goes_away_when_its_tasks_are_all_idle():
+    """# 新契约 D5: 第 2+ 工作窗任务 pane 全回收时只关窗口。"""
     panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE),
              pane("@2", "%10", state=server.TMUX_CONTROL_STATE),
              pane("@2", "%11", state="idle", since=1)]
@@ -469,8 +483,36 @@ def test_a_secondary_window_goes_away_with_its_control_pane():
     assert plan == {"panes": [], "windows": ["@2"]}
 
 
+def test_cleanup_never_kills_a_pane_a_human_opened(monkeypatch, lockdir):
+    """销毁路径的最后一层：cleanup 只 kill idle；foreign pane 还挡住整窗和会话。"""
+    kills = []
+
+    async def live(p, s, tm):
+        return [WORK, WORK2], [
+            pane("@0", "%0", state="idle"),
+            pane("@2", "%10", state=""),          # 用户手工开的
+            pane("@2", "%11", state="idle"),
+        ]
+
+    async def control(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                      readonly=False):
+        kills.append(script)
+        return {"status": "done", "rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_tmux_live", live)
+    monkeypatch.setattr(server, "_tmux_control", control)
+    rec = run(server._tmux_cleanup(None, {"id": TAB}, tmux_state(),
+                                   kill_session=True))
+    assert rec["foreign"] == ["%10"]
+    assert rec["closed"] == [] and rec["session_killed"] is False
+    assert all("%10" not in x for x in kills)
+    # 主窗只剩空闲 pane 时保留一格锚点，不清空窗口
+    assert all("kill-pane -t %0" not in x for x in kills)
+    assert all("kill-window" not in x or "@2" not in x for x in kills)
+
+
 def test_the_primary_window_is_never_closed_even_when_only_control_remains():
-    """# 新契约 D5: 第 1 工作窗是主控制入口，只剩控制 pane 也保留。"""
+    """# 新契约 D5: 第 1 工作窗是任务池锚点，只剩控制 pane 也保留。"""
     panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)]
     assert server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=0,
                                      control_window="@0") == {
@@ -901,71 +943,81 @@ def test_strip_removes_the_control_pane_marker_and_borders():
     assert server._tmux_strip(lines) == ["out"]
 
 
-def test_configure_marks_pane_zero_control_and_installs_the_pane_marker(monkeypatch):
-    """# 新契约 D1/D3: 配置时标记第 0 格为控制 pane 并安装活动 pane 标记。"""
+def test_configure_marks_pane_zero_idle_and_installs_the_pane_marker(monkeypatch):
+    """# 新契约: 正常路径没有控制 pane；工作窗口第 0 格是普通任务 pane（idle）。"""
     scripts = []
 
     async def fake(p, s, shell, script, timeout):
         scripts.append(script)
         return {"status": "done", "rc": 0,
-                "body": ["KCPREFIX", "prefix C-b", "KCCONTROL|@0|%0|0|0|80|40",
+                "body": ["KCPREFIX", "prefix C-b", "KCCONTROL||",
                          "KCWINDOWS", "@0|1|dsh-tmux-unit|work"]}
 
     monkeypatch.setattr(server, "_tmux_plain_run", fake)
     tm = run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
                                     "cc/" + TAG, True, TAG, False))
-    assert tm["control_name"] == CTRL_NAME
-    assert tm["control_window"] == "@0"
-    assert tm["control_pane"] == CTRL_PANE
-    assert tm["control_index"] == 1
-    assert tm["control_rect"] == [0, 0, 80, 40]
     assert tm["work_name"] == CTRL_NAME
+    assert tm["control_pane"] is None and tm["control_rect"] is None
+    assert tm["control_window"] is None and tm["control_name"] is None
     script = scripts[0]
     assert "status-right" in script and server.TMUX_PANE_MARK in script
     assert "status-interval" in script and "status-right-length" in script
-    assert "@agent_state control" in script
+    # 会话级鼠标模式，不碰 global
+    assert "mouse on" in script
+    assert "@agent_state idle" in script
     assert "@agent_window work" in script
     assert "pane_index" in script
+    # 已有窗口只迁移 control 标记，不会把用户自己的 pane 标成 idle
+    assert 'fresh=0' in script and '$2=="control"' in script
+    assert sh_syntax_ok(script)[0]
 
 
-def test_configure_refuses_to_enter_tmux_without_a_control_pane(monkeypatch):
-    """# 新契约 D1: 找不到第 0 格控制 pane 就不进入 tmux 模式。"""
+def test_configure_adopts_an_existing_dedicated_control_window(monkeypatch):
+    """降级路径留下的独立控制窗（@agent_window=control）在重连时要找回来。"""
     async def fake(p, s, shell, script, timeout):
         return {"status": "done", "rc": 0,
-                "body": ["KCPREFIX", "prefix C-b", "KCNOPANE",
-                         "KCWINDOWS", "@0|1|dsh-tmux-unit|work"]}
+                "body": ["KCPREFIX", "prefix C-b", "KCCONTROL|@7|%9|0|0|80|40",
+                         "KCWINDOWS", "@0|1|dsh-tmux-unit|work",
+                         "@7|2|kcctl-abcdef|control"]}
 
     monkeypatch.setattr(server, "_tmux_plain_run", fake)
-    with pytest.raises(RuntimeError, match="控制 pane"):
-        run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
-                                   "cc/" + TAG, True, TAG, False))
+    tm = run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                                    "cc/" + TAG, True, TAG, False))
+    assert tm["control_name"] == "kcctl-abcdef"
+    assert tm["control_window"] == "@7" and tm["control_pane"] == "%9"
+    assert tm["control_rect"] == [0, 0, 80, 40]
 
 
-def test_a_batch_new_window_marks_pane_zero_control_before_splitting():
-    """# 新契约 D1/D2: 批量分配新窗口时先把第 0 格标成控制 pane，再拆任务 pane。"""
+def test_a_batch_new_window_uses_pane_zero_as_the_task_pane():
+    """# 新契约: 新窗口第 0 格就是任务 pane，不需要先标控制 pane 再 split。"""
     class Req:
         def __init__(self, send):
             self.send = send
 
-    panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
-        pane("@0", f"%{i}", left=(i - 1) % 2 * 41, top=(i - 1) // 2 * 21)
-        for i in range(1, 4)]
+    panes = [pane("@0", f"%{i}", state="busy",
+                  left=(i % 2) * 41, top=(i // 2) * 21) for i in range(4)]
     reqs = [Req("echo one"), Req("echo two")]
     plans = server._tmux_batch_plans([WORK], panes, reqs, 100, "dsh-unit")
     assert plans[0]["plan"] == {"action": "new-window"}
     assert plans[0]["new_name"] == "dsh-unit-2"
     assert plans[0]["new_window"] == "@batch0"
-    assert plans[1]["plan"]["action"] == "split"
-    assert plans[1]["plan"]["target"] == "%batch0"      # 新窗口里的任务 pane
+    assert plans[0]["pane"] == "%batch0"
+    assert plans[1]["plan"] == {"action": "split", "window": "@batch0",
+                                "target": "%batch0", "dir": "-h"}
     script = server._tmux_batch_script(plans, "agent", 100)
-    assert "@agent_state control" in script
-    assert 'split-window -d -h -t "$c0"' in script
+    assert "@agent_state control" not in script
+    assert 'split-window -d -h -t "$c0"' not in script
+    assert "new-window -d" in script
+    assert 'tmux set-option -p -t "$p0" @agent_state busy' in script
+    # 焦点跟随：判定当前 pane 归属后，只在 agent 自己的 pane 上才 select 新格。
+    assert 'show-options -p -t "$kc_cur" @agent_state' in script
+    assert 'select-window -t "$w0"' in script
+    assert 'select-pane -t "$p0"' in script
     assert "dsh-unit-2" in script
 
 
 def test_batch_placeholders_map_to_the_new_shell_variables():
-    """# 新契约 D1: 批量脚本里控制 pane 用 $cN，任务 pane 用 $pN，窗口用 $wN。"""
-    assert server._tmux_batch_expr("%batchc0") == '"$c0"'
+    """# 新契约 D1: 批量脚本里任务 pane 用 $pN，窗口用 $wN。"""
     assert server._tmux_batch_expr("%batch1") == '"$p1"'
     assert server._tmux_batch_expr("@batch2") == '"$w2"'
 
@@ -1306,7 +1358,7 @@ def test_read_terminal_reads_the_active_pane_with_capture_pane(monkeypatch):
     scripts = []
 
     async def fake(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
-                   readonly=False):
+                   readonly=False, retire=True):
         scripts.append(script)
         return {"status": "done", "rc": 0,
                 "body": ["KCHEAD|%3|dsh-tmux-unit", "line one", "line two"]}
@@ -1322,11 +1374,11 @@ def test_read_terminal_reads_the_active_pane_with_capture_pane(monkeypatch):
 def test_send_text_in_tmux_uses_send_keys_without_enter(monkeypatch):
     scripts = []
 
-    async def shell(p, s, tm):
+    async def shell(p, s, tm, pane=None):
         return True, "bash|0", {}
 
     async def fake(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
-                   readonly=False):
+                   readonly=False, retire=True):
         scripts.append(script)
         return {"status": "done", "rc": 0, "body": ["me@box $ hello"]}
 
@@ -1342,7 +1394,7 @@ def test_send_text_in_tmux_uses_send_keys_without_enter(monkeypatch):
 def test_send_key_in_tmux_targets_the_control_pane_without_switching(monkeypatch):
     sent = []
 
-    async def shell(p, s, tm):
+    async def shell(p, s, tm, pane=None):
         return True, "bash|0", {}
 
     async def send_key(p, s, tm, pane, key):
@@ -1357,6 +1409,346 @@ def test_send_key_in_tmux_targets_the_control_pane_without_switching(monkeypatch
     run(server._send_key_tmux_oob(
         None, {"id": TAB, "name": "itest"}, tmux_state(), "enter", None))
     assert sent == [(CTRL_PANE, "enter")]
+
+
+def test_send_text_without_a_control_pane_targets_the_active_agent_pane(monkeypatch):
+    """正常路径没有控制 pane：send_text 落到 client 正在看的任务 pane。"""
+    tm = tmux_state()
+    tm["control_pane"] = None
+    seen = []
+
+    async def control(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                      readonly=False):
+        seen.append(script)
+        if "display-message" in script:
+            return {"status": "done", "rc": 0, "body": ["%3"]}
+        return {"status": "done", "rc": 0, "body": ["me@box $ hello"]}
+
+    async def live(p, s, tm):
+        return [WORK], [pane("@0", "%3", state="idle")]
+
+    async def shell(p, s, tm, target=None):
+        assert target == "%3"
+        return True, "bash|0", {}
+
+    monkeypatch.setattr(server, "_tmux_control", control)
+    monkeypatch.setattr(server, "_tmux_live", live)
+    monkeypatch.setattr(server, "_control_pane_shell", shell)
+    out = run(server._send_text_tmux_oob(
+        None, {"id": TAB, "name": "itest"}, tm, "hello"))
+    assert any("send-keys -t %3 -l -- hello" in s for s in seen)
+    assert "hello" in out
+
+
+def test_send_text_refuses_a_pane_a_human_opened(monkeypatch):
+    """焦点在用户自己的 pane（没有 @agent_state）上时不投递文本。"""
+    tm = tmux_state()
+    tm["control_pane"] = None
+
+    async def control(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                      readonly=False):
+        return {"status": "done", "rc": 0, "body": ["%3"]}
+
+    async def live(p, s, tm):
+        return [WORK], [pane("@0", "%3", state="")]
+
+    monkeypatch.setattr(server, "_tmux_control", control)
+    monkeypatch.setattr(server, "_tmux_live", live)
+    with pytest.raises(RuntimeError, match="用户自己的 pane"):
+        run(server._send_text_tmux_oob(
+            None, {"id": TAB, "name": "itest"}, tm, "hello"))
+
+
+class LazyControlPage:
+    """只支持 tmux command mode 的假屏：prefix + ':' 后面的裸 tmux 命令生效。"""
+
+    def __init__(self):
+        self.windows = {CTRL_NAME: "%0"}
+        self.active = CTRL_NAME
+        self.pane = CTRL_PANE
+        self.typed = []
+        self._prefix = False
+        self._command = False
+        self._buf = ""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def _screen(self):
+        lines = [f"{server.TMUX_STATUS_SENTINEL}>>KC:{self.active}<<"
+                 f">>KCP:{self.pane}<<"]
+        return {"lines": lines, "prompt_line": "me@box $",
+                "before_cursor": "me@box $ ", "cursor_row": 0, "cursor_x": 0,
+                "cols": 80}
+
+    async def call(self, fn, *args):
+        if fn == "read":
+            return self._screen()
+        if fn != "input":
+            raise RuntimeError(f"unexpected bridge call {fn}")
+        data = args[1]
+        self.typed.append(data)
+        if data == "\x02":
+            self._prefix = True
+        elif self._prefix:
+            self._prefix = False
+            if data == ":":
+                self._command = True
+        elif self._command:
+            if data == "\r":
+                self._command = False
+                self._run(self._buf)
+                self._buf = ""
+            else:
+                self._buf += data
+        return True
+
+    def _run(self, buf):
+        for text in buf.split(";"):
+            toks = shlex.split(text)
+            if not toks:
+                continue
+            if toks[0] == "new-window":
+                name = toks[toks.index("-n") + 1]
+                pane = f"%{len(self.windows) + 10}"
+                self.windows[name] = pane
+                self.active, self.pane = name, pane
+            elif toks[0] == "select-window":
+                name = toks[toks.index("-t") + 1]
+                if name in self.windows:
+                    self.active, self.pane = name, self.windows[name]
+            elif toks[0] == "select-pane":
+                target = toks[toks.index("-t") + 1]
+                for name, pane in self.windows.items():
+                    if pane == target:
+                        self.active, self.pane = name, pane
+
+
+def test_a_control_pane_is_created_lazily_without_touching_a_shell(monkeypatch,
+                                                                  lockdir):
+    """没有控制 pane 时，用 tmux command mode 另建一个独立窗口的控制 pane。"""
+    page = LazyControlPage()
+    s = {"id": TAB, "name": "itest"}
+    tm = {"session": "agent", "owner": "cc/" + TAG, "prefix": "C-b",
+          "work_name": CTRL_NAME}
+    data = run(server._tmux_enter_control(page, s, tm))
+    assert tm["control_pane"].startswith("%")
+    assert tm["control_name"].startswith("kcctl-")
+    assert page.active == tm["control_name"]
+    assert server._tmux_on_control(data, tm)
+    sent = "".join(str(x) for x in page.typed)
+    assert f"new-window -d -n {tm['control_name']}" in sent
+    assert "tmux " not in sent          # 全是 command mode 裸命令，没有 shell 命令
+    state = server._read_tmux(TAB)
+    assert state["control_pane"] == tm["control_pane"]
+
+
+def test_apply_control_finds_a_pane_in_the_dedicated_control_window():
+    tm = {"control_pane": None}
+    control_win = win("@7", 2, "kcctl-abcdef", server.TMUX_CONTROL_KIND)
+    panes = [pane("@0", "%1", state="idle"),
+             pane("@7", "%9", state=server.TMUX_CONTROL_STATE, left=0, top=0)]
+    assert server._tmux_apply_control(tm, [WORK, control_win], panes) is True
+    assert tm["control_window"] == "@7"
+    assert tm["control_name"] == "kcctl-abcdef"
+    assert tm["control_pane"] == "%9"
+
+
+def test_apply_control_clears_a_dead_record_and_reports_the_change():
+    tm = tmux_state()
+    assert server._tmux_apply_control(
+        tm, [WORK], [pane("@0", "%1", state="idle")]) is True
+    assert "control_pane" not in tm and "control_rect" not in tm
+    # 已经清空过就不再报告变化，避免每次 live 都写状态文件
+    assert server._tmux_apply_control(
+        tm, [WORK], [pane("@0", "%1", state="idle")]) is False
+
+
+def test_live_demotes_a_legacy_control_pane_that_lives_in_a_work_window(
+        monkeypatch, lockdir):
+    """服务重启后 tab 仍 attach 时不会走 configure：live 查询必须自己完成迁移。"""
+    scripts = []
+
+    async def fake(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                   readonly=False, retire=True):
+        scripts.append(script)
+        if "list-windows" in script:
+            rows = ["@0|1|dsh-unit|work", "KCLIST",
+                    "@0|%0|0|bash|0|control|1||0|0|80|40|"]
+            return {"status": "done", "rc": 0, "body": rows}
+        return {"status": "done", "rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_tmux_control_locked", fake)
+    tm = tmux_state()
+    _windows, panes = run(server._tmux_live_locked(
+        None, {"id": TAB}, tm))
+    assert panes[0]["state"] == "idle"
+    migration = [x for x in scripts if "@agent_state idle" in x]
+    assert migration and "@agent_since" in migration[0]
+    assert "control_pane" not in tm
+
+
+@pytest.fixture
+def real_tmux(tmp_path, monkeypatch):
+    """隔离的 tmux server：TMUX_TMPDIR 指到临时目录，TMUX 从环境里摘掉。"""
+    if shutil.which("tmux") is None:
+        pytest.skip("tmux not installed")
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path))
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+
+    def tmx(*args):
+        return subprocess.run(["tmux", *args], capture_output=True, text=True)
+
+    tmx("new-session", "-d", "-s", "retire", "-n", "work", "--", "sh")
+    try:
+        yield tmx
+    finally:
+        subprocess.run(["tmux", "kill-server"], capture_output=True, text=True)
+
+
+def _fake_oob_runs_locally(monkeypatch):
+    """把带外 exec 换成本机 sh：脚本里的 tmux 落到 real_tmux 的隔离 server。"""
+    async def fake(p, s, tm, script, timeout):
+        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+        return {"status": "done", "rc": r.returncode,
+                "body": (r.stdout + r.stderr).splitlines()}
+
+    monkeypatch.setattr(server, "_tmux_oob_run", fake)
+
+
+def test_a_successful_oob_command_retires_the_control_window_after_the_grace(
+        monkeypatch, lockdir):
+    """回收挂在 _tmux_control_locked 成功走带外之后；过了宽限期就发 kill-window。"""
+    tm = tmux_state()
+    tm["oob_ok_since"] = time.time() - server.TMUX_CONTROL_RETIRE_GRACE - 1
+    s = {"id": TAB, "name": "itest"}
+    scripts = []
+
+    async def ready(p, s, tm):
+        return "local", ""
+
+    async def fake_oob(p, s, tm, script, timeout):
+        scripts.append(script)
+        if "kill-window" in script:
+            return {"status": "done", "rc": 0, "body": ["KCKILLED"]}
+        return {"status": "done", "rc": 0, "body": ["ok"]}
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_oob_run", fake_oob)
+    out = run(server._tmux_control_locked(None, s, tm, "tmux list-windows"))
+    assert out["body"] == ["ok"]                    # 原命令结果不受回收影响
+    retire = next(x for x in scripts if "kill-window" in x)
+    assert "kill-pane" in retire and "-u @agent_window" in retire
+    assert "control_pane" not in tm and "oob_ok_since" not in tm
+
+
+def test_a_degradation_restarts_the_retire_grace(monkeypatch, lockdir):
+    """宽限期内再降级一次：计时清零，从最近一次恢复重新算；控制窗保留。"""
+    tm = tmux_state()
+    tm["oob_ok_since"] = time.time() - 30
+    s = {"id": TAB, "protocol": "local"}
+    calls = []
+
+    async def fake_oob(*args, **kwargs):
+        calls.append(1)
+        return {"status": "done", "rc": 0, "body": ["KCKILLED"]}
+
+    monkeypatch.setattr(server, "_tmux_oob_run", fake_oob)
+    server._tmux_oob_mark(s, tm, False, "exec unavailable", "local")
+    assert "oob_ok_since" not in tm
+    server._tmux_oob_mark(s, tm, True, "", "local")
+    assert time.time() - tm["oob_ok_since"] < 5
+    run(server._tmux_maybe_retire_control(None, s, tm, "local"))
+    assert calls == []                              # 新宽限期还没走完
+    assert tm["control_pane"] == CTRL_PANE
+
+
+def test_retire_leaves_a_busy_control_pane_alone(monkeypatch, lockdir):
+    """控制 pane 前台还在跑程序（或处于 copy-mode）时只推迟回收，不 kill。"""
+    tm = tmux_state()
+    old = time.time() - server.TMUX_CONTROL_RETIRE_GRACE - 1
+    tm["oob_ok_since"] = old
+
+    async def fake_oob(p, s, tm, script, timeout):
+        return {"status": "done", "rc": 0, "body": ["KCSKIP"]}
+
+    monkeypatch.setattr(server, "_tmux_oob_run", fake_oob)
+    run(server._tmux_maybe_retire_control(
+        None, {"id": TAB, "name": "itest"}, tm, "local"))
+    assert tm["control_pane"] == CTRL_PANE
+    assert tm["oob_ok_since"] > old            # 重新等一个宽限期
+
+
+def test_retire_never_touches_a_control_pane_in_a_work_window(
+        real_tmux, monkeypatch, lockdir):
+    """旧状态可能把工作窗第 0 格记成 control；工作窗的标记和 pane 绝不能被动。"""
+    wid = real_tmux("list-windows", "-t", "retire",
+                    "-F", "#{window_id}").stdout.split()[0]
+    pid = real_tmux("list-panes", "-t", wid,
+                    "-F", "#{pane_id}").stdout.split()[0]
+    real_tmux("set-option", "-w", "-t", wid, "@agent_window", "work")
+    real_tmux("set-option", "-p", "-t", pid, "@agent_state", "control")
+    _fake_oob_runs_locally(monkeypatch)
+    tm = {"session": "retire", "control_window": wid, "control_pane": pid,
+          "oob_ok_since": time.time() - server.TMUX_CONTROL_RETIRE_GRACE - 1}
+    run(server._tmux_maybe_retire_control(
+        None, {"id": TAB, "name": "itest"}, tm, "local"))
+    assert pid in real_tmux("list-panes", "-t", wid,
+                            "-F", "#{pane_id}").stdout.split()
+    marker = real_tmux("display-message", "-p", "-t", wid,
+                       "#{@agent_window}").stdout.strip()
+    assert marker == "work"
+    assert tm["control_pane"] == pid
+
+
+def test_retire_kills_the_whole_control_window_when_it_is_alone(
+        real_tmux, monkeypatch, lockdir):
+    created = real_tmux("new-window", "-d", "-t", "retire", "-n", "kcctl-test",
+                        "-P", "-F", "#{window_id}|#{pane_id}",
+                        "--", "sh").stdout.strip()
+    wid, pid = created.split("|")
+    real_tmux("set-option", "-w", "-t", wid, "@agent_window", "control")
+    real_tmux("set-option", "-p", "-t", pid, "@agent_state", "control")
+    _fake_oob_runs_locally(monkeypatch)
+    tm = {"session": "retire", "control_window": wid, "control_pane": pid,
+          "oob_ok_since": time.time() - server.TMUX_CONTROL_RETIRE_GRACE - 1}
+    run(server._tmux_maybe_retire_control(
+        None, {"id": TAB, "name": "itest"}, tm, "local"))
+    windows = real_tmux("list-windows", "-t", "retire",
+                        "-F", "#{window_id}").stdout.split()
+    assert wid not in windows
+    assert "control_pane" not in tm
+    state = server._read_tmux(TAB)
+    assert state is not None and "control_pane" not in state
+
+
+def test_retire_keeps_the_window_when_a_human_pane_lives_there(
+        real_tmux, monkeypatch, lockdir):
+    created = real_tmux("new-window", "-d", "-t", "retire", "-n", "kcctl-test",
+                        "-P", "-F", "#{window_id}|#{pane_id}",
+                        "--", "sh").stdout.strip()
+    wid, pid = created.split("|")
+    real_tmux("set-option", "-w", "-t", wid, "@agent_window", "control")
+    real_tmux("set-option", "-p", "-t", pid, "@agent_state", "control")
+    user = real_tmux("split-window", "-d", "-t", pid, "-P",
+                     "-F", "#{pane_id}", "--", "sh").stdout.strip()
+    _fake_oob_runs_locally(monkeypatch)
+    tm = {"session": "retire", "control_window": wid, "control_pane": pid,
+          "oob_ok_since": time.time() - server.TMUX_CONTROL_RETIRE_GRACE - 1}
+    run(server._tmux_maybe_retire_control(
+        None, {"id": TAB, "name": "itest"}, tm, "local"))
+    windows = real_tmux("list-windows", "-t", "retire",
+                        "-F", "#{window_id}").stdout.split()
+    assert wid in windows                            # 用户 pane 还在，窗口保留
+    panes = real_tmux("list-panes", "-t", wid, "-F", "#{pane_id}").stdout.split()
+    assert pid not in panes and user in panes
+    marker = real_tmux("show-options", "-w", "-t", wid, "@agent_window")
+    assert marker.stdout.strip() == ""               # 不再被认成控制窗
+    assert "control_pane" not in tm
 
 
 def test_degraded_output_names_the_fallback_and_reason():
