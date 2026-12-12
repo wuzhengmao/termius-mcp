@@ -45,7 +45,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -827,7 +827,8 @@ def _opened_client(opened: dict | None) -> str | None:
 
 def _owns_tab(s: dict, tag: str | None = None,
               client: str | None = None) -> bool:
-    """True only for a tab opened under this exact (client, session_tag).
+    """True only for a tab opened under this exact (client, session_tag), or one this
+    exact identity has joined through the shared tmux record.
 
     `client` defaults to this process's stable prefix. The process token is not
     consulted: a restarted process with the same client prefix and tag still recognises
@@ -837,13 +838,21 @@ def _owns_tab(s: dict, tag: str | None = None,
         return False
     if client is None:
         client = _client_prefix()
+    if _shared_member(_read_shared(s["id"]), client, tag):
+        return True
     opened = _read_opened(s["id"])
     return (_opened_tag(opened) == tag and opened is not None
             and _opened_client(opened) == client)
 
 
 def _is_user_tab(s: dict) -> bool:
-    """No .opened record at all: a tab a human opened. Never reused or closed by us."""
+    """No .opened record at all: a tab a human opened. Never reused or closed by us.
+
+    A shared tab joined by another identity has no .opened record either, but it is
+    ours to use (the .shared member list says so), so it must not be reported as the
+    user's tab."""
+    if _read_shared(s["id"]) is not None:
+        return False
     return _read_opened(s["id"]) is None
 
 
@@ -1022,7 +1031,7 @@ def _forget_tab(tab_id: str) -> None:
     """Remove the per-tab state files after a successful close, so a later connect_host
     cannot reuse a dead tab or inherit its claim/shell/dirty state."""
     for path in (_opened_path(tab_id), _claim_path(tab_id), _dirty_path(tab_id),
-                 _shell_path(tab_id), _tmux_path(tab_id)):
+                 _shell_path(tab_id), _tmux_path(tab_id), _shared_path(tab_id)):
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
     with contextlib.suppress(OSError):
@@ -1142,6 +1151,76 @@ async def _rename_tab(p: Page, s: dict, title: str) -> None:
     the bridge resolves from the terminal id) and remember it in the ownership record."""
     await p.call("renameTab", s["id"], title)
     _write_opened_title(s["id"], title)
+
+
+# ---------- shared titles ----------------------------------------------------
+# 共享 tab 的标题不再编码身份，而是编码“这块屏属于谁”：本地是 tmux，远程按主机地址
+# 区分。身份（client/tag）改为写在 .shared 的 members 里，标题因此可以被多个客户端
+# 共同认领。40 的长度上限来自终端 tab 栏：更长的标题会被 Termius 截断，匹配就失效。
+SHARED_TITLE_MAX = 40
+
+
+def _scope_is_local(scope) -> bool:
+    """Whether a scope describes this machine.
+
+    Internal callers pass `{"scope": "local"}` or `{"scope": "host", ...}`; a raw
+    `_resolve_ref` target has no `scope` key but does carry host fields, and the
+    literal string "local" is accepted too. Everything else is a host.
+    """
+    if isinstance(scope, dict):
+        kind = scope.get("scope")
+        if kind:
+            return kind == "local"
+        return not any(scope.get(k) for k in
+                       ("host_local_id", "local_id", "address", "label"))
+    return not scope or str(scope).strip().lower() == "local"
+
+
+def _shared_scope_title(scope) -> str:
+    """`tmux` for the local machine, `tmux-<slug>` for a host.
+
+    The slug rule is the one `_base_tab_title` uses for host titles, address first:
+    a label can be renamed or shared by two hosts, an address identifies the machine.
+    """
+    if _scope_is_local(scope):
+        return "tmux"
+    if isinstance(scope, dict):
+        host = str(scope.get("address") or scope.get("label") or "")
+    else:
+        host = str(scope)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", host).strip("-")
+    slug = slug[:SHARED_TITLE_MAX - len("tmux-")].rstrip("-")
+    return f"tmux-{slug}"[:SHARED_TITLE_MAX] if slug else "tmux"
+
+
+def _shared_title_matches(title: str, base: str) -> bool:
+    """`base`, or `base-2` / `base-3` ... -- the same suffix rule as `_tab_title_matches`.
+
+    A prefix or fuzzy match is not enough: `tmux-other` or `tmuxweb` is another tab,
+    and `tmux-1` is not a suffix this server ever hands out.
+    """
+    if title == base:
+        return True
+    return re.fullmatch(re.escape(base) + r"-([2-9]|[1-9][0-9]+)", title) is not None
+
+
+def _shared_title_rank(title: str, base: str) -> int:
+    """1 for base, N for base-N. Used to pick the lowest-numbered candidate."""
+    if title == base:
+        return 1
+    m = re.fullmatch(re.escape(base) + r"-([2-9]|[1-9][0-9]+)", title)
+    return int(m.group(1)) if m else 10 ** 9
+
+
+async def _next_shared_title(p: Page, base: str) -> str:
+    """The first shared title no live tab is showing. Stale records are ignored: the
+    title is a property of a tab that exists right now."""
+    titles = {_tab_title(s) for s in await p.call("sessions")}
+    title, n = base, 2
+    while title in titles:
+        title = f"{base}-{n}"
+        n += 1
+    return title[:90]
 
 
 # ---------- dirty tabs ------------------------------------------------------
@@ -1313,7 +1392,7 @@ async def _close_tab_now(p: Page, s: dict, tag: str | None = None,
             reason = _dirty_reason(s["id"])
             if reason:
                 raise RuntimeError(f"blocked: {reason}")
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm:
                 try:
                     busy = await _tmux_busy_panes(p, s, tm, locked=True)
@@ -1324,7 +1403,7 @@ async def _close_tab_now(p: Page, s: dict, tag: str | None = None,
                                        + ", ".join(x["id"] for x in busy))
             elif not _at_prompt(await p.call("read", s["id"])):
                 raise RuntimeError("a command is running in it (not at a shell prompt)")
-        tm = _read_tmux(s["id"])
+        tm = _read_tmux(s["id"], tag)
         if tm:
             # 关闭前收敛：空闲 pane 清掉；还有任务在跑就保留会话（不杀 busy）。
             with contextlib.suppress(Exception):
@@ -1372,6 +1451,10 @@ async def _converge_extra_tabs(p: Page, sessions: list[dict], tag: str,
     for s in sessions:
         if s["id"] in keep or not _owns_tab(s, tag):
             continue
+        if _read_shared(s["id"]) is not None:
+            # 共享 tab 是别的身份也要用的屏，自动收敛绝不能把它关掉。
+            kept.append(f"{s['name']} ({s['id'][:8]}): shared tab")
+            continue
         if not s.get("connected"):
             kept.append(f"{s['name']} ({s['id'][:8]}): not connected")
             continue
@@ -1398,22 +1481,29 @@ def _convergence_note(adopted: list[dict], closed: list[dict],
 
 
 def _require_claim(s: dict, tag: str | None = None) -> None:
-    """Refuse input unless this tag holds the tab; refresh the idle timer."""
+    """Refuse input unless this tag holds the tab; refresh the idle timer.
+
+    A shared-tab member is allowed to take over another identity's claim (E1); a
+    non-shared tab still refuses exactly as before."""
     with _claims_mutex():
         c = _read_claim(s["id"])
-        if not _mine(c, tag):
+        if not _mine(c, tag) and not _is_shared_member(s, tag):
             who = f"claimed by {_describe(c)}" if c else "not claimed"
             raise RuntimeError(f"session {s['name']} is {who}; nothing was sent. "
                                "Call claim_terminal first"
                                + (" or wait for it to be released." if c else "."))
-        _write_claim(s["id"], c["since"], tag)
+        _write_claim(s["id"], c["since"] if c else None, tag)
 
 
 def _touch_claim(s: dict, tag: str | None = None) -> None:
+    """Refresh the idle timer for a claim this identity holds.
+
+    A shared-tab member also refreshes (or takes over) a claim another identity left
+    behind: membership means this identity may hold the tab (E1)."""
     with _claims_mutex():
         c = _read_claim(s["id"])
-        if _mine(c, tag):
-            _write_claim(s["id"], c["since"], tag)
+        if _mine(c, tag) or _is_shared_member(s, tag):
+            _write_claim(s["id"], c["since"] if c else None, tag)
 
 
 # A per-tab marker is named after a Termius tab id (a uuid); claims.mutex and
@@ -1440,7 +1530,8 @@ def _sweep_markers(sessions: list[dict], partial: bool = False,
     try:
         live = {s["id"] for s in sessions}
         stale = [f for f in LOCK_DIR.iterdir()
-                 if f.suffix in (".opened", ".claim", ".lock", ".dirty", ".shell", ".tmux")
+                 if f.suffix in (".opened", ".claim", ".lock", ".dirty", ".shell",
+                                 ".tmux", ".shared")
                  and TAB_STEM.match(f.stem) and f.stem not in live]
     except OSError:
         return
@@ -1613,7 +1704,7 @@ def _reuse_tab(sessions: list[dict], target: dict, label: str,
         or f"#{target.get('local_id')}"
     tabs = [s for s in sessions
             if s["connected"] and _session_is_for(s, target, want)
-            and _owns_tab(s, tag)]
+            and _owns_tab(s, tag) and _read_shared(s["id"]) is None]
     if not tabs:
         return None, False
     with _claims_mutex():
@@ -1659,10 +1750,14 @@ def _session_is_for(s: dict, target: dict, want: str) -> bool:
 
 
 def _claim_for_run(s: dict, tag: str, claim: bool = True) -> bool | None:
-    """Claim the tab for this tag; None when another live tag holds it."""
+    """Claim the tab for this tag; None when another live tag holds it.
+
+    A shared tab is co-owned by its members, so a member may take the claim from
+    another identity: whoever runs last becomes the holder. Non-shared tabs keep the
+    old refusal."""
     with _claims_mutex():
         c = _read_claim(s["id"])
-        if c and not _mine(c, tag):
+        if c and not _mine(c, tag) and not _is_shared_member(s, tag):
             return None
         held = bool(c)
         if claim:
@@ -1683,7 +1778,7 @@ async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str 
     want = (label or "").strip().lower()
     own = [s for s in sessions
            if s.get("connected") and _session_is_for(s, target, want)
-           and _owns_tab(s, tag)]
+           and _owns_tab(s, tag) and _read_shared(s["id"]) is None]
     if not own:
         return None, False
     with _claims_mutex():
@@ -1697,7 +1792,7 @@ async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str 
             data = await p.call("read", s["id"])
         except Exception:
             continue
-        if _tab_accepts_input(s, data):
+        if _tab_accepts_input(s, data, tag):
             claimed = _claim_for_run(s, tag, claim)
             if claimed is not None:
                 return s, claimed
@@ -1714,7 +1809,7 @@ async def _pick_own_tab(p: Page, sessions: list[dict], target: dict, label: str 
             data = await p.call("read", s["id"])
         except Exception:
             break
-        if _tab_accepts_input(s, data):
+        if _tab_accepts_input(s, data, tag):
             claimed = _claim_for_run(s, tag, claim)
             if claimed is not None:
                 return s, claimed
@@ -1898,7 +1993,7 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                     reuse, new_claim = _reuse_tab(existing, target, res["label"],
                                                   claim=not dry_run, tag=tag)
                 if reuse:
-                    tm_state = _read_tmux(reuse["id"])
+                    tm_state = _read_tmux(reuse["id"], tag)
                     return {"kind": "dry-reuse" if dry_run else "reused", "s": reuse,
                             "label": res["label"], "new_claim": new_claim,
                             "tmux": ({"enabled": True, "version": tm_state.get("version"),
@@ -1907,6 +2002,21 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                                      {"enabled": _tmux_enabled(), "version": None,
                                       "state": None,
                                       "note": "复用的 tab 不重复探测 tmux"})}
+                # 没有本 tag 的普通 tab 可复用时，才轮到共享 tab：加入它同样不打开
+                # 新 tab、不重新 connectHost。dry_run 不加入，因为它承诺没有任何
+                # 状态写入。
+                if tag and not dry_run:
+                    scope = _host_scope(target, res["label"])
+                    joined, new_claim = await _join_shared_tab(
+                        p, existing, scope, target, res["label"], tag)
+                    if joined is not None:
+                        tm_state = _read_tmux(joined["id"], tag)
+                        return {"kind": "reused", "s": joined,
+                                "label": res["label"], "new_claim": new_claim,
+                                "tmux": {"enabled": True,
+                                         "version": (tm_state or {}).get("version"),
+                                         "state": tm_state,
+                                         "note": "已加入共享 tmux tab"}}
             if dry_run:
                 return {"kind": "dry-open", "label": res["label"], "address": res["address"]}
             res = await p.call("connectHost", host, False)
@@ -1989,7 +2099,8 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             # tmux 探测/attach 放在普通探测之后：先拿到主机事实，再切换承载方式。
             # probe=false 的 connect_host 明确要求不键入任何东西，此时不自动探测。
             if tmux:
-                tmux_info = await _tmux_after_connect(p, s, tag, temp=temp)
+                tmux_info = await _tmux_after_connect(
+                    p, s, tag, temp=temp, scope=_host_scope(target, res["label"]))
         else:
             trouble = await _connect_trouble(p, s)
     return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
@@ -2082,7 +2193,8 @@ async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
         return None
     with _claims_mutex():
         claims = {s["id"]: _read_claim(s["id"]) for s in own}
-    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]], tag)]
+    usable = [s for s in own if claims[s["id"]] is None or _mine(claims[s["id"]], tag)
+              or _is_shared_member(s, tag)]
     if not usable:
         return None
     usable.sort(key=lambda s: (s["id"] != prefer,
@@ -2094,7 +2206,7 @@ async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
                 continue
             if _claim_for_run(s, tag, claim=False) is None:
                 continue
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm is not None:
                 attached = await _tmux_tab_attached_oob(p, s, tm)
                 if attached is False:
@@ -2108,7 +2220,7 @@ async def _pick_idle_own(p: Page, sessions: list[dict], wait: float, tag: str,
                 data = await p.call("read", s["id"])
             except Exception:
                 continue
-            if not _tab_accepts_input(s, data):
+            if not _tab_accepts_input(s, data, tag):
                 continue
             if _claim_for_run(s, tag, True) is None:
                 continue
@@ -2299,14 +2411,23 @@ async def open_local_tab(new_tab: bool = False,
             ordinal = sum(1 for s in sessions if _owns_tab(s, tag)) + 1
             s = None
             tmux_info = None
+            shared_scope = {"scope": "local", "host_local_id": None,
+                            "address": None, "label": None}
             if not new_tab:
                 s = await _idle_own_local_tab(
                     p, sessions, REUSED_PROMPT_WAIT, tag,
                     prefer=primary["id"] if primary is not None else None)
+                if s is None:
+                    # 自己的空闲 tab 都没有时，加入已有的本地共享 tab；加入成功就
+                    # 不再 openLocalTab。
+                    s, _new_claim = await _join_shared_tab(
+                        p, sessions, shared_scope, None, None, tag,
+                        skip_members=True)
             if s is not None:
                 _touch_claim(s, tag)
                 opened = _read_opened(s["id"]) or {}
-                if not opened.get("title") and \
+                shared = _read_shared(s["id"])
+                if not shared and not opened.get("title") and \
                         (s.get("name") or "").startswith("Local Terminal"):
                     title = await _next_tab_title(p, tag=tag)
                     try:
@@ -2316,12 +2437,15 @@ async def open_local_tab(new_tab: bool = False,
                     else:
                         s["name"] = title
                 with contextlib.suppress(Exception):
-                    await _ensure_shell(p, s)
-                state = _read_tmux(s["id"])
+                    if not shared:
+                        # 共享 tab 已经 attach 在 tmux 里：缺 .shell 缓存时探测会
+                        # 把命令敲进当前 pane，而加入共享 tab 本身不允许键入。
+                        await _ensure_shell(p, s)
+                state = _read_tmux(s["id"], tag)
                 if state:
                     with contextlib.suppress(Exception):
                         await _tmux_oob_ready(p, s, state)
-                        state = _read_tmux(s["id"]) or state
+                        state = _read_tmux(s["id"], tag) or state
                     tmux_info = {"enabled": True, "version": state.get("version"),
                                  "state": state, "note": "已在 tmux 模式"}
                 else:
@@ -2371,7 +2495,7 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
         opened.append(s)
     async with Page() as p:
         live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
-        if _read_tmux(live["id"]):
+        if _read_tmux(live["id"], tag):
             # tmux 模式：锁只在控制 pane 键入命令的那一小段持有，任务 pane 之间可并行。
             _require_claim(live, tag)
             out = await _tmux_exec(p, live, command, timeout, sudo=sudo, tag=tag)
@@ -2693,7 +2817,7 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                     tid = s["id"]
             else:
                 s = await _resolve(p, tid[:8] if tid else session, strict=True, tag=tag)
-            if tmux and _read_tmux(s["id"]):
+            if tmux and _read_tmux(s["id"], tag):
                 _require_claim(s, tag)
                 yield p, s
                 _touch_claim(s, tag)
@@ -3342,7 +3466,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     async with _tag_lock(tag):
         async with _target(host, session, timeout, keep, tag=tag, temp=not tag,
                            create_local=True, ready=True, tmux=True) as (p, s):
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm:
                 # tmux 模式：上传成临时文件再执行，绝不用 send-keys 拼多行脚本。
                 out = await _tmux_run_script(p, s, tm, text, args, interpreter,
@@ -3455,6 +3579,10 @@ async def list_terminal_sessions(session_tag: str | None = None) -> str:
         if c:
             cols.append("claimed by THIS session" if _mine(c, tag)
                         else f"claimed by {_describe(c)}")
+        shared = _read_shared(s["id"])
+        if shared:
+            title = shared.get("title") or _shared_scope_title(shared)
+            cols.append(f"[shared {title} members={len(_shared_members(shared))}]")
         rows.append("\t".join(cols))
     if not tag:
         rows.append("未传 session_tag，无法识别 agent tab；这里只列出用户手动打开的 tab。")
@@ -3542,6 +3670,18 @@ async def close_tab(session: str, session_tag: str | None = None) -> str:
             if not _owns_tab(s, tag):
                 raise RuntimeError(f"tab {s['name']} ({s['id'][:8]}) was not opened by this session "
                                    f"(session_tag {tag!r}); refusing to close it")
+            shared = _read_shared(s["id"])
+            if shared:
+                me = (_client_prefix(), tag)
+                others = [m for m in _shared_members(shared)
+                          if (m.get("client"), m.get("tag")) != me]
+                if others:
+                    who = ", ".join(
+                        f"{m.get('client')}/{m.get('tag')}" for m in others)
+                    raise RuntimeError(
+                        f"tab {s['name']} ({s['id'][:8]}) 是共享 tmux tab，"
+                        f"还有其它身份在使用（{who}）；拒绝关闭。"
+                        "等这些身份都离开后再关，或让它们自己关闭。")
             await _close_tab_now(p, s, tag)
             # Re-derive even when this was not the primary: the primary may have been
             # closed by hand and a legacy state may never have carried the flag at all.
@@ -3717,7 +3857,7 @@ async def read_terminal(session: str | None = None, lines: int = 40,
     async with Page() as p:
         s = await _resolve(p, session, tag=tag)
         warn = _window_warning(p)
-        tm = _read_tmux(s["id"])
+        tm = _read_tmux(s["id"], tag)
         if tm is not None:
             try:
                 # A read must never re-attach (that types). capture-pane works even
@@ -3824,7 +3964,7 @@ async def send_text(text: str, session: str | None = None,
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, strict=True, tag=tag)
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm:
                 tm = await _tmux_ensure_attached(p, s, tm)
                 kind, _why = await _tmux_oob_ready(p, s, tm)
@@ -3954,7 +4094,7 @@ async def send_key(key: str, session: str | None = None,
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, strict=True, tag=tag)
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm:
                 tm = await _tmux_ensure_attached(p, s, tm)
                 _require_claim(s, tag)
@@ -4690,7 +4830,12 @@ async def _send_escape_key(p: Page, s: dict, key: str) -> bool:
 
 async def _close_if_ours(p: Page, s: dict, tag: str | None) -> bool:
     """Close a stuck tab this identity opened. A user's tab is never closed. The tab
-    lock is already held by the caller, so this closes without taking a second one."""
+    lock is already held by the caller, so this closes without taking a second one.
+
+    A shared tab is never closed here either: other identities may be using the same
+    screen, so a pager escape that fails leaves it blocked instead."""
+    if _read_shared(s["id"]) is not None:
+        return False
     opened = _read_opened(s["id"])
     if opened is None:
         return False                       # a human opened it: never close it
@@ -4723,8 +4868,11 @@ async def _escape_stuck(p: Page, s: dict, tag: str | None,
     last = last[-PAGER_SCREEN_TAIL:]
     if await _close_if_ours(p, s, tag):
         return {"ok": False, "key": None, "closed": True, "last": last}
-    _mark_dirty(s["id"], "the tab did not come back to a prompt after q and ctrl-c",
-                pager=True)
+    reason = ("共享 tmux tab 仍可能被其它身份使用，卡死自救不会自动关闭它；"
+              "请在 Termius 里手动退出或处理"
+              if _read_shared(s["id"]) is not None
+              else "the tab did not come back to a prompt after q and ctrl-c")
+    _mark_dirty(s["id"], reason, pager=True)
     return {"ok": False, "key": None, "closed": False, "last": last}
 
 
@@ -5325,7 +5473,16 @@ def _tmux_path(tab_id: str) -> Path:
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".tmux")
 
 
-def _read_tmux(tab_id: str) -> dict | None:
+# 会话级字段跟着 tab 走；其余字段属于某个客户端身份，存在 `work` 分节里。多个客户端
+# 共用同一个 tmux tab 时，各自的工作窗口名 / 控制 pane 记录因此不会互相覆盖。
+TMUX_SESSION_KEYS = ("session", "prefix", "version", "wsl", "shell_kind", "oob", "at")
+
+
+def _read_tmux_raw(tab_id: str) -> dict | None:
+    """The raw state file, validated only by carrying a session name.
+
+    Both layouts pass: the old flat file and the sectioned one. The caller decides
+    which identity's fields it may see."""
     try:
         info = json.loads(_tmux_path(tab_id).read_text())
     except (FileNotFoundError, ValueError):
@@ -5335,13 +5492,203 @@ def _read_tmux(tab_id: str) -> dict | None:
     return info
 
 
+def _tmux_merge(info: dict, section: dict) -> dict:
+    """会话级字段 + 一个身份分节，形状与旧版扁平状态一致。"""
+    out = {k: v for k, v in info.items() if k in TMUX_SESSION_KEYS}
+    out.update(section)
+    return out
+
+
+def _read_tmux(tab_id: str, tag: str | None = None) -> dict | None:
+    """One identity's view of a tab's tmux state, or None when there is no state.
+
+    With `tag`: session-level fields plus that identity's `work` section. Without:
+    this process's temporary section first, then the only section if there is just one.
+    A multi-section state without a tag is ambiguous, so it answers None rather than
+    letting an unrelated identity read (and later overwrite) someone else's record.
+    A legacy flat file is returned as-is, and with a tag only when it names this exact
+    identity. Callers that work on behalf of a tag must pass it; tagless reads remain
+    for temporary tabs and old call sites.
+    """
+    info = _read_tmux_raw(tab_id)
+    if info is None:
+        return None
+    work = info.get("work")
+    if not isinstance(work, dict):
+        # 老格式：没有 work 分节，整份就是一个身份的状态。
+        if not tag:
+            return info
+        owner = _tmux_owner(tag, False)
+        if info.get("owner") == owner and info.get("tag") == tag \
+                and not info.get("temp"):
+            return info
+        return None
+    if tag:
+        section = work.get(_tmux_owner(tag, False))
+        return _tmux_merge(info, section) if isinstance(section, dict) else None
+    section = work.get(_tmux_owner(None, True))
+    if isinstance(section, dict):
+        return _tmux_merge(info, section)
+    if len(work) == 1:
+        only = next(iter(work.values()))
+        if isinstance(only, dict):
+            return _tmux_merge(info, only)
+    return None
+
+
+def _read_tmux_any(tab_id: str) -> dict | None:
+    """Any one identity's view. Used when joining a shared tab: the session-level
+    fields are common, and the section that happens to be there only supplies them."""
+    info = _read_tmux_raw(tab_id)
+    if info is None:
+        return None
+    work = info.get("work")
+    if isinstance(work, dict) and work:
+        section = next((x for x in work.values() if isinstance(x, dict)), None)
+        return _tmux_merge(info, section) if section is not None else None
+    return info
+
+
 def _write_tmux(tab_id: str, info: dict) -> None:
+    """Persist one identity's view without dropping the other sections.
+
+    The read-modify-write runs under the claims mutex because every MCP process may
+    join the same shared tab; a plain overwrite would silently erase the other
+    identities' work-window and control-pane records. `info` without an owner keeps
+    the old flat format, which old callers and old tests still produce.
+    """
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _write_json(_tmux_path(tab_id), info, ".ttmp")
+    owner = info.get("owner")
+    with _claims_mutex():
+        if not owner:
+            _write_json(_tmux_path(tab_id), info, ".ttmp")
+            return
+        raw = _read_tmux_raw(tab_id) or {}
+        work = raw.get("work")
+        if not isinstance(work, dict):
+            # 老扁平文件里的身份字段属于它自己记录的 owner；迁移成一个分节，
+            # 否则这次写入会把那份记录丢掉。
+            work = {}
+            old_owner = raw.get("owner")
+            if old_owner:
+                work[old_owner] = {
+                    k: v for k, v in raw.items()
+                    if k not in TMUX_SESSION_KEYS and k != "work"}
+        session = {k: v for k, v in raw.items() if k in TMUX_SESSION_KEYS}
+        session.update({k: info[k] for k in TMUX_SESSION_KEYS if k in info})
+        work[owner] = {k: v for k, v in info.items()
+                       if k not in TMUX_SESSION_KEYS and k != "work"}
+        payload = dict(session)
+        payload["work"] = work
+        _write_json(_tmux_path(tab_id), payload, ".ttmp")
 
 
 def _clear_tmux(tab_id: str) -> None:
     _tmux_path(tab_id).unlink(missing_ok=True)
+
+
+# ---------- shared tmux tabs -------------------------------------------------
+# 一个 tab 只能有一个可见标题，所以共享靠标题 + 记录：<tab_id>.shared 记着它属于
+# 哪个 scope（本地 / 某台主机）以及哪些 (client, tag) 已经加入。记录与 .tmux 分开，
+# 状态文件仍只有一个；members 是“谁可以复用这个 tab”的唯一凭据。
+
+def _shared_path(tab_id: str) -> Path:
+    """Path of the shared-record file for one tab id."""
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".shared")
+
+
+def _read_shared(tab_id: str) -> dict | None:
+    """The tab's shared record, or None when it is not a shared tab."""
+    try:
+        rec = json.loads(_shared_path(tab_id).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _shared_members(rec: dict | None) -> list[dict]:
+    """The record's member entries, ignoring malformed ones."""
+    if not isinstance(rec, dict):
+        return []
+    return [m for m in rec.get("members") or [] if isinstance(m, dict)]
+
+
+def _shared_member(rec: dict | None, client: str, tag: str) -> bool:
+    """Whether this exact (client, tag) is on the member list."""
+    return any(m.get("client") == client and m.get("tag") == tag
+               for m in _shared_members(rec))
+
+
+def _is_shared_tab(tab_id: str) -> bool:
+    """Whether the tab carries a shared record (title plus member list)."""
+    return _read_shared(tab_id) is not None
+
+
+def _is_shared_member(s: dict, tag: str | None,
+                      client: str | None = None) -> bool:
+    """Whether this exact (client, tag) is on the tab's shared membership list."""
+    if not tag:
+        return False
+    if client is None:
+        client = _client_prefix()
+    return _shared_member(_read_shared(s["id"]), client, tag)
+
+
+def _scope_fields(scope) -> dict:
+    """The four fields stored in .shared, from either internal or target shape."""
+    local = _scope_is_local(scope)
+    if not isinstance(scope, dict):
+        return {"scope": "local" if local else "host",
+                "host_local_id": None,
+                "address": None if local else str(scope), "label": None}
+    return {"scope": "local" if local else "host",
+            "host_local_id": (scope.get("host_local_id")
+                              if scope.get("host_local_id") is not None
+                              else scope.get("local_id")),
+            "address": scope.get("address"), "label": scope.get("label")}
+
+
+def _shared_join(tab_id: str, tag: str, scope, title: str,
+                 client: str | None = None) -> dict | None:
+    """Add this identity to the shared record, creating it when the title was the only
+    evidence (a Termius reconnect drops per-tab files). The read-modify-write is under
+    the claims mutex so two identities joining at once cannot lose each other."""
+    if client is None:
+        client = _client_prefix()
+    fields = _scope_fields(scope)
+    now = time.time()
+    with _claims_mutex():
+        rec = _read_shared(tab_id)
+        if rec is None:
+            rec = {**fields, "title": title, "members": [], "created": now,
+                   "token": OWNER["token"]}
+        else:
+            # 已有记录的标题是 renameTab 成功时写下的权威值；会话列表的标题可能
+            # 比改名慢一拍，不能拿它把记录改回去。
+            rec.setdefault("title", title)
+        rec.update(fields)
+        rec["members"] = [m for m in _shared_members(rec)
+                          if not (m.get("client") == client and m.get("tag") == tag)]
+        rec["members"].append({"client": client, "tag": tag, "at": now})
+        _write_json(_shared_path(tab_id), rec, ".shtmp")
+    return rec
+
+
+def _shared_leave(tab_id: str, tag: str, client: str | None = None) -> None:
+    """Drop this identity from the members; remove the file once nobody is left."""
+    if client is None:
+        client = _client_prefix()
+    with _claims_mutex():
+        rec = _read_shared(tab_id)
+        if rec is None:
+            return
+        rest = [m for m in _shared_members(rec)
+                if not (m.get("client") == client and m.get("tag") == tag)]
+        if not rest:
+            _shared_path(tab_id).unlink(missing_ok=True)
+            return
+        rec["members"] = rest
+        _write_json(_shared_path(tab_id), rec, ".shtmp")
 
 
 def _tmux_key_bytes(name: str) -> bytes | None:
@@ -5895,10 +6242,10 @@ def _tmux_strip(lines: list[str]) -> list[str]:
     return out
 
 
-def _tab_accepts_input(s: dict, data: dict) -> bool:
+def _tab_accepts_input(s: dict, data: dict, tag: str | None = None) -> bool:
     """这个 tab 现在能不能接新命令。tmux 模式下状态栏标记在就说明 attach 正常：
     agent 会先切回控制 pane，所以用户此刻把焦点放在哪个任务 pane 都不影响（坑 A）。"""
-    if _read_tmux(s["id"]):
+    if _read_tmux(s["id"], tag):
         return bool(_tmux_status_line(data))
     return _at_prompt(data)
 
@@ -6315,9 +6662,27 @@ async def _tmux_attach(p: Page, s: dict, shell: dict, tm: dict) -> bool:
     return False
 
 
+def _scope_for_session(s: dict) -> dict:
+    """The sharing scope a tab belongs to when no connect target was passed.
+
+    A local tab shares one screen for the whole machine; an SSH tab shares the screen
+    of that saved host. This fallback is for paths that only have the session record
+    (`_open_tagged_local`, `install_tmux`); `_connect_tab` passes the resolved target.
+    """
+    if (s.get("protocol") or "").strip().lower() == "local":
+        return {"scope": "local", "host_local_id": None,
+                "address": None, "label": None}
+    return {"scope": "host", "host_local_id": s.get("host_local_id"),
+            "address": s.get("address"), "label": s.get("name")}
+
+
 async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
-                           temp: bool) -> dict:
-    """探测 tmux → 建/复用会话 → attach。失败时不静默：返回 error 供上层说明。"""
+                           temp: bool, scope: dict | None = None) -> dict:
+    """探测 tmux → 建/复用会话 → attach。失败时不静默：返回 error 供上层说明。
+
+    attach 成功、带外通道可用、且不是临时 tab 时，tab 在这里成为共享 tab：改名为
+    tmux / tmux-<slug> 并写 .shared。改名失败只放弃共享（没有共享标题就无法被别的
+    身份按标题发现），不影响已经成功的 attach。临时 tab 永远不共享。"""
     shell = await _ensure_shell(p, s)
     out = await _tmux_plain_run(p, s, shell, _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
     info = _tmux_parse_probe(out["body"])
@@ -6362,21 +6727,52 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
     _write_tmux(s["id"], tm)
     # Establish the out-of-band channel now, so the first command never pays for it
     # and the connect note can say whether orchestration will use the screen or not.
+    kind, _why = None, ""
     with contextlib.suppress(Exception):
-        await _tmux_oob_ready(p, s, tm)
+        kind, _why = await _tmux_oob_ready(p, s, tm)
+    if not temp and tag and kind and _tmux_enabled():
+        # 只有带外通道可用时才共享：屏幕通道会往共用的 tab 里键入，多个身份根本没法
+        # 安全地轮流使用同一块屏。改名失败则不写 .shared，别的身份无从发现它。
+        # 共享这一步整体 best-effort：attach 已经成功，不能因为写记录失败而报错。
+        with contextlib.suppress(Exception):
+            scope = scope or _scope_for_session(s)
+            base = _shared_scope_title(scope)
+            current = _tab_title(s)
+            title = current if _shared_title_matches(current, base) \
+                else await _next_shared_title(p, base)
+            renamed = title == current
+            if not renamed:
+                try:
+                    await _rename_tab(p, s, title)
+                except Exception:
+                    renamed = False
+                else:
+                    renamed = True
+            if renamed:
+                _shared_join(s["id"], tag, scope, title)
+                s["title"] = title
     return {"version": info["version"], "state": tm, "note": ""}
 
 
 async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
-                              temp: bool = False) -> dict:
-    """连接/打开 tab 后的自动承载。任何失败都只报告，不让连接本身失败。"""
+                              temp: bool = False,
+                              scope: dict | None = None) -> dict:
+    """连接/打开 tab 后的自动承载。任何失败都只报告，不让连接本身失败。
+
+    `scope` 决定 attach 成功后 tab 是否有资格成为共享 tab：本地是 local，远程是
+    _connect_tab 解析出的保存主机。未传时按 tab 自己的协议推断。"""
     if not _tmux_enabled():
         return {"enabled": False, "note": "TERMIUS_TMUX=off：tmux 自动承载已关闭"}
-    state = _read_tmux(s["id"])
+    # Any section proves the TAB is in tmux mode; the session-level fields are common.
+    # The tag-specific read is preferred, but a tab whose record was written by another
+    # identity (or an older test state under a different tag) must still be recognised
+    # instead of being probed/attached a second time.
+    state = _read_tmux(s["id"], None if temp else tag) or _read_tmux_any(s["id"])
     if state:
         with contextlib.suppress(Exception):
             await _tmux_oob_ready(p, s, state)
-            state = _read_tmux(s["id"]) or state
+            state = (_read_tmux(s["id"], None if temp else tag)
+                     or _read_tmux_any(s["id"]) or state)
         # 复用已有会话时也校准一次：状态文件里的 control_pane 可能指向早已被 kill 的
         # pane（降级过一次、之后又恢复），不校准就会在连接应答里报一个不存在的 pane。
         # 只在带外可用时做——校准本身要走带外 exec，屏幕通道下多这一次往返不值得。
@@ -6384,7 +6780,8 @@ async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
         if oob.get("ok"):
             with contextlib.suppress(Exception):
                 await _tmux_live(p, s, state)
-                state = _read_tmux(s["id"]) or state
+                state = (_read_tmux(s["id"], None if temp else tag)
+                         or _read_tmux_any(s["id"]) or state)
         return {"enabled": True, "version": state.get("version"), "state": state,
                 "note": "已在 tmux 模式"}
     try:
@@ -6392,11 +6789,200 @@ async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
         if _tmux_status_line(data):
             return {"enabled": True, "version": None, "state": None,
                     "error": "tab 已经在一个不由本服务器管理的 tmux client 里；没有接管。"}
-        info = await _tmux_enter_mode(p, s, tag, temp)
+        info = await _tmux_enter_mode(p, s, tag, temp,
+                                      scope=scope or _scope_for_session(s))
         info["enabled"] = True
         return info
     except Exception as e:                  # 连接成功不能因为 tmux 失败而变成失败
         return {"enabled": True, "version": None, "state": None, "error": str(e)}
+
+
+# ---------- joining a shared tmux tab ---------------------------------------
+# 复用共享 tab 不需要打开 tab，也不需要读屏/键入：会话级字段从 .tmux 的任一节取，
+# 自己的 <prefix>-<tag> 分节写进去，members 里加上自己。之后第一次跑命令时
+# _tmux_alloc_locked 会自动建自己的工作窗口，所以这里没有任何建窗逻辑。
+
+def _host_scope(target: dict, label: str | None = None) -> dict:
+    """The host scope stored in .shared: saved-host id, address and label."""
+    return {"scope": "host",
+            "host_local_id": target.get("local_id"),
+            "address": target.get("address"),
+            "label": label or target.get("label")}
+
+
+def _shared_candidate_shape(s: dict, local: bool, target: dict | None,
+                            want: str, base: str) -> bool:
+    """Protocol/host and title checks every shared candidate must pass (D4)."""
+    if not s.get("connected"):
+        return False
+    if local:
+        if (s.get("protocol") or "").strip().lower() != "local":
+            return False
+    elif target is None or not _session_is_for(s, target, want):
+        return False
+    return _shared_title_matches(_tab_title(s), base)
+
+
+async def _shared_orphan_recover(p: Page, s: dict, tag: str,
+                                 scope: dict) -> bool:
+    """Turn a title-only candidate into a usable shared tab (D6).
+
+    Termius gives a reconnected tab a new id, so both .shared and .tmux are gone while
+    the tmux session is still there. Title alone is not proof -- a user may have
+    renamed a tab to `tmux` -- so the out-of-band `has-session` has to pass first.
+    Then the screen decides: a status bar means join as-is, a clean prompt means the
+    tab was detached and must be re-attached before joining.
+    """
+    tm0 = {"session": TMUX_SESSION_DEFAULT}
+    try:
+        res = await _tmux_oob_run_raw(
+            p, s, tm0,
+            f"tmux has-session -t {shlex.quote(TMUX_SESSION_DEFAULT)}",
+            min(float(TMUX_SHELL_TIMEOUT), 8.0))
+    except (TmuxOobUnavailable, TmuxOobUnknown):
+        return False
+    if res.get("rc") != 0:
+        return False
+    try:
+        data = await p.call("read", s["id"])
+    except Exception:
+        return False
+    if _tmux_status_line(data):
+        return await _shared_write_orphan_state(p, s, tag, tm0)
+    if not _at_prompt(data):
+        return False
+    try:
+        # 干净提示符：tab 已经 detach。_tmux_enter_mode 会重新 attach，并按 C2
+        # 补写共享标题和 .shared。
+        await _tmux_enter_mode(p, s, tag, False, scope=scope)
+    except Exception:
+        return False
+    return _read_shared(s["id"]) is not None
+
+
+async def _shared_write_orphan_state(p: Page, s: dict, tag: str,
+                                     tm0: dict) -> bool:
+    """Reconstruct enough session-level state to join a still-attached orphan.
+
+    prefix/version are read out-of-band; wsl is False by construction -- `has-session`
+    just succeeded without a wsl.exe wrapper, so this tmux is reachable natively from
+    the tab's protocol. shell_kind comes from the cache, never from a new probe.
+    """
+    try:
+        out = await _tmux_oob_run(
+            p, s, tm0, "tmux show-options -g prefix; tmux -V",
+            min(float(TMUX_SHELL_TIMEOUT), 8.0))
+    except (TmuxOobUnavailable, TmuxOobUnknown):
+        return False
+    if out.get("rc") != 0:
+        return False
+    prefix = _tmux_parse_prefix(out["body"])
+    version = next((ln.strip() for ln in out["body"]
+                    if ln.strip().startswith("tmux ")), None)
+    shell = _read_shell(s["id"]) or {}
+    owner = _tmux_owner(tag, False)
+    work = _tmux_work_name(tag, False)
+    now = time.time()
+    tm = {"session": TMUX_SESSION_DEFAULT, "owner": owner, "prefix": prefix,
+          "work_name": work, "work_base": work, "created": False,
+          "control_name": None, "control_window": None, "control_index": None,
+          "control_pane": None, "control_rect": None,
+          "version": version, "wsl": False, "shell_kind": shell.get("kind"),
+          "at": now,
+          # has-session 刚刚成功，这就是一次可信的带外可用证据；缓存下来让 join
+          # 的 _tmux_oob_ready 不再付第二次探测。
+          "oob": {"kind": _tmux_oob_kind(s), "ok": True, "error": "",
+                  "at": now, "retry_at": 0.0}}
+    _write_tmux(s["id"], tm)
+    return True
+
+
+async def _shared_candidate(p: Page, sessions: list[dict], scope: dict,
+                            target: dict | None, label: str | None,
+                            tag: str, skip_members: bool = False) -> dict | None:
+    """The shared tab this identity should use, or None (D4).
+
+    Record-backed candidates are preferred; a title-only orphan is tried only when its
+    suffix is not larger than the best recorded candidate, and only in suffix order.
+    """
+    if not _tmux_enabled():
+        return None
+    base = _shared_scope_title(scope)
+    local = _scope_is_local(scope)
+    want = (label or "").strip().lower()
+    shapes = [s for s in sessions
+              if _shared_candidate_shape(s, local, target, want, base)]
+    if skip_members:
+        # open_local_tab 已经先问过“自己的空闲 tab”：成员在这里意味着那一步因为
+        # busy/dirty/被别的身份持有而放弃了它，不能再从后门拿回来。
+        shapes = [s for s in shapes if not _is_shared_member(s, tag)]
+    recorded = [s for s in shapes if _read_shared(s["id"]) is not None]
+    orphans = [s for s in shapes if _read_shared(s["id"]) is None]
+    best = min(recorded,
+               key=lambda s: (_shared_title_rank(_tab_title(s), base), s["id"]),
+               default=None)
+    for s in sorted(orphans,
+                    key=lambda s: (_shared_title_rank(_tab_title(s), base), s["id"])):
+        if best is not None \
+                and _shared_title_rank(_tab_title(s), base) \
+                > _shared_title_rank(_tab_title(best), base):
+            break
+        if await _shared_orphan_recover(p, s, tag, scope):
+            return s
+    return best
+
+
+async def _join_shared_now(p: Page, s: dict, tag: str, scope: dict) -> bool | None:
+    """Join by records only: no typing, no screen read (D5).
+
+    Returns True when this call created the claim, False when this identity already
+    held it, None when the join failed. The OOB probe is the one thing that must work;
+    its failure means the tab cannot be orchestrated without the screen channel, which
+    a shared tab refuses, so the caller falls back to opening a new tab.
+    """
+    state = _read_tmux_any(s["id"])
+    if state is None:
+        return None
+    was_member = _is_shared_member(s, tag)
+    owner = _tmux_owner(tag, False)
+    work = _tmux_work_name(tag, False)
+    merged = {k: state[k] for k in TMUX_SESSION_KEYS if k in state}
+    merged.update({"session": state.get("session"), "owner": owner, "tag": tag,
+                   "temp": False, "work_name": work, "work_base": work,
+                   "created": False, "control_name": None,
+                   "control_window": None, "control_index": None,
+                   "control_pane": None, "control_rect": None})
+    _write_tmux(s["id"], merged)
+    if _shared_join(s["id"], tag, scope, _tab_title(s)) is None:
+        return None
+    with _claims_mutex():
+        held = _mine(_read_claim(s["id"]), tag)
+        _write_claim(s["id"], tag=tag)
+    kind, _why = await _tmux_oob_ready(p, s, merged)
+    if not kind:
+        # 回退到新 tab 前只清掉“这次加入”留下的痕迹：本来就在 members 里、或本来
+        # 就持有 claim 的身份，不能因为一次失败的重复加入被踢出去。
+        if not was_member:
+            _shared_leave(s["id"], tag)
+        if not held:
+            with _claims_mutex():
+                if _mine(_read_claim(s["id"]), tag):
+                    _claim_path(s["id"]).unlink(missing_ok=True)
+        return None
+    return not held
+
+
+async def _join_shared_tab(p: Page, sessions: list[dict], scope: dict,
+                           target: dict | None, label: str | None,
+                           tag: str, skip_members: bool = False
+                           ) -> tuple[dict | None, bool]:
+    """(the tab, whether this call created its claim); (None, False) means open one."""
+    s = await _shared_candidate(p, sessions, scope, target, label, tag,
+                                skip_members=skip_members)
+    if s is None:
+        return None, False
+    created = await _join_shared_now(p, s, tag, scope)
+    return (s, bool(created)) if created is not None else (None, False)
 
 
 def _tmux_note(info: dict | None) -> str:
@@ -6662,6 +7248,12 @@ async def _tmux_control_inband_locked(p: Page, s: dict, tm: dict, script: str,
 
     用「开始标记 + kcrc 结束标记」从整屏提取输出，不靠提示符、也不靠 echo 行号：
     换行/滚动/状态栏都不会影响完成判据（坑 B）。"""
+    if _read_shared(s["id"]) is not None:
+        # 共享 tab 的画面是所有身份共用的：控制 pane 里的一次键入会落在所有人眼前，
+        # 也无法保证另一个身份不会在同一块屏上同时操作。宁可拒绝，也不静默降级。
+        raise RuntimeError(
+            "共享 tab 不能走屏幕通道；带外通道不可用时请用 new_tab=true 单独开 "
+            "tab。")
     data = await _tmux_enter_control(p, s, tm)
     _tmux_read_geometry(data, tm)
     if not _tmux_on_control(data, tm):
@@ -7927,7 +8519,7 @@ async def _tmux_exec(p: Page, s: dict, command: str, timeout: int,
     """tmux 模式下的 run_command：分配 pane → send-keys → 等 marker → 归还。
     普通命令把“标记 busy + send-keys”合成一条编排命令；sudo 需要先单独预授权，
     保持原来的两段。"""
-    tm = _read_tmux(s["id"])
+    tm = _read_tmux(s["id"], tag)
     if tm is None:
         raise RuntimeError("tab 不在 tmux 模式")
     tm = await _tmux_ensure_attached(p, s, tm)
@@ -8146,10 +8738,11 @@ async def _tmux_windows_temp(p: Page, s: dict, tm: dict,
         return None
     # 记到状态文件里，而不是只留在这次的 tm 上：下一个进程（或同一个进程的另一次
     # run_script）不必再问一遍，也就少一次「带外通道恰好不可用」的机会。
+    # 写回的是 tm 本身：共享 tab 的状态文件有多份身份分节，无标签读取会因歧义返回
+    # None，那时写一份没有 owner 的扁平记录会把别人的分节整份抹掉。
     with contextlib.suppress(Exception):
-        cur = _read_tmux(s["id"]) or {}
-        cur["win_temp"] = {"sftp": sftp, "wsl": wsl}
-        _write_tmux(s["id"], cur)
+        tm["win_temp"] = {"sftp": sftp, "wsl": wsl}
+        _write_tmux(s["id"], tm)
     tm["win_temp"] = {"sftp": sftp, "wsl": wsl}
     return sftp, wsl
 
@@ -8332,7 +8925,7 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
                 s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
                 if s is None:
                     s = await _open_tagged_local(p, tag)
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm is None:
                 async with _tab_lock(s):
                     _require_claim(s, tag)
@@ -8423,7 +9016,7 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
                 s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
                 if s is None:
                     s = await _open_tagged_local(p, tag)
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm is None:
                 async with _tab_lock(s):
                     _require_claim(s, tag)
@@ -8475,7 +9068,7 @@ async def reset_shell(session: str | None = None, detect: bool = True,
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, strict=True, tag=tag)
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm and detect:
                 raise RuntimeError(
                     "tab 在 tmux 模式下，不能直接重新探测 shell：探测命令可能打进"
@@ -8538,7 +9131,7 @@ async def tmux_status(session: str | None = None,
     tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_status")
     async with Page() as p:
         s = await _resolve(p, session, tag=tag)
-        tm = _read_tmux(s["id"])
+        tm = _read_tmux(s["id"], tag)
         if tm is None:
             data = await p.call("read", s["id"])
             if _tmux_status_line(data):
@@ -8615,7 +9208,7 @@ async def tmux_reclaim(session: str | None = None,
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, strict=True, tag=tag)
-            tm = _read_tmux(s["id"])
+            tm = _read_tmux(s["id"], tag)
             if tm is None:
                 return f"[{s['name']}] plain 模式：没有可回收的 tmux pane。"
             tm = await _tmux_ensure_attached(p, s, tm)
@@ -8692,7 +9285,7 @@ async def install_tmux(host: str | None = None, session: str | None = None,
                         if s is None:
                             s = await _open_tagged_local(p, tag)
                     _require_claim(s, tag)
-                tm = _read_tmux(s["id"])
+                tm = _read_tmux(s["id"], tag)
                 if tm:
                     result = (f"[{s['name']}] 已经是 tmux 模式（"
                               f"{tm.get('version') or '?'}），没有重复安装。")

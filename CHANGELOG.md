@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.6.0 - 2026-12-13
+
+### Added
+- **Shared tmux tab.** A tab that attaches to tmux is renamed to `tmux` on this machine and
+  to `tmux-<address>` on a remote host, and its membership is recorded, so *any* client
+  identity can reuse it: a different `session_tag`, a different client prefix (`dsh-` vs
+  `cc-`) or another MCP process joins that tab instead of opening one of its own. One host
+  therefore stays one tab across clients, which is what makes a DSH session and a Claude
+  Code session work on the same screen. `open_local_tab`, `connect_host` and `run_on_host`
+  all take part: an own idle tab is still preferred, then a shared tab is joined, and only
+  then is a new tab opened. Joining types nothing and reads no screen — the session-level
+  fields come from the state file and the joiner's own `<prefix>-<session_tag>` work window
+  is created by its first command through the existing pane pool. `new_tab=true` never
+  joins; the tab it opens becomes shared in turn (`tmux-2`, `tmux-3`, ...).
+- **Orphan recovery after a Termius reconnect.** A reconnect gives a tab a new id and drops
+  its per-tab files while the tmux session lives on. A tab titled `tmux` / `tmux-<host>`
+  with no record is re-adopted, but only once an out-of-band `tmux has-session -t agent`
+  succeeds; a status bar means join as-is, a clean prompt means the tab was detached and is
+  re-attached before joining. A tab a human merely renamed to `tmux` is still refused when
+  no such session exists.
+- `list_terminal_sessions` marks a shared tab with `[shared <title> members=N]`.
+
+### Changed
+- **Per-identity tmux state.** The single `<tab_id>.tmux` file now carries the session-level
+  fields plus a `work` section per client identity, so two clients sharing one tab no longer
+  overwrite each other's work-window, control-pane and temporary-path records. The previous
+  flat layout is still read and is migrated into a section on the next write.
+- **Shared tabs are protected.** `close_tab` refuses while another identity is still a
+  member (and drops `.shared` once the last one leaves), automatic convergence never closes
+  one, the pager-escape path marks it blocked instead of closing it, and any member may take
+  over another identity's claim — last writer holds the tab. A shared tab also refuses the
+  degraded screen channel outright: with the out-of-band channel down it fails loudly and
+  points at `new_tab=true`, because typing into a screen other identities share cannot be
+  made safe by taking turns.
+
 ## 0.5.1 - 2026-12-13
 
 ### Changed

@@ -170,6 +170,38 @@ or `capture-pane` from the agent, and do not open extra tabs just to run things 
 the server owns the layout and the pane pool. The tmux status bar does **not** mean a command
 is unfinished.
 
+### Sharing one tab across clients
+
+A tab that reaches tmux mode stops carrying an identity in its **title**: it is renamed to
+`tmux` on this machine and to `tmux-<address>` on a remote host, `<client-prefix>-<session_tag>`
+becomes the name of its work **window** inside the session, and the tab's membership is
+recorded in `<tab_id>.shared`. That is what lets a second identity reuse the very same tab:
+a different `session_tag`, a different client prefix (`dsh-` vs `cc-`) or another MCP process
+joins it instead of opening one of its own, so one host really is one tab and a DSH session and
+a Claude Code session can watch each other work.
+
+`open_local_tab`, `connect_host` and `run_on_host` all take part, in this order: the identity's
+own idle tab, then a shared tab of the same scope, then a new tab. Joining types nothing and
+reads no screen — the session-level fields come from the state file, the joiner's own
+`<prefix>-<session_tag>` window is created by its first command through the existing pane pool,
+and a claim is taken under the usual rules. `new_tab=true` never joins; the tab it opens becomes
+shared in turn (`tmux-2`, `tmux-3`, ...). `list_terminal_sessions` marks a shared tab with
+`[shared <title> members=N]`.
+
+A shared tab is protected accordingly: `close_tab` refuses while another identity is still a
+member (the record disappears once the last one leaves), automatic convergence never closes
+one, the pager-escape path marks it blocked instead of closing it, and any member may take over
+another identity's claim — last writer holds the tab. It also refuses the degraded screen
+channel outright: with the out-of-band channel down the call fails and points at
+`new_tab=true`, because typing into a screen several identities share cannot be made safe by
+taking turns.
+
+A Termius reconnect gives a tab a new id and drops its per-tab files while the tmux session
+lives on. A tab titled `tmux` / `tmux-<host>` with no record is re-adopted, but only once an
+out-of-band `tmux has-session -t agent` succeeds: a status bar means join as-is, a clean prompt
+means the tab was detached and is re-attached before joining. A tab a human merely renamed to
+`tmux` is still refused when no such session exists.
+
 ## Input safety model
 
 Input tools (`run_command`, `run_bash`, `send_key`, `send_text`) pass these checks; any failure refuses the
@@ -422,7 +454,7 @@ Python runtime (venv + `mcp` + `websockets`) on first start — no manual `mcpSe
 copying `SKILL.md`, no venv to build by hand.
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.2.4
+dsh plugin add dsh-termius-mcp@0.4.0
 ```
 
 > The package is published on the public npm registry. If your npm points at a mirror (for
@@ -430,7 +462,7 @@ dsh plugin add dsh-termius-mcp@0.2.4
 > one command:
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.2.4 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.4.0 --registry=https://registry.npmjs.org
 > ```
 
 The published package carries `runtime/server.py` and `runtime/bridge.js`, generated at pack
@@ -484,6 +516,11 @@ process-identity title `<prefix>-<short id>`, where the short id is the first ei
 alphanumerics of the client session id - `session-` is stripped first - or of this process's
 own token when no session id is visible. Further tabs of one identity get `-2`/`-3`, and a
 remote tab appends the host slug: `dsh-a8e82b1e-192.0.2.10`. A reused tab is never renamed.
+
+One exception: a tab that has successfully attached to tmux is renamed once to `tmux` /
+`tmux-<address>`, because from then on the tab belongs to a scope rather than to one identity
+and has to be discoverable by the others (see **Sharing one tab across clients**). The
+`<prefix>-<session_tag>` name moves to the tmux work window inside it.
 
 ## Tests
 
