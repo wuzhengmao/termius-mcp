@@ -42,6 +42,11 @@ import websockets
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+# The MCP project version. The release tag (v<version>) and the top CHANGELOG
+# heading are checked against this value by .github/workflows/publish.yml; the
+# plugin packages keep their own independent versions.
+__version__ = "0.5.0"
+
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
 # recognised by the shape of its URL, which is the same on every platform; set it only
@@ -214,12 +219,18 @@ Shells
 
 tmux hosting
 - connect_host, open_local_tab and run_on_host probe tmux after the shell is up. With
-  tmux present the tab is attached to one session per host (`agent`, or `agent-<tag>`
-  when another session_tag owns `agent`). One host, one tab. Work windows are named
-  `dsh-<tag>` (and `dsh-<tag>-2`, `-3`, ... when more are needed); each holds at most 4
-  task panes. Commands from run_command / run_bash / run_script / run_on_host fill a
-  window in the order left/right, then right top/bottom, then left top/bottom; a task
-  that arrives when every window is full opens another work window.
+  tmux present the tab is attached to one shared session per host, always named `agent`.
+  Every client (dsh / cc / agent) uses that same session; its windows carry window- and
+  pane-level `@agent_owner` so one client never reuses, rewrites or reclaims another's
+  work. Work windows are named `<client-prefix>-<session_tag>` (e.g. `dsh-tmux-mcp`,
+  `cc-mti-platform`; `-2`, `-3`, ... for more), and `<prefix>-tmp-<token>` for a
+  temporary tab with no tag. A work window left at a legacy name (such as `work`) is
+  renamed in place to this format when the tab reconfigures or the next live pane
+  snapshot is taken; other clients' windows and the user's windows are never renamed.
+  Each holds at most 4 task panes. Commands from run_command
+  / run_bash / run_script / run_on_host fill a window in the order left/right, then right
+  top/bottom, then left top/bottom; a task that arrives when every window is full opens
+  another work window.
 - Once a tab is hosted in tmux, orchestration does not read or type the terminal screen:
   a LOCAL tab drives tmux through a subprocess on this machine (wsl.exe inside WSL on
   Windows), and an SSH tab runs the same tmux primitives over Termius' own SSH
@@ -250,6 +261,9 @@ tmux hosting
 """
 
 mcp = FastMCP("termius", instructions=INSTRUCTIONS)
+# mcp 1.27.0's FastMCP has no `version=` parameter. It wraps a lowlevel Server
+# whose `version` is what the MCP initialization handshake reports, so set that.
+mcp._mcp_server.version = __version__
 
 
 # ---------- CDP plumbing ----------------------------------------------------
@@ -3759,12 +3773,14 @@ async def _tmux_interactive_target(p: Page, s: dict, tm: dict) -> str:
     if not active:
         raise RuntimeError("tmux 没有给出活动 pane；文本没有键入。")
     _windows, panes = await _tmux_live(p, s, tm)
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
     hit = next((x for x in panes if x["id"] == active), None)
     if hit is None:
         raise RuntimeError(f"tmux 活动 pane {active} 不在 pane 表里；文本没有键入。")
-    if hit["state"] == "":
-        raise RuntimeError("当前焦点在用户自己的 pane 上（没有 @agent_state）；"
-                           "为避免误投，文本没有键入。请把焦点切到任务 pane。")
+    if hit["state"] == "" or hit.get("owner") != owner:
+        raise RuntimeError("当前焦点在用户自己的 pane（或另一个客户端的 pane）上，"
+                           "不属于本 session_tag；为避免误投，文本没有键入。"
+                           "请把焦点切到本会话的任务 pane。")
     return active
 
 
@@ -3857,6 +3873,9 @@ async def _send_key_tmux_oob(p: Page, s: dict, tm: dict, key: str,
         hit = next((x for x in panes if x["id"] == pane), None)
         if hit is None:
             raise RuntimeError(f"tmux pane {pane} 不存在；按键没有发送。")
+        owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+        if hit.get("owner") not in ("", owner):
+            raise RuntimeError(f"tmux pane {pane} 属于另一个客户端；按键没有发送。")
         target = pane
     elif key in ("ctrl-c", "q", "esc"):
         busy = await _tmux_busy_panes(p, s, tm)
@@ -4860,8 +4879,10 @@ async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False
 
 # ---------- tmux hosting ------------------------------------------------------
 # 一个主机一个 tab：tab 常驻 attach 到 tmux 会话，人随时能看见 agent 在干什么。
-# 工作窗口按 dsh-<tag> 命名，每个 pane 都是可分配的任务 pane（@agent_state=idle /
-# busy）。带外通道可用时编排命令全走 exec，不需要任何控制 pane；只有带外不可用、
+# 会话名恒为 agent，所有客户端共用。工作窗口按 <client-prefix>-<tag> 命名，窗口和
+# pane 都带 @agent_owner；分配、回收、焦点跟随、控制窗认领一律按它筛选，一个客户端
+# 绝不碰另一个客户端的窗口/pane。每个 pane 都是可分配的任务 pane（@agent_state=idle
+# / busy）。带外通道可用时编排命令全走 exec，不需要任何控制 pane；只有带外不可用、
 # 必须退回“敲键盘 + 读屏”时才临时建立一个独立窗口里的控制 pane（@agent_state=
 # control），agent 的键入只落在它上面，命令一律通过 `tmux send-keys -t <pane>` 定向
 # 投递。带外恢复并稳定一个宽限期后，_tmux_maybe_retire_control 会把它收掉。
@@ -5452,47 +5473,34 @@ def _tmux_slug(value: str) -> str:
 
 
 def _tmux_work_name(tag: str | None, temp: bool) -> str:
-    """工作窗口的名字前缀：dsh-<tag>；临时 tab / 无 tag 用 dsh-tmp-<token>。
+    """工作窗口名：<client-prefix>-<tag>；临时 tab / 无 tag 用 <prefix>-tmp-<token>。
 
-    窗口按会话共享，tag 进名字后人一眼能看出哪个窗口属于哪个 agent 会话；临时
-    tab 没有稳定 tag，用进程 token 前 8 位保证同一会话内不重名。"""
+    所有客户端共用同一个 tmux 会话，窗口名里的前缀（dsh / cc / agent）就是窗口的
+    来源；tag 进名字后人一眼能看出它属于哪个 agent 会话。临时 tab 没有稳定 tag，
+    用进程 token 前 8 位保证同一会话内不重名。"""
+    prefix = _client_prefix()
     if temp or not tag:
-        return f"dsh-tmp-{OWNER['token'][:8]}"
-    return f"dsh-{_tmux_slug(tag)}"
-
-
-def _tmux_session_candidates(tag: str | None, temp: bool,
-                             preferred: str | None = None) -> list[str]:
-    """默认会话名 agent；已被别的 session_tag / 别的身份占着时退到 agent-<tag>。"""
-    if temp or not tag:
-        return [f"agent-tmp-{OWNER['token'][:8]}"]
-    tagbit = _tmux_slug(tag)
-    out = []
-    if preferred:
-        out.append(preferred)
-    for name in (TMUX_SESSION_DEFAULT, f"agent-{tagbit}",
-                 f"agent-{tagbit}-{OWNER['token'][:4]}"):
-        if name not in out:
-            out.append(name)
-    return out
+        return f"{prefix}-tmp-{OWNER['token'][:8]}"
+    return f"{prefix}-{_tmux_slug(tag)}"
 
 
 def _tmux_parse_windows(lines: list[str]) -> list[dict]:
     out = []
     for ln in lines or []:
-        parts = ANSI.sub("", ln).strip().split("|", 3)
+        parts = ANSI.sub("", ln).strip().split("|", 4)
         if len(parts) < 3:
             continue
-        kind = parts[3].strip() if len(parts) == 4 else ""
+        kind = parts[3].strip() if len(parts) >= 4 else ""
+        owner = parts[4].strip() if len(parts) >= 5 else ""
         out.append({"id": parts[0].strip(), "index": parts[1].strip(),
-                    "name": parts[2].strip(), "kind": kind})
+                    "name": parts[2].strip(), "kind": kind, "owner": owner})
     return out
 
 
 def _tmux_parse_panes(lines: list[str]) -> list[dict]:
     out = []
     for ln in lines or []:
-        parts = ANSI.sub("", ln).strip().split("|", 12)
+        parts = ANSI.sub("", ln).strip().split("|", 13)
         if len(parts) < 13:
             continue
         try:
@@ -5512,16 +5520,18 @@ def _tmux_parse_panes(lines: list[str]) -> list[dict]:
             "since": since, "task": parts[7].strip(),
             "left": int(parts[8] or 0), "top": int(parts[9] or 0),
             "width": int(parts[10] or 0), "height": int(parts[11] or 0),
+            "owner": parts[13].strip() if len(parts) >= 14 else "",
         })
     return out
 
 
-def _tmux_work_windows(windows: list[dict]) -> list[dict]:
-    """本服务器管理的工作窗口：@agent_window 统一是 work。
+def _tmux_work_windows(windows: list[dict], owner: str) -> list[dict]:
+    """本客户端管理的工作窗口：@agent_window=work 且窗口级 @agent_owner 是自己。
 
-    控制 pane 和任务 pane 同窗之后，窗口不再分 control / task 两种角色，唯一区分
-    只看窗口级标记；用户手工开的窗口没有这个标记，永远不碰。"""
-    return [w for w in windows if w.get("kind") == TMUX_WORK_KIND]
+    会话是共享的，同一 session 里可能有别的客户端的工作窗口；只按窗口类型筛选会把
+    别人的窗口当成自己的。用户手工开的窗口两个标记都没有，永远不碰。"""
+    return [w for w in windows
+            if w.get("kind") == TMUX_WORK_KIND and w.get("owner") == owner]
 
 
 def _tmux_next_work_name(windows: list[dict], base: str) -> str:
@@ -5538,25 +5548,77 @@ def _tmux_next_work_name(windows: list[dict], base: str) -> str:
     return f"{base}-{n}"
 
 
-def _tmux_plan_pane(windows: list[dict], panes: list[dict]) -> dict:
+def _tmux_work_name_matches(name: str, base: str) -> bool:
+    """窗口名是否已经是本身份的新格式：base 或 base-<N>（N >= 2）。"""
+    if name == base:
+        return True
+    if not name.startswith(base + "-"):
+        return False
+    suffix = name[len(base) + 1:]
+    return suffix.isdigit() and int(suffix) >= 2
+
+
+def _tmux_work_renames(windows: list[dict], owner: str, base: str,
+                       claimed: str | None = None) -> list[tuple[str, str]]:
+    """把本客户端名下、名字还不是新格式的 work 窗口改成新名字。
+
+    新格式是 <client-prefix>-<session_tag> 或它的 -2/-3 顺延。认领到的窗口排在最前，
+    优先拿 base；已经符合新格式的名字原样保留（幂等）。分配新名字时避开会话里所有
+    其他窗口（包括别的客户端的窗口和用户窗口），所以不会制造重名。
+
+    返回 [(window_id, new_name)]。别的 owner 的窗口、用户窗口只在 taken 里占位，
+    永远不会出现在返回值里。"""
+    owned = _tmux_work_windows(windows, owner)
+    if not owned:
+        return []
+    owned_ids = {w["id"] for w in owned}
+    taken = {w.get("name") for w in windows if w["id"] not in owned_ids}
+    # 顺序：认领到的窗口 → 名字已经合法的窗口 → 旧名字的窗口。先让合法名字占位，
+    # 旧窗口只能拿剩下的空位，不会把已经符合新格式的窗口挤到别的名字上。
+    owned.sort(key=lambda w: (w["id"] != claimed,
+                              not _tmux_work_name_matches(
+                                  w.get("name") or "", base),
+                              int(w.get("index") or 0), w.get("id") or ""))
+    assigned: set[str] = set()
+    renames: list[tuple[str, str]] = []
+    for w in owned:
+        name = w.get("name") or ""
+        if _tmux_work_name_matches(name, base) \
+                and name not in taken and name not in assigned:
+            assigned.add(name)
+            continue
+        candidate, n = base, 2
+        while candidate in taken or candidate in assigned:
+            candidate = f"{base}-{n}"
+            n += 1
+        renames.append((w["id"], candidate))
+        assigned.add(candidate)
+    return renames
+
+
+def _tmux_plan_pane(windows: list[dict], panes: list[dict], owner: str) -> dict:
     """pane 分配顺序：复用空闲 → 左右 → 右侧上下 → 左侧上下 → 满 4 格开新窗口。
 
-    纯函数，便于单测。panes 里 state=idle 且前台是 shell、不在 copy-mode 的才算空闲；
-    state 为空的 pane 不是本服务器创建的，不碰。控制 pane（降级路径才有）的 state
-    是 control，天然进不了复用列表。每个工作窗口 4 个任务 pane，满了就开新窗口。
-    新窗口的名字由调用方用 _tmux_next_work_name 生成。"""
+    纯函数，便于单测。panes 里 state=idle、前台是 shell、不在 copy-mode 且
+    pane 级 @agent_owner 是自己的才算空闲；state 为空的 pane 不是本服务器创建的，
+    不碰。别的客户端在共享会话里的窗口和 pane 一律不进候选。控制 pane（降级路径
+    才有）的 state 是 control，天然进不了复用列表。每个工作窗口 4 个任务 pane，
+    满了就开新窗口。新窗口的名字由调用方用 _tmux_next_work_name 生成。"""
+    work = _tmux_work_windows(windows, owner)
+    work_ids = {w["id"] for w in work}
     idle = sorted((p for p in panes
-                   if p["state"] == "idle"
-                   and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"),
+                   if p["state"] == "idle" and p.get("owner") == owner
+                   and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"
+                   and p["window"] in work_ids),
                   key=lambda p: (p["since"] or 0, p["id"]))
-    work_ids = {w["id"] for w in _tmux_work_windows(windows)}
-    idle = [p for p in idle if p["window"] in work_ids]
     if idle:
         p = idle[0]
         return {"action": "reuse", "pane": p["id"], "window": p["window"]}
     writable = []
-    for w in _tmux_work_windows(windows):
+    for w in work:
         mine = [p for p in panes if p["window"] == w["id"]]
+        if any(p.get("owner") not in ("", owner) and p.get("state") for p in mine):
+            continue                    # 别的客户端的 pane 混进来了：整窗不碰
         if not mine or any(p["state"] == "" for p in mine):
             continue                    # 用户手工开的 pane：不往里塞，也不拆它
         if len(mine) < TMUX_MAX_PANES:
@@ -5580,11 +5642,13 @@ def _tmux_plan_pane(windows: list[dict], panes: list[dict]) -> dict:
 
 
 def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
-                       ttl: float, control_window: str | None = None) -> dict:
-    """该销毁哪些 pane / 哪些工作窗口。
+                       ttl: float, control_window: str | None = None,
+                       *, owner: str) -> dict:
+    """该销毁哪些 pane / 哪些工作窗口（只限本客户端 owner 的）。
 
     返回 {"panes": [...], "windows": [...]}。规则：
       - 空闲超过 TTL 的 pane 回收；busy、copy-mode、用户手工开的 pane 一律不碰。
+      - 别的客户端 owner 的 pane / 窗口一律不在候选里 —— 会话是共享的。
       - 同窗口超过 4 个任务 pane 时多出来的空闲 pane 也回收。
       - 第 2+ 工作窗里任务 pane 全被回收（或本来就没有任务 pane）时，只关窗口。
       - 第 1 工作窗是任务池的锚点，永不关闭；它的 pane 全在回收名单里时也留一格，
@@ -5592,7 +5656,7 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
     控制 pane 的 state 是 control，不是 idle，天然进不了回收列表；下面再显式断言一次，
     防止以后改过滤条件时误杀。控制窗是独立窗口（@agent_window=control），不参与
     这里的窗口回收。"""
-    work = _tmux_work_windows(windows)
+    work = _tmux_work_windows(windows, owner)
     if not work:
         return {"panes": [], "windows": []}
     work_ids = {w["id"] for w in work}
@@ -5603,7 +5667,8 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
         primary = min(work, key=lambda w: int(w.get("index") or 0))["id"]
     control_ids = {p["id"] for p in panes if p["state"] == TMUX_CONTROL_STATE}
     idle = [p for p in panes
-            if p["window"] in work_ids and p["state"] == "idle"
+            if p["window"] in work_ids and p.get("owner") == owner
+            and p["state"] == "idle"
             and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"]
     assert not (control_ids & {p["id"] for p in idle})
     kill: list[str] = []
@@ -5616,7 +5681,8 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
         if excess <= 0:
             continue
         spare = sorted((p for p in mine
-                        if p["state"] == "idle" and p["cmd"] in TMUX_SHELLS
+                        if p.get("owner") == owner
+                        and p["state"] == "idle" and p["cmd"] in TMUX_SHELLS
                         and p["mode"] == "0"),
                        key=lambda p: (p["since"] or 0, p["id"]))
         for p in spare[:excess]:
@@ -5638,6 +5704,8 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
             continue
         tasks = [p for p in panes
                  if p["window"] == w["id"] and p["id"] not in control_ids]
+        if any(p.get("owner") != owner for p in tasks):
+            continue                    # 用户 / 别的客户端的 pane：整窗保留
         if all(p["id"] in kill_set for p in tasks):
             close.append(w["id"])
     close_set = set(close)
@@ -5985,34 +6053,22 @@ async def _tmux_plain_run(p: Page, s: dict, shell: dict, script: str,
 
 
 async def _tmux_pick_session(p: Page, s: dict, shell: dict, tag: str | None,
-                             temp: bool, preferred: str | None = None
-                             ) -> tuple[str, bool, str]:
-    """(会话名, 已存在, owner)。默认 agent；被别的身份占着时换 agent-<tag>。
-    所有候选放在一条普通 shell 命令里检查，避免每个被占用的候选各付一次
-    SETTLE + 轮询（实测每个约 0.8s）。"""
+                             temp: bool) -> tuple[str, bool, str]:
+    """(会话名, 已存在, owner)。会话名恒为 agent，所有客户端共用。
+
+    共享之后不再靠会话级 @agent_owner 挑名字：窗口和 pane 各自带 @agent_owner，
+    归属由它们决定。这里只回答 agent 会话在不在，交给 _tmux_configure 建/复用。"""
     owner = _tmux_owner(tag, temp)
-    candidates = _tmux_session_candidates(tag, temp, preferred)
-    qowner = shlex.quote(owner)
-    names = " ".join(shlex.quote(c) for c in candidates)
-    last = shlex.quote(candidates[-1])
-    script = (
-        f"sel=''; ex=0; for s in {names}; do "
-        "if tmux has-session -t \"$s\" 2>/dev/null; then "
-        "who=$(tmux display-message -p -t \"$s\" '#{@agent_owner}' 2>/dev/null) "
-        "|| who=KCNOSESSION; "
-        "if [ \"$who\" = KCNOSESSION ]; then sel=$s; ex=0; break; fi; "
-        f"if [ \"$who\" = {qowner} ]; then sel=$s; ex=1; break; fi; "
-        "else sel=$s; ex=0; break; fi; done; "
-        f"[ -n \"$sel\" ] || {{ sel={last}; ex=0; }}; "
-        "printf 'KCSESS|%s|%s\\n' \"$sel\" \"$ex\"")
+    sess = TMUX_SESSION_DEFAULT
+    q = shlex.quote(sess)
+    script = (f"if tmux has-session -t {q} 2>/dev/null; "
+              "then printf 'KCSESS|1\\n'; else printf 'KCSESS|0\\n'; fi")
     out = await _tmux_plain_run(p, s, shell, script, TMUX_SHELL_TIMEOUT)
     text = [ANSI.sub("", ln).strip() for ln in out["body"]]
     for ln in reversed(text):
         if ln.startswith("KCSESS|"):
-            parts = ln.split("|")
-            if len(parts) >= 3:
-                return parts[1], parts[2] == "1", owner
-    return candidates[-1], False, owner
+            return sess, ln.split("|", 1)[1].strip() == "1", owner
+    return sess, False, owner
 
 
 async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
@@ -6029,6 +6085,7 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
     q = shlex.quote(sess)
     work_name = _tmux_work_name(tag, temp)
     qwork = shlex.quote(work_name)
+    qowner = shlex.quote(owner)
     options = [
         ("renumber-windows", "off"),
         ("status", "on"),
@@ -6041,12 +6098,13 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         ("window-status-current-format", TMUX_CURRENT_FORMAT),
         ("window-status-format", TMUX_INACTIVE_FORMAT),
         ("automatic-rename", "off"),
-        ("@agent_owner", owner),
-        ("@agent_owned", "1"),
     ]
     critical = {"status-right", "window-status-current-format", "status-left",
-                "window-status-format", "@agent_owner"}
-    fmt = "#{window_id}|#{window_index}|#{window_name}|#{@agent_window}"
+                "window-status-format"}
+    # 会话是共享的：归属只看窗口/ pane 级 @agent_owner。会话级 @agent_owner 会被别的
+    # 客户端覆盖，不再设置，也不再拿它判断“这个会话是谁的”。
+    fmt = ("#{window_id}|#{window_index}|#{window_name}|"
+           "#{@agent_window}|#{@agent_owner}")
     parts = []
     if not exists:
         parts.append(f"tmux new-session -d -s {q} -n {qwork} "
@@ -6060,25 +6118,46 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         for name, value in options]
     parts += [
         "printf '\\nKCPREFIX\\n'; tmux show-options -g prefix",
-        # 判定当前活动 pane 是不是 agent 自己的：只有 agent 的 pane 才允许把焦点跟到
-        # 新建的窗口上。判定放在创建之前，和创建合在一条命令里，避免多一次往返和竞态。
+        # 判定当前活动 pane 是不是本客户端自己的：只有自己的 pane 才允许把焦点跟到
+        # 新建的窗口上。别的客户端 / 用户手工开的 pane 上绝不抢焦点。
         f"kc_cur=$(tmux display-message -p -t {q} '#{{pane_id}}' 2>/dev/null); "
         "kc_agent=0; "
         "case \"$(tmux show-options -p -t \"$kc_cur\" @agent_state 2>/dev/null)\" in "
-        "@agent_state*) kc_agent=1 ;; esac; "
+        f"@agent_state*) [ \"$(tmux show-options -p -t \"$kc_cur\" @agent_owner "
+        f"2>/dev/null)\" = \"@agent_owner {owner}\" ] && kc_agent=1 ;; esac; "
+        # 工作窗口：优先认领名字已经是新格式的那个；其次任何带自己 owner 的
+        # work 窗口（旧名字，稍后会就地改名）；旧版本没有窗口级 owner，则按名字
+        # 认领（名字里含本客户端的 prefix 和 tag，不会和别的身份撞）。
         "wid=$(tmux list-windows -t " + q
-        + " -F '#{window_id}|#{window_name}|#{@agent_window}' 2>/dev/null "
-        f"| awk -F'|' '$3==\"{TMUX_WORK_KIND}\"{{print $1; exit}}'); "
+        + " -F '#{window_id}|#{window_name}|#{@agent_window}|#{@agent_owner}' "
+        + f"2>/dev/null | awk -F'|' '$3==\"{TMUX_WORK_KIND}\" "
+        + f"&& $4==\"{owner}\" && $2==\"{work_name}\"{{print $1; exit}}'); "
         "[ -n \"$wid\" ] || wid=$(tmux list-windows -t " + q
-        + " -F '#{window_id}|#{window_name}' 2>/dev/null "
-        f"| awk -F'|' '$2==\"{work_name}\"{{print $1; exit}}'); "
+        + " -F '#{window_id}|#{window_name}|#{@agent_window}|#{@agent_owner}' "
+        + f"2>/dev/null | awk -F'|' '$3==\"{TMUX_WORK_KIND}\" "
+        + f"&& $4==\"{owner}\"{{print $1; exit}}'); "
+        "[ -n \"$wid\" ] || wid=$(tmux list-windows -t " + q
+        + " -F '#{window_id}|#{window_name}|#{@agent_window}|#{@agent_owner}' "
+        + f"2>/dev/null | awk -F'|' '$3==\"{TMUX_WORK_KIND}\" && $4==\"\" "
+        + f"&& $2==\"{work_name}\"{{print $1; exit}}'); "
+        "[ -n \"$wid\" ] || wid=$(tmux list-windows -t " + q
+        + " -F '#{window_id}|#{window_name}|#{@agent_owner}' "
+        + f"2>/dev/null | awk -F'|' '$3==\"\" && $2==\"{work_name}\""
+        "{print $1; exit}'); "
         "new=0; "
         f"fresh={'0' if exists else '1'}; "
-        "[ -n \"$wid\" ] || { wid=$(tmux new-window -d -t " + q + f" -n {qwork} "
+        # 末尾的冒号让 tmux 把窗口追加到会话末尾。只给会话名时，在用户配置了
+# `base-index 1` 且 renumber-windows off 的机器上，窗口数一多就会报
+# “index N in use”，第二个客户端/第五个并发任务直接建不出窗口。
+        "[ -n \"$wid\" ] || { wid=$(tmux new-window -d -t " + q + f": -n {qwork} "
         "-P -F '#{window_id}'); new=1; }; "
         "[ -n \"$wid\" ] || printf 'KCNOWIN\\n'; "
+        # new-window 失败时 wid 为空；空 target 会落到“当前窗口”上，可能误标别的
+        # 客户端 / 用户的窗口。后续所有按 wid 的操作都包在非空判断里。
+        "if [ -n \"$wid\" ]; then "
         "tmux set-option -w -t \"$wid\" automatic-rename off 2>/dev/null; "
         f"tmux set-option -w -t \"$wid\" @agent_window {TMUX_WORK_KIND} 2>/dev/null; "
+        f"tmux set-option -w -t \"$wid\" @agent_owner {qowner} 2>/dev/null; "
         "p=$(tmux list-panes -t \"$wid\" -F '#{pane_id}|#{pane_index}' 2>/dev/null "
         "| awk -F'|' '$2==\"0\"{print $1; exit}'); "
         # 用户的 tmux 配置可能把 pane-base-index 设成 1（oh-my-tmux 就是这样）；
@@ -6089,35 +6168,52 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         # 新建会话 / 新建窗口的第 0 格是本服务器创建的任务 pane，可以直接标 idle
         # 参与分配；已有窗口只迁移 control 标记，用户自己的 pane 绝不碰。
         "if [ \"$new\" = 1 ] || [ \"$fresh\" = 1 ]; then "
-        "tmux set-option -p -t \"$p\" @agent_state idle 2>/dev/null; fi; "
+        "tmux set-option -p -t \"$p\" @agent_state idle 2>/dev/null; "
+        f"tmux set-option -p -t \"$p\" @agent_owner {qowner} 2>/dev/null; fi; "
+        "fi; "
         # 旧状态迁移：老版本把工作窗口第 0 格标成 control，现在它只是普通任务 pane。
-        # 只改带 control 标记的 pane，用户自己开的 pane（没有标记）绝不碰。
-        "for w in $(tmux list-windows -t " + q + " -F '#{window_id}|#{@agent_window}' "
-        "2>/dev/null | awk -F'|' '$2==\"work\"{print $1}'); do "
+        # 只改自己 owner 的工作窗口里带 control 标记的 pane；用户的 pane（没有标记）和
+        # 别的客户端的窗口绝不碰。旧版本的 pane 也没有 pane 级 owner，顺手补上。
+        "for w in $(tmux list-windows -t " + q
+        + " -F '#{window_id}|#{@agent_window}|#{@agent_owner}' "
+        + f"2>/dev/null | awk -F'|' '$2==\"{TMUX_WORK_KIND}\" && $3==\"{owner}\""
+        "{print $1}'); do "
         "for cp in $(tmux list-panes -t \"$w\" -F '#{pane_id}|#{@agent_state}' "
         "2>/dev/null | awk -F'|' '$2==\"control\"{print $1}'); do "
-        "tmux set-option -p -t \"$cp\" @agent_state idle 2>/dev/null; done; done; "
-        # 独立控制窗（只可能由降级路径建立）：找回来并校准它的 pane id。
-        "cwid=$(tmux list-windows -t " + q + " -F '#{window_id}|#{@agent_window}' "
-        f"2>/dev/null | awk -F'|' '$2==\"{TMUX_CONTROL_KIND}\"{{print $1; exit}}'); "
+        "tmux set-option -p -t \"$cp\" @agent_state idle 2>/dev/null; "
+        f"tmux set-option -p -t \"$cp\" @agent_owner {qowner} 2>/dev/null; done; "
+        "for ap in $(tmux list-panes -t \"$w\" -F "
+        "'#{pane_id}|#{@agent_state}|#{@agent_owner}' 2>/dev/null "
+        "| awk -F'|' '$2!=\"\" && $3==\"\"{print $1}'); do "
+        f"tmux set-option -p -t \"$ap\" @agent_owner {qowner} 2>/dev/null; done; done; "
+        # 独立控制窗（只可能由降级路径建立）：只找自己 owner 的，别的客户端的控制窗
+        # 不认领也不回收。找回来时校准它的 pane id。
+        "cwid=$(tmux list-windows -t " + q
+        + " -F '#{window_id}|#{@agent_window}|#{@agent_owner}' "
+        + f"2>/dev/null | awk -F'|' '$2==\"{TMUX_CONTROL_KIND}\" "
+        + f"&& $3==\"{owner}\"{{print $1; exit}}'); "
+        "cp=''; "
         "if [ -n \"$cwid\" ]; then "
-        # 只认领已标 control 的 pane：用户可能在我们创建的控制窗里又 split 了
-        # 自己的 pane，活动 pane 未必还是控制 pane，不能凭“在控制窗里”就接管。
+        # 只认领已标 control 且 owner 是自己的 pane：用户可能在我们创建的控制窗里又
+        # split 了自己的 pane，活动 pane 未必还是控制 pane，不能凭“在控制窗里”就接管。
         "cp=$(tmux list-panes -t \"$cwid\" -F "
-        "'#{pane_id}|#{pane_active}|#{@agent_state}' 2>/dev/null "
-        "| awk -F'|' '$3==\"control\" && $2==\"1\"{print $1; exit}'); "
+        "'#{pane_id}|#{pane_active}|#{@agent_state}|#{@agent_owner}' 2>/dev/null "
+        + f"| awk -F'|' '$3==\"control\" && $4==\"{owner}\" "
+        + "$2==\"1\"{print $1; exit}'); "
         "[ -n \"$cp\" ] || cp=$(tmux list-panes -t \"$cwid\" -F "
-        "'#{pane_id}|#{@agent_state}' 2>/dev/null "
-        "| awk -F'|' '$2==\"control\"{print $1; exit}'); "
+        "'#{pane_id}|#{@agent_state}|#{@agent_owner}' 2>/dev/null "
+        + f"| awk -F'|' '$2==\"control\" && $3==\"{owner}\"{{print $1; exit}}'); "
         "[ -n \"$cp\" ] && tmux set-option -p -t \"$cp\" "
         f"@agent_state {TMUX_CONTROL_STATE} 2>/dev/null; "
         "fi; "
-        # 焦点跟到新工作窗口：只有创建前焦点在 agent 自己的 pane 上才切。
-        "[ \"$new\" = 1 ] && [ \"$kc_agent\" = 1 ] && tmux select-window -t \"$wid\"; "
+        # 焦点跟到新工作窗口：只有创建前焦点在本客户端自己的 pane 上才切。
+        "[ -n \"$wid\" ] && [ \"$new\" = 1 ] && [ \"$kc_agent\" = 1 ] "
+        "&& tmux select-window -t \"$wid\"; "
         "printf '\\nKCCONTROL|%s|%s|' \"$cwid\" \"$cp\"; "
         "if [ -n \"$cwid\" ] && [ -n \"$cp\" ]; then "
         "tmux display-message -p -t \"$cp\" "
         "'#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}'; fi; "
+        f"printf '\\nKCWORK|%s\\n' \"$wid\"; "
         f"printf '\\nKCWINDOWS\\n'; tmux list-windows -t {q} -F '{fmt}'; true",
     ]
     out = await _tmux_plain_run(p, s, shell, "; ".join(parts), TMUX_SHELL_TIMEOUT)
@@ -6138,10 +6234,36 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         raise RuntimeError("读不到可用的 tmux prefix（tmux show-options -g prefix）；"
                            "无法安全地切回控制 pane，因此不进入 tmux 模式。")
     windows = _tmux_parse_windows(_tmux_section(body, "KCWINDOWS"))
+    claimed = next((ln.split("|", 1)[1].strip() for ln in body
+                    if ln.startswith("KCWORK|")), "")
+    # 旧版本的工作窗口名字可能是硬编码的 work。认领后按新格式就地改名：只动
+    # owner 是自己的 work 窗口；别的客户端和用户窗口只用来避开重名。已经符合
+    # 新格式的名字保持原样，所以这一步是幂等的，正常重连不会反复 rename。
+    renames = _tmux_work_renames(windows, owner, work_name, claimed or None)
+    if renames:
+        rename_script = "; ".join(
+            f"tmux rename-window -t {shlex.quote(wid)} {shlex.quote(name)}"
+            for wid, name in renames)
+        rename_script += (f"; printf '\\nKCWINDOWS\\n'; "
+                          f"tmux list-windows -t {q} -F '{fmt}'")
+        with contextlib.suppress(Exception):
+            renamed = await _tmux_plain_run(p, s, shell, rename_script,
+                                            TMUX_SHELL_TIMEOUT)
+            after = _tmux_parse_windows(_tmux_section(
+                [ANSI.sub("", ln).strip() for ln in renamed["body"]],
+                "KCWINDOWS"))
+            if after:
+                windows = after
+    claimed_win = next((w for w in windows if w["id"] == claimed), None)
+    if claimed_win is None:
+        claimed_win = next(iter(_tmux_work_windows(windows, owner)), None)
+    actual_work_name = (claimed_win["name"] if claimed_win is not None
+                        else work_name)
     line = next((ln for ln in body if ln.startswith("KCCONTROL|")), "")
     fields = line.split("|")
     fresh = {"session": sess, "owner": owner, "prefix": prefix,
-             "work_name": work_name, "created": not exists,
+             "work_name": actual_work_name, "work_base": work_name,
+             "created": not exists,
              "control_name": None, "control_window": None,
              "control_index": None, "control_pane": None, "control_rect": None}
     if len(fields) >= 7 and fields[1] and fields[2]:
@@ -6193,8 +6315,8 @@ async def _tmux_attach(p: Page, s: dict, shell: dict, tm: dict) -> bool:
     return False
 
 
-async def _tmux_enter_mode(p: Page, s: dict, tag: str | None, temp: bool,
-                           preferred: str | None = None) -> dict:
+async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
+                           temp: bool) -> dict:
     """探测 tmux → 建/复用会话 → attach。失败时不静默：返回 error 供上层说明。"""
     shell = await _ensure_shell(p, s)
     out = await _tmux_plain_run(p, s, shell, _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
@@ -6214,19 +6336,21 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None, temp: bool,
         return {"version": info["version"], "state": None,
                 "error": "tab 已经在另一个 tmux client 里（不是本服务器启动的）；"
                          "为避免把按键打进用户的 pane，没有接管。请先 detach 或换一个 tab。"}
-    sess, exists, owner = await _tmux_pick_session(p, s, shell, tag, temp, preferred)
+    sess, exists, owner = await _tmux_pick_session(p, s, shell, tag, temp)
     tm = await _tmux_configure(p, s, shell, sess, owner, exists, tag, temp)
     if not await _tmux_attach(p, s, shell, tm):
         if not exists:
             with contextlib.suppress(Exception):
-                # 只清理刚由本服务器建出来的会话；万一用户在这几秒里已经在里面
-                # 开了自己的 pane（没有 @agent_state），宁可留下会话也不误杀。
+                # 只清理刚由本服务器建出来的会话：会话是共享的，只要里面出现了任何
+                # 不是本 owner 的 pane（另一个客户端、用户手开的），就绝不 kill。
+                owner_q = shlex.quote(owner)
                 await _tmux_plain_run(
                     p, s, shell,
-                    "if tmux list-panes -s -t " + shlex.quote(sess)
-                    + " -F '#{@agent_state}' 2>/dev/null | grep -q '^$'; "
-                    "then printf 'KCFOREIGN\\n'; "
-                    f"else tmux kill-session -t {shlex.quote(sess)}; fi",
+                    "foreign=$(tmux list-panes -s -t " + shlex.quote(sess)
+                    + " -F '#{@agent_owner}' 2>/dev/null | awk -v o=" + owner_q
+                    + " '$0 != o {print; exit}'); "
+                    "if [ -n \"$foreign\" ]; then printf 'KCFOREIGN\\n'; "
+                    "else tmux kill-session -t " + shlex.quote(sess) + "; fi",
                     TMUX_SHELL_TIMEOUT)
         raise RuntimeError("tmux 会话已建好，但 attach 后读不到状态栏标记；"
                            "没有把它当成 tmux 模式，也没有继续键入。"
@@ -6300,9 +6424,10 @@ def _tmux_note(info: dict | None) -> str:
         else:
             where = (f"控制 pane {ctrl}（窗口 {st.get('control_name') or '?'}）；"
                      if ctrl else "控制 pane 尚未建立（降级时才建）；")
+        name = st.get("work_name") or "<client-prefix>-<session_tag>"
         return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
                 + where
-                + "任务在 dsh-<tag> 工作窗口的 pane 里并行执行（每窗 4 个），"
+                + f"任务在 {name} 工作窗口的 pane 里并行执行（每窗 4 个），"
                 "带外不可用时才另建控制 pane 走屏幕通道。" + extra)
     note = (info.get("note") or "").strip()
     if note:
@@ -6353,7 +6478,7 @@ async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
         if not _at_prompt(data):
             raise RuntimeError("tab 在重新 attach 前被别的输入占用了；没有键入。")
         sess, exists, owner = await _tmux_pick_session(
-            p, s, shell, tm.get("tag"), bool(tm.get("temp")), tm["session"])
+            p, s, shell, tm.get("tag"), bool(tm.get("temp")))
         fresh = await _tmux_configure(p, s, shell, sess, owner, exists,
                                       tm.get("tag"), bool(tm.get("temp")))
         if not await _tmux_attach(p, s, shell, fresh):
@@ -6416,6 +6541,9 @@ async def _tmux_create_control(p: Page, s: dict, tm: dict) -> dict:
     向当前 pane 盲打。窗口标 @agent_window=control，不进工作窗口池，也不占主工作
     窗口的位置；带外恢复并稳定一个宽限期后由 _tmux_maybe_retire_control 回收。"""
     name = f"kcctl-{uuid.uuid4().hex[:8]}"
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    tm["owner"] = owner
+    qowner = shlex.quote(owner)
     data = await p.call("read", s["id"])
     if not _tmux_status_line(data):
         raise RuntimeError("tab 已不在 tmux 界面里（状态栏标记消失）；"
@@ -6440,10 +6568,13 @@ async def _tmux_create_control(p: Page, s: dict, tm: dict) -> dict:
             f"无法确认新建的 tmux 控制窗（{name}）；降级通道需要它，"
             "没有向任何 pane 键入命令。请用 read_terminal 查看 tab 当前界面。")
     # 新窗口只有一个 pane，刚才读到的活动 pane 就是它。标记同样走 command mode。
+    # 窗口和 pane 都写 @agent_owner：共享会话里别的客户端据此避开它。
     await _tmux_command_mode(
         p, s, tm,
         f"set-option -w -t {name} @agent_window {TMUX_CONTROL_KIND} ; "
-        f"set-option -p -t {pane} @agent_state {TMUX_CONTROL_STATE}")
+        f"set-option -w -t {name} @agent_owner {qowner} ; "
+        f"set-option -p -t {pane} @agent_state {TMUX_CONTROL_STATE} ; "
+        f"set-option -p -t {pane} @agent_owner {qowner}")
     tm.update({"control_name": name, "control_window": None,
                "control_index": None, "control_pane": pane,
                "control_rect": None})
@@ -6661,11 +6792,12 @@ async def _tmux_control(p: Page, s: dict, tm: dict, script: str,
                                           readonly=readonly)
 
 
-TMUX_WIN_FMT = ("#{window_id}|#{window_index}|#{window_name}|#{@agent_window}")
+TMUX_WIN_FMT = ("#{window_id}|#{window_index}|#{window_name}|#{@agent_window}|"
+                "#{@agent_owner}")
 TMUX_PANE_FMT = ("#{window_id}|#{pane_id}|#{pane_index}|#{pane_current_command}|"
                  "#{pane_in_mode}|#{@agent_state}|#{@agent_since}|#{@agent_task}|"
                  "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|"
-                 "#{@agent_done}")
+                 "#{@agent_done}|#{@agent_owner}")
 
 
 _TMUX_CONTROL_KEYS = ("control_window", "control_pane", "control_name",
@@ -6682,18 +6814,27 @@ def _tmux_clear_control(tm: dict) -> bool:
 
 
 def _tmux_apply_control(tm: dict, windows: list[dict],
-                        panes: list[dict]) -> bool:
+                        panes: list[dict], owner: str) -> bool:
     """用一次 live 查询刷新 tm 里的控制 pane 记录，返回是否有变化。
 
     控制 pane 的矩形会随窗口布局变化，持久化的旧值可能过期；cursor 回退判定依赖
     它，所以每次取窗口/pane 表时顺手校准。控制窗是独立窗口（@agent_window=control，
-    不属于工作窗口），因此必须在全部 pane 里找，不能只扫 work 窗口。找不到就清空
-    记录并返回 True，让调用方把这次变化写回状态文件。"""
+    不属于工作窗口），因此必须在全部 pane 里找，不能只扫 work 窗口。只认窗口和 pane
+    级 @agent_owner 都是自己的：共享会话里别的客户端的控制 pane 绝不能被接管。
+    找不到就清空记录并返回 True，让调用方把这次变化写回状态文件。"""
+    own_windows = {w["id"] for w in windows
+                   if w.get("kind") == TMUX_CONTROL_KIND
+                   and w.get("owner") == owner}
     ctl = next((p for p in panes
                 if p["id"] == tm.get("control_pane")
-                and p["state"] == TMUX_CONTROL_STATE), None)
+                and p["state"] == TMUX_CONTROL_STATE
+                and p.get("owner") == owner
+                and p["window"] in own_windows), None)
     if ctl is None:
-        ctl = next((p for p in panes if p["state"] == TMUX_CONTROL_STATE), None)
+        ctl = next((p for p in panes
+                    if p["state"] == TMUX_CONTROL_STATE
+                    and p.get("owner") == owner
+                    and p["window"] in own_windows), None)
     win = next((w for w in windows if w["id"] == ctl["window"]), None) if ctl else None
     if ctl is None or win is None:
         return _tmux_clear_control(tm)
@@ -6738,27 +6879,44 @@ async def _tmux_maybe_retire_control(p: Page, s: dict, tm: dict,
         return
     if now - float(since) < TMUX_CONTROL_RETIRE_GRACE:
         return
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    qowner = shlex.quote(owner)
     qp = shlex.quote(pane)
     shells = "|".join(sorted(TMUX_SHELLS))
     script = (
         f"cur=$(tmux display-message -p -t {qp} "
         "'#{pane_current_command}|#{pane_in_mode}|#{@agent_state}|#{window_id}|"
-        "#{@agent_window}' 2>/dev/null); "
+        "#{@agent_owner}' 2>/dev/null); "
         "if [ -z \"$cur\" ]; then "
         f"w={shlex.quote(tm.get('control_window') or '')}; "
-        # 旧状态里记录可能指向工作窗：只清真正的控制窗标记，工作窗绝不碰。
+        # 旧状态里记录可能指向工作窗：只清真正的、属于本客户端的控制窗标记；
+        # 工作窗和别的客户端的控制窗绝不碰。
         "if [ -n \"$w\" ]; then "
-        "kind=$(tmux display-message -p -t \"$w\" '#{@agent_window}' 2>/dev/null); "
-        "[ \"$kind\" = " + TMUX_CONTROL_KIND + " ] && "
-        "tmux set-option -w -t \"$w\" -u @agent_window 2>/dev/null; fi; "
+        "kw=$(tmux display-message -p -t \"$w\" "
+        "'#{@agent_window}|#{@agent_owner}' 2>/dev/null); "
+        "kind=${kw%%|*}; wown=${kw#*|}; "
+        "[ \"$kind\" = " + TMUX_CONTROL_KIND + " ] && [ \"$wown\" = " + qowner + " ] && { "
+        "tmux set-option -w -t \"$w\" -u @agent_window 2>/dev/null; "
+        "tmux set-option -w -t \"$w\" -u @agent_owner 2>/dev/null; }; fi; "
         "printf 'KCGONE\\n'; exit 0; fi; "
         # 逐段取值而不用 case 匹配整行：窗口 id / 状态都可能是空的。
         "cmd=${cur%%|*}; rest=${cur#*|}; mode=${rest%%|*}; rest=${rest#*|}; "
-        "state=${rest%%|*}; rest=${rest#*|}; w=${rest%%|*}; rest=${rest#*|}; "
-        "kind=${rest%%|*}; "
+        "state=${rest%%|*}; rest=${rest#*|}; w=${rest%%|*}; pown=${rest#*|}; "
         f"case \"$cmd\" in {shells}) ;; *) printf 'KCSKIP\\n'; exit 0 ;; esac; "
+        # 记录里的 pane 已经明确属于别的客户端：只清掉自己的记录，绝不 kill。
+        "if [ -n \"$pown\" ] && [ \"$pown\" != " + qowner + " ]; then "
+        "printf 'KCGONE\\n'; exit 0; fi; "
         "if [ \"$mode\" != 0 ] || [ \"$state\" != control ] "
-        "|| [ \"$kind\" != " + TMUX_CONTROL_KIND + " ]; then "
+        "|| [ \"$pown\" != " + qowner + " ]; then "
+        "printf 'KCSKIP\\n'; exit 0; fi; "
+        # 窗口也必须属于本客户端，且仍是控制窗：共享会话里别的客户端的窗口不碰。
+        "kw=$(tmux display-message -p -t \"$w\" "
+        "'#{@agent_window}|#{@agent_owner}' 2>/dev/null); "
+        "kind=${kw%%|*}; wown=${kw#*|}; "
+        "if [ -n \"$wown\" ] && [ \"$wown\" != " + qowner + " ]; then "
+        "printf 'KCGONE\\n'; exit 0; fi; "
+        "if [ \"$kind\" != " + TMUX_CONTROL_KIND + " ] "
+        "|| [ \"$wown\" != " + qowner + " ]; then "
         "printf 'KCSKIP\\n'; exit 0; fi; "
         "n=$(tmux list-panes -t \"$w\" -F '#{pane_id}' 2>/dev/null "
         "| awk 'END{print NR+0}'); "
@@ -6766,6 +6924,7 @@ async def _tmux_maybe_retire_control(p: Page, s: dict, tm: dict,
         "tmux kill-window -t \"$w\" && printf 'KCKILLED\\n'; "
         "else if tmux kill-pane -t " + qp + "; then "
         "tmux set-option -w -t \"$w\" -u @agent_window 2>/dev/null; "
+        "tmux set-option -w -t \"$w\" -u @agent_owner 2>/dev/null; "
         "printf 'KCPARTIAL\\n'; fi; fi")
     try:
         out = await _tmux_oob_run(p, s, tm, script,
@@ -6801,23 +6960,93 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
     if cut is None:
         return _tmux_parse_windows(body), []
     windows, panes = _tmux_parse_windows(body[:cut]), _tmux_parse_panes(body[cut + 1:])
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    tm["owner"] = owner
+    work_name = tm.get("work_name") or ""
+    # 新状态直接带 work_base；上一版状态有 tag/temp，可以按当前身份重算。两者都没
+    # 有的极老状态不猜名字，跳过改名迁移（work_name 仍用于按名认领）。
+    work_base = tm.get("work_base") or ""
+    if not work_base and (tm.get("tag") or tm.get("temp")):
+        work_base = _tmux_work_name(tm.get("tag"), bool(tm.get("temp")))
+    work_names = {n for n in (work_name, work_base) if n}
+    control_name = tm.get("control_name") or ""
+    stamps: list[str] = []
+    state_dirty = False
+
+    def stamp_window(w: dict) -> None:
+        if not w.get("owner"):
+            w["owner"] = owner
+            stamps.append(
+                f"tmux set-option -w -t {shlex.quote(w['id'])} "
+                f"@agent_owner {shlex.quote(owner)}")
+
+    # 旧版本没有窗口/pane 级 owner。工作窗口按名字认领（名字里含本身份的 prefix+tag）；
+    # 控制窗只有状态文件记录的 pane 正好在它里面、且名字对得上时才认领。共享会话里
+    # 其余无主窗口可能是用户或另一个客户端的，一律不碰。
+    for w in windows:
+        if w.get("owner"):
+            continue
+        if w.get("kind") == TMUX_WORK_KIND:
+            if w.get("name") in work_names:
+                stamp_window(w)
+        elif w.get("kind") == TMUX_CONTROL_KIND:
+            ctl = next((x for x in panes if x["id"] == tm.get("control_pane")), None)
+            if control_name and w.get("name") == control_name \
+                    and ctl is not None and ctl["window"] == w["id"]:
+                stamp_window(w)
+    work_ids = {w["id"] for w in windows
+                if w.get("kind") == TMUX_WORK_KIND and w.get("owner") == owner}
+    control_ids = {w["id"] for w in windows
+                   if w.get("kind") == TMUX_CONTROL_KIND and w.get("owner") == owner}
+    # 旧版本的 agent pane 没有 pane 级 owner：窗口已经是自己的，就给带状态标记的
+    # pane 补上；控制窗里只补状态文件记录的那一格。用户手开的 pane 没有 @agent_state。
+    for x in panes:
+        if x.get("owner") or not x.get("state"):
+            continue
+        if x["window"] in work_ids or (x["window"] in control_ids
+                                       and x["id"] == tm.get("control_pane")):
+            x["owner"] = owner
+            stamps.append(
+                f"tmux set-option -p -t {shlex.quote(x['id'])} "
+                f"@agent_owner {shlex.quote(owner)}")
     # 旧状态迁移：老版本把控制 pane 放在工作窗口里。服务重启后 tab 可能仍 attach 着，
     # 不会走 _tmux_configure，所以每次 live 查询顺手把这类 pane 改标 idle，让它回到
     # 任务池；独立控制窗（@agent_window=control）里的 control pane 不受影响。
-    work_ids = {w["id"] for w in _tmux_work_windows(windows)}
     legacy = [x for x in panes
-              if x["state"] == TMUX_CONTROL_STATE and x["window"] in work_ids]
+              if x["window"] in work_ids and x["state"] == TMUX_CONTROL_STATE
+              and x.get("owner") in ("", owner)]
     if legacy:
         now = int(time.time())
-        script = "; ".join(
-            f"tmux set-option -p -t {shlex.quote(x['id'])} @agent_state idle; "
-            f"tmux set-option -p -t {shlex.quote(x['id'])} @agent_since {now}"
-            for x in legacy)
-        with contextlib.suppress(Exception):
-            await _tmux_control_locked(p, s, tm, script)
         for x in legacy:
+            stamps.append(
+                f"tmux set-option -p -t {shlex.quote(x['id'])} @agent_state idle; "
+                f"tmux set-option -p -t {shlex.quote(x['id'])} @agent_since {now}")
             x["state"], x["since"] = "idle", float(now)
-    if _tmux_apply_control(tm, windows, panes) and s.get("id"):
+    # 旧版本的工作窗口可能还叫 work。已 attach 的 tab 不一定再走 _tmux_configure，
+    # 所以 live 查询也顺手按新格式改名；只动 owner 是自己的 work 窗口。
+    work_windows = _tmux_work_windows(windows, owner)
+    claimed = next((w["id"] for w in work_windows
+                    if work_base and w.get("name") == work_base), None)
+    if claimed is None and work_windows:
+        claimed = min(work_windows, key=lambda w: int(w.get("index") or 0))["id"]
+    for wid, name in (_tmux_work_renames(windows, owner, work_base, claimed)
+                      if work_base else []):
+        stamps.append(
+            f"tmux rename-window -t {shlex.quote(wid)} {shlex.quote(name)}")
+        hit = next((w for w in windows if w["id"] == wid), None)
+        if hit is not None:
+            hit["name"] = name
+        if wid == claimed:
+            tm["work_name"] = name
+            state_dirty = True
+    if work_base and tm.get("work_base") != work_base:
+        tm["work_base"] = work_base
+        state_dirty = True
+    if stamps:
+        with contextlib.suppress(Exception):
+            await _tmux_control_locked(p, s, tm, "; ".join(stamps))
+    if (_tmux_apply_control(tm, windows, panes, owner) or state_dirty) \
+            and s.get("id"):
         _write_tmux(s["id"], tm)
     return windows, panes
 
@@ -6844,7 +7073,7 @@ async def _tmux_wait_pane_ready(p: Page, s: dict, tm: dict, pane: str,
     return False
 
 
-def _tmux_busy_marks(expr: str, task_id: str, now: int) -> str:
+def _tmux_busy_marks(expr: str, task_id: str, now: int, owner: str) -> str:
     # expr 是 pane id 的 shell 表达式（"$p" 或字面量）
     return "; ".join([
         f"tmux set-option -p -t {expr} @agent_state busy",
@@ -6852,6 +7081,7 @@ def _tmux_busy_marks(expr: str, task_id: str, now: int) -> str:
         f"tmux set-option -p -t {expr} @agent_task {shlex.quote(task_id)}",
         f"tmux set-option -p -t {expr} @agent_rc ''",
         f"tmux set-option -p -t {expr} @agent_done ''",
+        f"tmux set-option -p -t {expr} @agent_owner {shlex.quote(owner)}",
         f"tmux select-pane -t {expr} -T {shlex.quote('busy ' + task_id)}",
     ])
 
@@ -6863,16 +7093,21 @@ def _tmux_send_cmd(expr: str, send: str, fail: str = "KCSENDFAIL") -> str:
             f"tmux send-keys -t {expr} Enter ) || printf '{fail}\\n'")
 
 
-def _tmux_focus_probe(session_q: str) -> str:
-    """创建窗口/pane 之前判定当前活动 pane 是不是 agent 自己的（带 @agent_state）。
+def _tmux_focus_probe(session_q: str, owner: str) -> str:
+    """创建窗口/pane 之前判定当前活动 pane 是不是本客户端自己的。
 
-    判定放在创建同一条 tmux 命令里，避免多一次往返和竞态。取的是会话的当前活动
-    pane：带外路径下命令在 tmux 之外执行，不能拿本进程的 pane；降级路径下活动 pane
-    就是控制 pane（agent 自己的），同样成立。末尾不带分号，由调用方决定分隔符。"""
+    带 @agent_state 还不够：共享会话里另一个客户端的任务 pane 也有这个标记。必须
+    pane 级 @agent_owner 也等于自己，才允许把焦点跟过去；用户手开的 pane（没有
+    标记）和别的客户端的 pane 上绝不抢焦点。判定放在创建同一条 tmux 命令里，避免
+    多一次往返和竞态。取的是会话的当前活动 pane：带外路径下命令在 tmux 之外执行，
+    不能拿本进程的 pane；降级路径下活动 pane 就是控制 pane（agent 自己的），同样
+    成立。末尾不带分号，由调用方决定分隔符。"""
+    qowner = shlex.quote(owner)
     return (f"kc_cur=$(tmux display-message -p -t {session_q} '#{{pane_id}}' "
             "2>/dev/null); kc_agent=0; "
             "case \"$(tmux show-options -p -t \"$kc_cur\" @agent_state 2>/dev/null)\" in "
-            "@agent_state*) kc_agent=1 ;; esac")
+            f"@agent_state*) [ \"$(tmux show-options -p -t \"$kc_cur\" @agent_owner "
+            f"2>/dev/null)\" = \"@agent_owner {qowner}\" ] && kc_agent=1 ;; esac")
 
 
 def _tmux_focus_follow(window_expr: str, pane_expr: str) -> str:
@@ -6894,43 +7129,51 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
     新工作窗口的第 0 格就是任务 pane，不再需要“先标控制 pane 再 split 出任务格”。
     带外不可用、必须走屏幕通道时，控制 pane 早已在独立窗口里，不参与这里的分配。"""
     windows, panes = await _tmux_live_locked(p, s, tm)
-    plan = _tmux_plan_pane(windows, panes)
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    plan = _tmux_plan_pane(windows, panes, owner)
     task_id = f"task-{uuid.uuid4().hex[:8]}"
     now = int(time.time())
     launch = "; " + _tmux_send_cmd('"$p"', send) if send is not None else ""
     q = shlex.quote(tm["session"])
+    qowner = shlex.quote(owner)
     pane = ""
     if plan["action"] == "reuse":
         pane = plan["pane"]
         out = await _tmux_control_locked(
-            p, s, tm, _tmux_busy_marks(shlex.quote(pane), task_id, now)
+            p, s, tm, _tmux_busy_marks(shlex.quote(pane), task_id, now, owner)
             + ("; " + _tmux_send_cmd(shlex.quote(pane), send)
                if send is not None else ""))
     elif plan["action"] == "split":
         out = await _tmux_control_locked(
             p, s, tm,
-            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q) + "; "
+            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q, owner) + "; "
             + f"p=$(tmux split-window -d {plan['dir']} -t {shlex.quote(plan['target'])} "
             "-P -F '#{pane_id}'); "
+            # split 失败时 p 为空；空 target 会落到当前 pane 上，绝不能这样标记。
+            "if [ -n \"$p\" ]; then "
             f"tmux set-option -w -t {shlex.quote(plan['window'])} automatic-rename off; "
-            + _tmux_busy_marks('"$p"', task_id, now)
+            + _tmux_busy_marks('"$p"', task_id, now, owner)
             + "; " + _tmux_focus_follow(shlex.quote(plan["window"]), '"$p"') + launch
-            + "; printf 'KCPANE=%s\\n' \"$p\"")
+            + "; fi; printf 'KCPANE=%s\\n' \"$p\"")
         pane = next((ln.split("=", 1)[1].strip() for ln in out["body"]
                      if ln.startswith("KCPANE=")), "")
     else:
-        name = _tmux_next_work_name(windows, tm.get("work_name") or "work")
+        name = _tmux_next_work_name(
+            windows, tm.get("work_base") or tm.get("work_name") or "work")
         out = await _tmux_control_locked(
             p, s, tm,
-            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q) + "; "
-            + f"wp=$(tmux new-window -d -t {q} "
+            _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q, owner) + "; "
+            + f"wp=$(tmux new-window -d -t {q}: "
             f"-n {shlex.quote(name)} -P -F '#{{window_id}}|#{{pane_id}}'); "
             "w=${wp%%|*}; p=${wp#*|}; "
+            # new-window 失败时 w/p 为空；空 target 会落到当前窗口/pane 上。
+            "if [ -n \"$w\" ] && [ -n \"$p\" ]; then "
             "tmux set-option -w -t \"$w\" automatic-rename off; "
             f"tmux set-option -w -t \"$w\" @agent_window {TMUX_WORK_KIND}; "
-            + _tmux_busy_marks('"$p"', task_id, now)
+            f"tmux set-option -w -t \"$w\" @agent_owner {qowner}; "
+            + _tmux_busy_marks('"$p"', task_id, now, owner)
             + "; " + _tmux_focus_follow('"$w"', '"$p"') + launch
-            + "; printf 'KCWIN=%s KCPANE=%s\\n' \"$w\" \"$p\"")
+            + "; fi; printf 'KCWIN=%s KCPANE=%s\\n' \"$w\" \"$p\"")
         for ln in out["body"]:
             m = re.search(r"KCPANE=(\S+)", ln)
             if m:
@@ -6955,7 +7198,7 @@ class _TmuxAllocRequest:
 
 def _tmux_batch_plans(windows: list[dict], panes: list[dict],
                       reqs: list[_TmuxAllocRequest], now: int,
-                      work_name: str = "work") -> list[dict]:
+                      work_name: str = "work", owner: str = "") -> list[dict]:
     """按顺序在快照上模拟 _tmux_plan_pane，得到每个请求的分配计划。
     新 pane / 新窗口用 %batchN / @batchN 占位，脚本里对应 $pN / $wN。新窗口的第 0 格
     本身就是任务 pane，所以模拟时直接把它以 busy 状态放进快照；不这样做，下一个请求
@@ -6965,7 +7208,7 @@ def _tmux_batch_plans(windows: list[dict], panes: list[dict],
     next_index = max((int(x.get("index") or 0) for x in w), default=0) + 1
     plans = []
     for i, req in enumerate(reqs):
-        plan = _tmux_plan_pane(w, p)
+        plan = _tmux_plan_pane(w, p, owner)
         task_id = f"task-{uuid.uuid4().hex[:8]}"
         if plan["action"] == "reuse":
             pane = next(x for x in p if x["id"] == plan["pane"])
@@ -6987,7 +7230,7 @@ def _tmux_batch_plans(windows: list[dict], panes: list[dict],
                 new = dict(target, top=target["top"] + half + 1,
                            height=oldh - half - 1)
             new.update(id=f"%batch{i}", state="busy", since=now, task=task_id,
-                       cmd="bash", mode="0")
+                       cmd="bash", mode="0", owner=owner)
             p.append(new)
             plans.append({"req": req, "plan": plan, "task": task_id,
                           "pane": f"%batch{i}", "new_pane": f"%batch{i}",
@@ -7001,9 +7244,9 @@ def _tmux_batch_plans(windows: list[dict], panes: list[dict],
             p.append({"window": wid, "id": f"%batch{i}", "index": "0",
                       "cmd": "bash", "mode": "0", "state": "busy",
                       "since": now, "task": task_id, "left": 0, "top": 0,
-                      "width": width, "height": height})
+                      "width": width, "height": height, "owner": owner})
             w.append({"id": wid, "index": str(next_index),
-                      "name": name, "kind": TMUX_WORK_KIND})
+                      "name": name, "kind": TMUX_WORK_KIND, "owner": owner})
             next_index += 1
             plans.append({"req": req, "plan": plan, "task": task_id,
                           "pane": f"%batch{i}", "new_pane": f"%batch{i}",
@@ -7019,8 +7262,10 @@ def _tmux_batch_expr(pid: str) -> str:
     return shlex.quote(pid)
 
 
-def _tmux_batch_script(plans: list[dict], session: str, now: int) -> str:
+def _tmux_batch_script(plans: list[dict], session: str, now: int,
+                       owner: str = "") -> str:
     q = shlex.quote(session)
+    qowner = shlex.quote(owner)
     parts = []
     for i, item in enumerate(plans):
         plan, task, req = item["plan"], item["task"], item["req"]
@@ -7028,7 +7273,7 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int) -> str:
         if plan["action"] == "reuse":
             qp = shlex.quote(item["pane"])
             parts.append(
-                _tmux_busy_marks(qp, task, now) + "; "
+                _tmux_busy_marks(qp, task, now, owner) + "; "
                 + _tmux_send_cmd(qp, req.send, fail)
                 + f"; printf 'KCPANE-{i}=%s\\n' {qp}")
         elif plan["action"] == "split":
@@ -7037,28 +7282,32 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int) -> str:
             parts.append(
                 f"p{i}=$(tmux split-window -d {plan['dir']} -t {target} "
                 "-P -F '#{pane_id}'); "
+                f"if [ -n \"$p{i}\" ]; then "
                 f"tmux set-option -w -t {window} automatic-rename off; "
-                + _tmux_busy_marks(f'"$p{i}"', task, now) + "; "
+                + _tmux_busy_marks(f'"$p{i}"', task, now, owner) + "; "
                 + _tmux_focus_follow(window, f'"$p{i}"') + "; "
                 + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
-                + f"; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
+                + f"; fi; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
         else:
             name = shlex.quote(item.get("new_name") or "work")
             parts.append(
-                f"wp{i}=$(tmux new-window -d -t {q} -n {name} "
+                f"wp{i}=$(tmux new-window -d -t {q}: -n {name} "
                 "-P -F '#{window_id}|#{pane_id}'); "
                 f"w{i}=${{wp{i}%%|*}}; p{i}=${{wp{i}#*|}}; "
+                f"if [ -n \"$w{i}\" ] && [ -n \"$p{i}\" ]; then "
                 f"tmux set-option -w -t \"$w{i}\" automatic-rename off; "
                 f"tmux set-option -w -t \"$w{i}\" @agent_window {TMUX_WORK_KIND}; "
-                + _tmux_busy_marks(f'"$p{i}"', task, now) + "; "
+                f"tmux set-option -w -t \"$w{i}\" @agent_owner {qowner}; "
+                + _tmux_busy_marks(f'"$p{i}"', task, now, owner) + "; "
                 + _tmux_focus_follow(f'"$w{i}"', f'"$p{i}"') + "; "
                 + _tmux_send_cmd(f'"$p{i}"', req.send, fail)
-                + f"; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
+                + f"; fi; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
     if any(item["plan"]["action"] != "reuse" for item in plans):
         # Every pane this batch is about to create settles history-limit on birth,
         # so the bump has to come first, in the same round trip. 焦点判定也放在最前：
         # 它必须反映创建前的活动 pane，而不是本批次已经切过去的那个。
-        parts.insert(0, _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q))
+        parts.insert(0, _tmux_history_ensure(q) + "; "
+                     + _tmux_focus_probe(q, owner))
     return "; ".join(parts)
 
 
@@ -7116,9 +7365,16 @@ class _TmuxAllocBatch:
                             continue
                         self.page = reqs[0].page
                         now = int(time.time())
-                        plans = _tmux_batch_plans(windows, panes, reqs, now,
-                                                  self.tm.get("work_name") or "work")
-                        script = _tmux_batch_script(plans, self.tm["session"], now)
+                        owner = (self.tm.get("owner")
+                                 or _tmux_owner(self.tm.get("tag"),
+                                                bool(self.tm.get("temp"))))
+                        plans = _tmux_batch_plans(
+                            windows, panes, reqs, now,
+                            self.tm.get("work_base")
+                            or self.tm.get("work_name") or "work",
+                            owner)
+                        script = _tmux_batch_script(plans, self.tm["session"], now,
+                                                    owner)
                         out = await _tmux_control_locked(self.page, self.s,
                                                          self.tm, script)
                         body = out["body"]
@@ -7165,8 +7421,12 @@ async def _tmux_mark_idle(p: Page, s: dict, tm: dict, pane: str,
                   f"tmux set-option -p -t {qp} @agent_task ''; "
                   f"tmux set-option -p -t {qp} @agent_rc "
                   f"{shlex.quote('' if rc is None else str(rc))}; "
-                  f"tmux set-option -p -t {qp} @agent_done ''; "
-                  f"tmux select-pane -t {qp} -T idle")
+                  f"tmux set-option -p -t {qp} @agent_done ''; ")
+        owner = tm.get("owner")
+        if owner:
+            script += (f"tmux set-option -p -t {qp} @agent_owner "
+                       f"{shlex.quote(owner)}; ")
+        script += f"tmux select-pane -t {qp} -T idle"
         await _tmux_control(p, s, tm, script)
     except Exception:
         return                      # 状态标记失败不能把任务结果吃掉
@@ -7687,8 +7947,9 @@ async def _tmux_reclaim_now(p: Page, s: dict, tm: dict) -> list[str]:
     """按 TTL 回收 pane。非主工作窗里的任务 pane 全部到期时整窗关闭；
     主工作窗永远保留。控制窗（降级路径才有）是独立窗口，不参与回收。"""
     windows, panes = await _tmux_live(p, s, tm)
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
     plan = _tmux_reclaim_plan(windows, panes, time.time(), TMUX_IDLE_TTL,
-                              tm.get("control_window"))
+                              tm.get("control_window"), owner=owner)
     window_of = {x["id"]: x["window"] for x in panes}
     killed: list[str] = []
     for pane in plan["panes"]:
@@ -7723,13 +7984,15 @@ async def _tmux_busy_panes(p: Page, s: dict, tm: dict,
         _windows, panes = await _tmux_live_locked(p, s, tm)
     else:
         _windows, panes = await _tmux_live(p, s, tm)
-    return [p for p in panes if p["state"] == "busy"]
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    return [p for p in panes
+            if p["state"] == "busy" and p.get("owner") == owner]
 
 
-def _tmux_primary_work(tm: dict, windows: list[dict]) -> str | None:
+def _tmux_primary_work(tm: dict, windows: list[dict], owner: str) -> str | None:
     """不自动关闭的那个工作窗口：老状态可能记在工作窗口上，新状态记的是独立控制窗
-    （不在 work_ids 里），那就退回索引最小的工作窗口。"""
-    work = _tmux_work_windows(windows)
+    （不在 work_ids 里），那就退回索引最小的工作窗口。只看本客户端 owner 的窗口。"""
+    work = _tmux_work_windows(windows, owner)
     if not work:
         return None
     recorded = tm.get("control_window")
@@ -7765,24 +8028,30 @@ async def _tmux_cleanup(p: Page, s: dict, tm: dict,
             # 不能和“正在往它里面敲命令”撞在一起。
             async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
                 await _tmux_maybe_retire_control(p, s, tm, kind)
-    busy = [p for p in panes if p["state"] == "busy"]
-    foreign = [p for p in panes if p["state"] == ""]
-    primary = _tmux_primary_work(tm, windows)
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    busy = [p for p in panes if p["state"] == "busy" and p.get("owner") == owner]
+    # 用户手开的 pane、另一个客户端的窗口/pane 都算 foreign：它们既不能被回收，
+    # 也阻止 kill-session 把共享会话整个端掉。
+    foreign = [p for p in panes if p.get("owner") != owner]
+    primary = _tmux_primary_work(tm, windows, owner)
     # 主工作窗至少留一格：清空它会让 tmux 关窗（唯一窗口时连会话一起消失），
     # tab 仍 attach 着就再也发不了命令。空闲 pane 全在回收名单里时保留最新的一格。
     anchor = None
     if primary:
         primary_panes = [p for p in panes if p["window"] == primary]
-        if primary_panes and all(p["state"] == "idle" for p in primary_panes):
+        if primary_panes and all(p.get("owner") == owner and p["state"] == "idle"
+                                 for p in primary_panes):
             anchor = max(primary_panes,
                          key=lambda p: (p["since"] or 0, p["id"]))["id"]
     killed = []
     closed: list[str] = []
     closed_ids: set[str] = set()
-    for w in _tmux_work_windows(windows):
+    for w in _tmux_work_windows(windows, owner):
         if w["id"] == primary:
             continue                    # 主工作窗是任务池的锚点，永不关闭
         mine = [p for p in panes if p["window"] == w["id"]]
+        if any(p.get("owner") != owner for p in mine):
+            continue                    # 用户 / 别的客户端的 pane：整窗保留
         tasks = [p for p in mine if p["state"] != TMUX_CONTROL_STATE]
         if not all(p["state"] == "idle" for p in tasks):
             continue                    # 还有 busy / 用户 pane：保留窗口
@@ -7794,8 +8063,8 @@ async def _tmux_cleanup(p: Page, s: dict, tm: dict,
         closed_ids.add(w["id"])
         killed += [p["id"] for p in mine if p["state"] == "idle"]
     for item in panes:
-        if item["state"] != "idle" or item["window"] in closed_ids \
-                or item["id"] == anchor:
+        if item["state"] != "idle" or item.get("owner") != owner \
+                or item["window"] in closed_ids or item["id"] == anchor:
             continue
         try:
             await ctl(p, s, tm, f"tmux kill-pane -t {shlex.quote(item['id'])}")
@@ -8284,18 +8553,25 @@ async def tmux_status(session: str | None = None,
         except Exception as e:
             return f"[{s['name']}] tmux 状态无法读取：{e}"
     cwin = tm.get("control_window")
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    # 会话是共享的：只报告本客户端的窗口，以及这些窗口里的 pane（用户可能在里面
+    # 手工 split 过一格，它没有 owner，但值得显示为 foreign）。
+    shown_windows = [w for w in windows if w.get("owner") == owner]
+    shown_ids = {w["id"] for w in shown_windows}
+    shown_panes = [x for x in panes
+                   if x.get("owner") == owner or x["window"] in shown_ids]
     lines = [f"[{s['name']}] tmux={tm.get('version') or '?'} session={tm['session']} "
              f"control-window={cwin or 'none'}"
              + (f" (index {tm.get('control_index')})" if cwin else "")
              + f" control-pane={tm.get('control_pane') or 'none'} "
              f"active-window={active or '?'} active-pane={active_pane or '?'}"
              + (" [on control pane]" if on_control else "")]
-    for w in windows:
+    for w in shown_windows:
         kind = w.get("kind") or "other"
         lines.append(f"  window {w['id']} #{w['index']} {w['name']} ({kind})")
-    if not panes:
+    if not shown_panes:
         lines.append("  (no panes)")
-    for x in panes:
+    for x in shown_panes:
         idle = (f"{int(time.time() - x['since'])}s"
                 if x["state"] == "idle" and x["since"] else "-")
         copy_mode = "yes" if x["mode"] == "1" else "no"

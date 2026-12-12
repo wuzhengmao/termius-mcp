@@ -1,8 +1,22 @@
 name: Publish to npm
 
-# 只允许手动触发：刻意不加 push / pull_request / release / schedule，
-# 任何提交都不会自动发包。
+# Two ways to publish:
+#
+#   1. Push a tag `v<version>` where <version> is the MCP project version from
+#      server.py's `__version__` (and the top CHANGELOG.md heading). One tag
+#      publishes BOTH packages, each at its own package.json version. The plugin
+#      package versions are independent of the tag and of each other.
+#
+#   2. workflow_dispatch (manual fallback): choose claude-code, deepseek-harness
+#      or both, plus an npm dist-tag. There is no git tag to check, but server.py
+#      and the top CHANGELOG heading must still agree.
+#
+# Every publish job runs `npm run verify` (= check && test && sync:check) before
+# `npm publish`, so a stale runtime copy or a failing test cannot be published.
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       package:
@@ -28,9 +42,111 @@ permissions:
   id-token: write
 
 jobs:
+  plan:
+    name: Resolve release plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      cc: ${{ steps.plan.outputs.cc }}
+      dsh: ${{ steps.plan.outputs.dsh }}
+      dist_tag: ${{ steps.plan.outputs.dist_tag }}
+      mcp_version: ${{ steps.plan.outputs.mcp_version }}
+      git_tag: ${{ steps.plan.outputs.git_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+
+      - name: Resolve packages and validate versions
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PACKAGE: ${{ inputs.package }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          # The MCP project version is the single source of truth. Every trigger
+          # checks it against the top CHANGELOG heading so the two cannot drift.
+          server_version="$(python3 -c 'import re; pat = re.compile(r"^__version__ = \"([^\"]+)\"", re.M); m = pat.search(open("server.py").read()); print(m.group(1) if m else "")')"
+          changelog_version="$(python3 -c 'import re; pat = re.compile(r"^## (\d+\.\d+\.\d+) - ", re.M); m = pat.search(open("CHANGELOG.md").read()); print(m.group(1) if m else "")')"
+          if [ -z "$server_version" ] || [ -z "$changelog_version" ]; then
+            echo "::error::could not read __version__ from server.py or the top version heading from CHANGELOG.md"
+            exit 1
+          fi
+          if [ "$server_version" != "$changelog_version" ]; then
+            echo "::error::server.py __version__ is ${server_version}, but the top CHANGELOG heading is ${changelog_version}"
+            exit 1
+          fi
+          echo "MCP project version: ${server_version} (matches the top CHANGELOG heading)."
+
+          cc=false
+          dsh=false
+          dist_tag=latest
+          git_tag=''
+
+          case "$EVENT_NAME" in
+            workflow_dispatch)
+              case "$INPUT_PACKAGE" in
+                claude-code)
+                  cc=true
+                  ;;
+                deepseek-harness)
+                  dsh=true
+                  ;;
+                both)
+                  cc=true
+                  dsh=true
+                  ;;
+                *)
+                  echo "::error::unknown package input: ${INPUT_PACKAGE:-<empty>}"
+                  exit 1
+                  ;;
+              esac
+              dist_tag="${INPUT_TAG:-latest}"
+              ;;
+            push)
+              git_tag="$REF_NAME"
+              case "$REF_NAME" in
+                v[0-9]*)
+                  tag_version="${REF_NAME#v}"
+                  if [ "$tag_version" != "$server_version" ]; then
+                    echo "::error::tag ${REF_NAME} does not match server.py __version__ ${server_version}"
+                    exit 1
+                  fi
+                  cc=true
+                  dsh=true
+                  echo "tag ${REF_NAME} matches the MCP project version; both packages will publish at their own package.json versions."
+                  ;;
+                *)
+                  echo "::error::unsupported tag '${REF_NAME}' (expected v<version>, the MCP project version)"
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "::error::unsupported event: ${EVENT_NAME}"
+              exit 1
+              ;;
+          esac
+
+          echo "cc=${cc}" >> "$GITHUB_OUTPUT"
+          echo "dsh=${dsh}" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=${dist_tag}" >> "$GITHUB_OUTPUT"
+          echo "mcp_version=${server_version}" >> "$GITHUB_OUTPUT"
+          echo "git_tag=${git_tag}" >> "$GITHUB_OUTPUT"
+          echo "release plan: cc=${cc} dsh=${dsh} dist_tag=${dist_tag} mcp_version=${server_version} tag=${git_tag:-<manual>}"
+
   publish-claude-code:
     name: Publish cc-termius-mcp
-    if: inputs.package == 'claude-code' || inputs.package == 'both'
+    needs: plan
+    if: needs.plan.outputs.cc == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -40,6 +156,9 @@ jobs:
       # 账号开了 2FA 时，CI 里必须用 Automation 类型的 token，
       # 或勾选了 Bypass 2FA 的 Granular token；普通 token 会 403。
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      MCP_VERSION: ${{ needs.plan.outputs.mcp_version }}
+      GIT_TAG: ${{ needs.plan.outputs.git_tag }}
+      NPM_DIST_TAG: ${{ needs.plan.outputs.dist_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -49,6 +168,22 @@ jobs:
         with:
           node-version: '22.19.0'
           registry-url: 'https://registry.npmjs.org'
+
+      - name: Report versions
+        shell: bash
+        run: |
+          echo "package: $(node -p "require('./package.json').name") @ $(node -p "require('./package.json').version")"
+          echo "MCP project version: ${MCP_VERSION}"
+          if [ -n "$GIT_TAG" ]; then
+            echo "trigger: tag ${GIT_TAG}"
+          else
+            echo "trigger: workflow_dispatch (manual)"
+          fi
+
+      - name: Verify before publish
+        # verify = check && test && sync:check；runtime 产物不一致或测试失败时
+        # 这一步就退出，后面的 publish 不会执行。
+        run: npm run verify
 
       - name: Refuse to publish an existing version
         shell: bash
@@ -63,8 +198,6 @@ jobs:
           echo "${package_name}@${package_version} 尚未发布，继续。"
 
       - name: Publish
-        env:
-          NPM_DIST_TAG: ${{ inputs.tag }}
         run: npm publish --tag "$NPM_DIST_TAG" --access public --provenance
 
       - name: Trigger npmmirror sync
@@ -92,7 +225,8 @@ jobs:
 
   publish-deepseek-harness:
     name: Publish dsh-termius-mcp
-    if: inputs.package == 'deepseek-harness' || inputs.package == 'both'
+    needs: plan
+    if: needs.plan.outputs.dsh == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -100,6 +234,9 @@ jobs:
         working-directory: plugins/deepseek-harness
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      MCP_VERSION: ${{ needs.plan.outputs.mcp_version }}
+      GIT_TAG: ${{ needs.plan.outputs.git_tag }}
+      NPM_DIST_TAG: ${{ needs.plan.outputs.dist_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -110,6 +247,22 @@ jobs:
           # 满足 package.json 的 engines: ^22.19.0 || >=24.0.0
           node-version: '22.19.0'
           registry-url: 'https://registry.npmjs.org'
+
+      - name: Report versions
+        shell: bash
+        run: |
+          echo "package: $(node -p "require('./package.json').name") @ $(node -p "require('./package.json').version")"
+          echo "MCP project version: ${MCP_VERSION}"
+          if [ -n "$GIT_TAG" ]; then
+            echo "trigger: tag ${GIT_TAG}"
+          else
+            echo "trigger: workflow_dispatch (manual)"
+          fi
+
+      - name: Verify before publish
+        # verify = check && test && sync:check；runtime 产物不一致或测试失败时
+        # 这一步就退出，后面的 publish 不会执行。
+        run: npm run verify
 
       - name: Refuse to publish an existing version
         shell: bash
@@ -124,8 +277,6 @@ jobs:
           echo "${package_name}@${package_version} 尚未发布，继续。"
 
       - name: Publish
-        env:
-          NPM_DIST_TAG: ${{ inputs.tag }}
         run: npm publish --tag "$NPM_DIST_TAG" --access public --provenance
 
       - name: Trigger npmmirror sync

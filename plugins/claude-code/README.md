@@ -152,12 +152,19 @@ npm run verify        # 语法检查 + 副本一致性 + 全部单测
 ## 发布
 
 插件发布到公网 npm（包名 `cc-termius-mcp`）。仓库的 `.github/workflows/publish.yml`
-只配置了 `workflow_dispatch`，**只支持手动触发**。
+在推送 `v<MCP 版本>` 标签（版本取自 `server.py` 的 `__version__`）时自动发布：一次发
+dsh 和 cc 两个包，各自按自己的 `package.json` 版本；单包发布用手动 `workflow_dispatch`
+（`package` 选 `claude-code`）。每个发布 job 都会先跑 `npm run verify`，测试或 runtime
+产物不一致时不会 publish。
 
 1. 把 `plugins/claude-code/package.json` 的 `version` 改成新版本，并同步
    `.claude-plugin/marketplace.json` 里同一条目的 `version`（单测会校验两者一致）。
-2. GitHub 仓库页面 → **Actions** → **Publish to npm** → **Run workflow**，
-   `package` 选 `claude-code`（或 `both`），再选 dist-tag（`latest` / `next`）。
+2. 发布（任选一种）：
+   - **tag 自动触发**：推送 `v<MCP 版本>`（例如 `v0.5.0`），tag 必须等于
+     `server.py` 的 `__version__`；两个包都按各自 `package.json` 的版本发布。
+   - **手动兜底（单包发布）**：GitHub 仓库页面 → **Actions** → **Publish to npm** →
+     **Run workflow**，`package` 选 `claude-code`（或 `both`），再选 dist-tag
+     （`latest` / `next`）。
 3. 用户端先 `/plugin marketplace update termius-mcp`，再 `/plugin update termius-mcp@termius-mcp`。
 
 `npm publish` 会依次触发 `prepublishOnly` → `npm run verify`（`check && test && sync:check`）

@@ -54,7 +54,7 @@ What that means in practice:
 | Execute | `run_command` types one command, waits for the prompt to return, and returns that command's output and its exit code (echo, prompt and the command text stripped). `run_bash` runs one line with **bash semantics** on any tab: on a Windows PowerShell/cmd/fish tab the line goes to Git Bash through a file, so `&&`, `||`, pipes, `$(...)` and redirections mean what they mean in bash; on a POSIX tab it is exactly `run_command` |
 | Shells | The interactive shell is identified per tab at runtime -- POSIX (bash/zsh/sh), PowerShell, cmd or fish -- never from the connection protocol, and the answer is cached. The exit code is read in that shell's own way: `$?` on POSIX, `$LASTEXITCODE`/`$?` on PowerShell, `ERRORLEVEL` on cmd, `$status` on fish. `shell_info` shows the identification; `reset_shell` forgets it and probes again |
 | Several hosts at once | `run_on_host` connects, claims, runs and releases by itself, over one host or a list of them, with per-host output and exit code, and optional repeat sampling |
-| tmux hosting | After the shell is up, tmux is probed (inside WSL on Windows, never native). When present the tab is attached to one session per host -- `agent`, or `agent-<tag>` when another `session_tag` owns `agent`. The first window is a single-pane **control window**; commands run in **task panes**, up to 4 per window (left/right, then right split, then left split; a fifth concurrent task opens a new window). Keystrokes are routed to the control window only, after a verified switch, so a human can sit on any task pane without the agent typing into it. Completion is the exit-code marker, never a prompt. A timed-out task keeps its pane; `tmux_status` shows the pool, `tmux_reclaim` clears idle panes. Without tmux the tab stays in plain mode, and `install_tmux` installs it only when the human agrees. `TERMIUS_TMUX=off` disables automatic probing/attaching |
+| tmux hosting | After the shell is up, tmux is probed (inside WSL on Windows, never native). When present the tab is attached to one shared session per host, always named `agent` -- every client and every `session_tag` uses it. Work windows are named `<client-prefix>-<session_tag>` (`dsh-tmux-mcp`, `cc-mti-platform`, ...; `-2`/`-3` for more, `<prefix>-tmp-<token>` for a temporary tab; a legacy `work` window is renamed in place to this format) and hold up to 4 task panes each (left/right, then right split, then left split; a fifth concurrent task opens another window). Window- and pane-level `@agent_owner` keeps each client's windows and panes isolated inside the shared session: one client never reuses, rewrites or reclaims another's. A **control pane** is created only when the out-of-band channel is unavailable; it lives in its own window, keystrokes are routed to it only after a verified switch, and it is reclaimed once the channel has been stable for a grace period. Completion is the exit-code marker, never a prompt. A timed-out task keeps its pane; `tmux_status` shows the pool, `tmux_reclaim` clears idle panes. Without tmux the tab stays in plain mode, and `install_tmux` installs it only when the human agrees. `TERMIUS_TMUX=off` disables automatic probing/attaching |
 | Root | `sudo=true` on `run_command`, `run_on_host` and `run_script`: Termius types its own saved password for the host; this server neither reads nor returns it |
 | Files | `put_file` and `get_file` stream through Termius' own SFTP channel: no terminal output, no 256 KB keyboard cap, and works for password-only hosts because it reuses the SSH connection Termius already holds. `run_script` uploads its multi-line script through the terminal on a POSIX host; on a local PowerShell tab the script is written to a file on this machine and run from there |
 | Session tags | Every tab tool accepts an optional `session_tag`. The full identity is `(client prefix, session_tag)`: the prefix comes from the process (`TERMIUS_CLIENT` / `CLAUDECODE` / `DSH_SESSION_ID`, else `agent`) and the tag from the call. Tabs are reused and isolated only within the exact pair, so a dsh caller and a cc caller using the same tag still never see, claim, reuse or close each other's tabs. Omitted, only one-shot work is possible: `run_command` / `run_script` (and `run_on_host` / `put_file` / `get_file` with a host) open a temporary tab or connection, run, and close it on success, failure or timeout; `open_local_tab`, claims, reads, sends, `rename_tab` and `close_*` are refused with an error naming `session_tag` |
@@ -131,28 +131,35 @@ After `connect_host`, `open_local_tab` (new tab) or `run_on_host` (new tab) gets
 server probes tmux. On Windows it probes tmux **inside WSL** (`wsl.exe -e sh -c ...`), never a
 native install.
 
-- **Present** — the tab is attached to one session per host: `agent`, or `agent-<tag>` when
-  another `session_tag` (or another client identity) already owns `agent`. The first window is
-  the **control window**: one pane, never split, always kept at a clean shell prompt. The
-  status bar carries `[[KCTMUX]]` and `>>KC:<window><<`, which is how the server knows where
-  the client is.
+- **Present** — the tab is attached to one shared session per host, always named `agent`.
+  Every client and every `session_tag` uses it; window- and pane-level `@agent_owner` keeps
+  one client's windows and panes isolated from another's. Work windows are named
+  `<client-prefix>-<session_tag>` (e.g. `dsh-tmux-mcp`, `cc-mti-platform`), with `-2`/`-3`
+  for more and `<prefix>-tmp-<token>` for a temporary tab with no tag. A work window left
+  at a legacy name (such as `work`) is renamed in place to this format when the tab
+  reconfigures or the next live pane snapshot is taken; only this client's own work
+  windows are touched. The status bar
+  carries `[[KCTMUX]]`, `>>KC:<window><<` and `>>KCP:<pane><<`, which is how the server
+  knows where the client is.
 - **Task panes** — `run_command` / `run_bash` / `run_script` / `run_on_host` allocate a pane,
   `tmux send-keys` the wrapped command into it, and poll `tmux capture-pane` for the same
   `kcrc` marker the plain path uses. Up to 4 panes per window, allocated left/right, then the
   right half up/down, then the left half up/down; a fifth concurrent task opens another
   window. Completion is decided by the marker only — pane borders and the status bar must not
   be mistaken for a missing prompt.
-- **Typing safety** — before every keystroke the server switches the client back to the
-  control window using the prefix read from `tmux show-options -g prefix` (never assumes
-  `C-b`) and the index read from `tmux list-windows` (never assumes 0/1), then confirms the
-  status-bar marker. If it cannot confirm, it returns an error and types nothing into any pane.
-  A human can switch to a task window at any time; the next agent command switches back on its
-  own. `send_key` in tmux mode delivers ctrl-c / q / esc to the running task pane (or to an
-  explicit `pane=`), not to whichever window is on screen.
+- **Typing safety** — a control pane exists only when the out-of-band channel is unavailable.
+  On that path, before every keystroke the server switches the client back to its own control
+  window using the prefix read from `tmux show-options -g prefix` (never assumes `C-b`) and the
+  index read from `tmux list-windows` (never assumes 0/1), then confirms the status-bar marker.
+  If it cannot confirm, it returns an error and types nothing into any pane. A human can switch
+  to a task window at any time; the next agent command switches back on its own. `send_key` in
+  tmux mode delivers ctrl-c / q / esc to the running task pane (or to an explicit `pane=`), not
+  to whichever window is on screen.
 - **Timeout and reuse** — a task still running at `timeout` returns the output produced so far
   as `status=running` and **keeps its pane**. Idle panes are reused; they are reclaimed after
   `TERMIUS_TMUX_IDLE_TTL` (default 600 s) or immediately with `tmux_reclaim`. A pane is never
-  killed while it is busy, in copy-mode, or if a human split it.
+  killed while it is busy, in copy-mode, if a human split it, or if it belongs to another
+  client.
 - **No tmux** — the tab stays in plain mode, unchanged, and the result says that tmux is absent.
   `install_tmux` installs it only when the human agrees; it uses the awslabs script, accepts an
   offline package, and installs into WSL on Windows. After success it re-probes and continues in
@@ -431,10 +438,13 @@ time from the repository root; bootstrap logs go to `<DSH_HOME>/logs/termius-mcp
 [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md) for requirements, the
 bootstrap flow and troubleshooting.
 
-Maintainers publish both plugin packages to npm. Releases are made by manually running the
-repository's `Publish to npm` GitHub Action (`.github/workflows/publish.yml`,
-`workflow_dispatch`), whose `package` input selects `claude-code`, `deepseek-harness` or
-`both`; the step-by-step instructions are in the "Publishing" section of
+Maintainers publish both plugin packages to npm. Pushing a `v<MCP-version>` tag triggers
+the repository's `Publish to npm` GitHub Action (`.github/workflows/publish.yml`), where
+the version is `server.py`'s `__version__`; one tag publishes both packages, each at its
+own `package.json` version. The same workflow keeps a manual `workflow_dispatch` fallback
+whose `package` input selects `claude-code`, `deepseek-harness` or `both` (single-package
+releases); every job runs `npm run verify` before publishing. The step-by-step
+instructions are in the "Publishing" section of
 [plugins/deepseek-harness/README.md](plugins/deepseek-harness/README.md) and
 [plugins/claude-code/README.md](plugins/claude-code/README.md).
 

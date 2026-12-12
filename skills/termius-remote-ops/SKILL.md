@@ -62,9 +62,13 @@ netstat -ano | grep 9222          # 有监听就正常
 
 连接主机 / 打开本机 tab 后，工具会先探测 tmux（Windows 探 WSL 里的，不探原生）：
 
-- **有 tmux**：tab 常驻 attach 到该主机的 agent 会话（默认 `agent`；被别的 `session_tag`
-  占用时改用 `agent-<tag>`）。会话第一个窗口是**控制窗**（单 pane、永不分割），命令在
-  任务 pane 里跑：每窗口最多 4 个（左右 → 右侧上下 → 左侧上下），第 5 个并发任务开新窗口。
+- **有 tmux**：tab 常驻 attach 到该主机唯一、且始终叫 `agent` 的共享会话——所有客户端、
+  所有 `session_tag` 都用它。工作窗按 `<客户端前缀>-<session_tag>` 命名（`dsh-…` /
+  `cc-…` / `agent-…`；更多窗口加 `-2`/`-3`，无 tag 的临时标签用 `<prefix>-tmp-<token>`），
+  窗口和 pane 都带 `@agent_owner`：一个客户端绝不复用、改写或回收另一个客户端的窗口或
+  pane。旧版本留下的 `work` 窗口在重连或下一次 tmux 查询时会自动改名到新格式（只动自己
+  owner 的 work 窗口）。命令在任务 pane 里跑：每窗口最多 4 个（左右 → 右侧上下 → 左侧上下），第 5 个
+  并发任务开新窗口。控制 pane 只在带外通道不可用时才临时建立（独立窗口）。
 - **没有 tmux**：不报错，照常 plain 模式，返回值里会说明。需要安装时**先问用户**，再调用
   `install_tmux`（可传离线安装包；Windows 只装进 WSL）。
 

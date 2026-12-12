@@ -118,8 +118,10 @@ npm run verify        # 语法检查 + 副本一致性 + 全部单测
 ## 发布
 
 插件发布到公网 npm（包名 `dsh-termius-mcp`）。仓库里的 `.github/workflows/publish.yml`
-只配置了 `workflow_dispatch`，**只支持手动触发**：不配置 `push` / `pull_request` /
-`release` 自动发布，任何提交都不会自动发包。
+在推送 `v<MCP 版本>` 标签（版本取自 `server.py` 的 `__version__`）时自动发布：一次发
+dsh 和 cc 两个包，各自按自己的 `package.json` 版本；单包发布用手动 `workflow_dispatch`
+（`package` 选 `deepseek-harness`）。每个发布 job 都会先跑 `npm run verify`
+（`check && test && sync:check`），测试或 runtime 产物不一致时不会 publish。
 
 ### 通过 GitHub Action 发布
 
@@ -130,10 +132,14 @@ npm run verify        # 语法检查 + 副本一致性 + 全部单测
    - 账号开启 2FA 时，普通 token 在 CI 里会直接 403：
      `Two-factor authentication or granular access token with bypass 2fa enabled is required to publish packages`。
 2. **bump 版本**：先在 `package.json` 里把 `version` 改成新版本。workflow 会在发布前
-   主动检查该版本是否已存在于 registry；存在就失败并提示 bump，避免白跑发布步骤。
-3. **手动触发**：打开 GitHub 仓库页面 → **Actions** → 左侧 **Publish to npm** →
-   **Run workflow**，`package` 选 `deepseek-harness`（发两个包就选 `both`），
-   再选 npm dist-tag（`latest` / `next`，默认 `latest`），然后运行。
+   主动检查该版本是否已存在于 registry；已存在就失败并提示 bump，避免白跑发布步骤。
+   MCP 项目版本（`server.py` 的 `__version__`）与两个插件包的版本相互独立。
+3. **发布**（任选一种）：
+   - **tag 自动触发**：推送 `v<MCP 版本>`（例如 `v0.5.0`），tag 必须等于
+     `server.py` 的 `__version__`；两个包都会按各自 `package.json` 的版本发布。
+   - **手动兜底（单包发布）**：GitHub 仓库页面 → **Actions** → 左侧 **Publish to npm**
+     → **Run workflow**，`package` 选 `deepseek-harness`（发两个包就选 `both`），
+     再选 npm dist-tag（`latest` / `next`，默认 `latest`），然后运行。
 
 workflow 用 `--provenance` 发布，因此需要 `permissions: id-token: write`（workflow 里
 已配置）和 `package.json` 的 `repository` 字段（已配置）。provenance 还要求 npm 能

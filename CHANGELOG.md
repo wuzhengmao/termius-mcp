@@ -1,15 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-13
 
 ### Added
 - **tmux hosting.** After a tab's shell is up, `connect_host`, `open_local_tab` and
   `run_on_host` probe tmux (inside WSL on Windows, never native). When present, the tab is
-  attached to one session per host (`agent`, or `agent-<tag>` when another `session_tag`
-  owns `agent`), so one host stays one tab. Commands from `run_command` / `run_bash` /
-  `run_script` / `run_on_host` run in the panes of those work windows: reuse an idle one
-  first, then split right, split the right pane downwards, split the left pane downwards
-  (four task panes per window), and open a new work window for a fifth concurrent task.
+  attached to one shared session per host, always named `agent`; every client and every
+  `session_tag` uses it, so one host stays one tab. Work windows are named
+  `<client-prefix>-<session_tag>` (`dsh-tmux-mcp`, `cc-mti-platform`, ...; `-2`/`-3` for
+  more, `<prefix>-tmp-<token>` for a temporary tab with no tag). A work window left at a
+  legacy name (such as `work`) is renamed in place to this format when the tab
+  reconfigures or the next live pane snapshot is taken; other clients' windows and the
+  user's windows are never renamed.
+  Window- and pane-level
+  `@agent_owner` keeps one client's windows and panes isolated inside the shared session:
+  one client never reuses, rewrites or reclaims another's. Commands from `run_command` /
+  `run_bash` / `run_script` / `run_on_host` run in the panes of those work windows: reuse
+  an idle one first, then split right, split the right pane downwards, split the left pane
+  downwards (four task panes per window), and open a new work window for a fifth
+  concurrent task.
   A **control pane** — the pane the client types into on the degraded (screen) path — is
   created **only when it is actually needed**, in a window of its own
   (`kcctl-<8hex>`, marked `@agent_window=control`), so a host whose out-of-band channel
@@ -18,11 +27,14 @@
   new pane's id cannot be read back from the status bar the call fails instead of typing
   blind. The work panes are ordinary panes carrying no control marker, and a pane left over
   from the old design that still carries one is migrated back to `idle` the next time it is
-  seen (a pane the user opened, which has no marker, is never touched). Once the
+  seen (a pane the user opened, which has no marker, is never touched). The first time an
+  older session is seen, work windows are adopted by their `<prefix>-<tag>` name and panes
+  carrying an agent state are stamped with the owner; windows and panes that cannot be
+  attributed this way are left alone. Once the
   out-of-band channel is back and has stayed up for `TERMIUS_TMUX_CONTROL_GRACE` (default
   60 s, and the count restarts on every degradation), the control window is torn down
   again: `kill-window` when it holds nothing else, `kill-pane` plus
-  `set-option -u @agent_window` when a human has split something into it — their panes are
+  `set-option -u @agent_window`/`@agent_owner` when a human has split something into it — their panes are
   never killed, and a control pane busy in the foreground only defers the attempt by one
   grace period. The check and the teardown run in one tmux invocation, so nothing can be
   typed in between. Enabling tmux hosting also sets `mouse on` for that session (not
@@ -106,12 +118,17 @@
   are returned as the call's `exit=N`; `sudo=true` stays POSIX-only, and a non-POSIX
   **remote** tab is refused rather than run on the wrong machine. Without a tag it uses
   the same temporary, self-closing Local Terminal as `run_command`.
-- `.github/workflows/publish.yml`: a manual-only (`workflow_dispatch`) npm publish workflow
-  for both `dsh-termius-mcp` and `cc-termius-mcp`; a `package` input chooses which one
-  (`claude-code`, `deepseek-harness` or `both`). It uses npm provenance, refuses to publish
-  a version that already exists, and takes an optional `latest` / `next` dist-tag.
-  `NPM_TOKEN` must be an npm Automation token or a Granular token with bypass-2FA enabled;
-  a regular token gets a 403 when the account has 2FA.
+- `.github/workflows/publish.yml`: publishes `dsh-termius-mcp` and `cc-termius-mcp` from a
+  `v<MCP-version>` tag, where the version is `server.py`'s `__version__` (also the top
+  `CHANGELOG.md` heading). One tag publishes both packages, each at its own
+  `package.json` version; the plugin versions are independent of the tag and of each
+  other. `workflow_dispatch` is kept as a manual fallback for a single package
+  (`claude-code` / `deepseek-harness` / `both`) with a `latest` / `next` dist-tag; it
+  checks `server.py` against `CHANGELOG.md` but has no git tag to validate. Every publish
+  job runs `npm run verify` before `npm publish`, so a failing test or a stale runtime copy
+  cannot be published. It uses npm provenance and refuses to publish a version that
+  already exists. `NPM_TOKEN` must be an npm Automation token or a Granular token with
+  bypass-2FA enabled; a regular token gets a 403 when the account has 2FA.
 - `skills/termius-remote-ops/POLICY.md`: a short shared policy for the Termius-first
   convention, now shipped by the plugin instead of relying on a per-machine `AGENTS.md`.
   `plugins/deepseek-harness/` registers it as an always-on system prompt section
@@ -196,6 +213,26 @@
   合在同一条 tmux 命令里，省掉一次往返、也不留竞态窗口。
 - tmux 会话上打开鼠标模式（`set-option mouse on`，server.py:6036）。只作用于本会话，不改
   用全局配置。
+- **tmux session naming.** The tmux session is always `agent`; the `agent-<tag>` /
+  `agent-tmp-<token>` variants are gone. Every client and every `session_tag` shares the
+  one session, while a host still maps to exactly one tab.
+- Work windows are named `<client-prefix>-<session_tag>` (`dsh-tmux-mcp`,
+  `cc-mti-platform`, ...), with `-2` / `-3` for the second and later windows instead of
+  the old hard-coded `work` name.
+- Window- and pane-level `@agent_owner`: inside the shared session one client never
+  reuses, rewrites or reclaims another client's windows or panes. This is required for
+  session sharing; without it, one client's idle reclaim could kill another client's
+  busy pane.
+- A work window left at the old `work` name is renamed in place to the new format on the
+  next reconfiguration or live pane snapshot. The migration is idempotent: names already
+  in the new format are left alone.
+- Fixed `new-window` failing with `index N in use` under `base-index 1` +
+  `renumber-windows off` (oh-my-tmux-style configs), which could stop a second client or
+  a fifth concurrent task from opening a window.
+- Release versions: `dsh-termius-mcp` 0.4.0 and `cc-termius-mcp` 0.3.0. The Claude Code
+  plugin manifest (`plugins/claude-code/.claude-plugin/plugin.json`) and the marketplace
+  entry (`.claude-plugin/marketplace.json`, both `source.version` and the plugin
+  `version`) are bumped to 0.3.0.
 
 ### Fixed
 - 连接应答不再报一个已经不存在的控制 pane。`_tmux_after_connect` 复用已在 tmux 里的 tab
@@ -254,10 +291,15 @@
   任务，再也不被复用，`tmux_reclaim` 也不收，只能等 idle TTL，用户看到 pane 越堆越多。
   解析 pane 表时把 `@agent_done` 一并取回，done 非空而 state 仍是 busy 就按空闲算；
   真正在跑的 pane，`@agent_done` 是空的，不会被误判。
-- 版本号 bump：`dsh-termius-mcp` 0.3.0 → 0.3.1、`cc-termius-mcp` 0.2.0 → 0.2.1
+- 版本号 bump：`dsh-termius-mcp` 0.3.3 → 0.3.4、`cc-termius-mcp` 0.2.3 → 0.2.4
   （Claude Code 的 `plugin.json` 与 marketplace 清单同步）。
+- 版本号序列纠正：fork 之后的两天里，MCP 项目版本被逐次按**中版本号**递增，从 fork 时的
+  0.4.0 一路涨到 0.14.0，既不规范也从未真正发布过。现在按「默认只升小版本，中版本必须
+  经用户明确同意」重排：原 `0.5.0`～`0.14.0` 依次改回 `0.4.1`～`0.4.10`，本次发布使用
+  `0.5.0`。插件版本同样按小版本递增（各从 npm 上的 `0.3.3` / `0.2.3` 前进一格），不再
+  与其版本线之外的编号挂钩。
 
-## 0.14.0 - 2026-12-07
+## 0.4.10 - 2026-12-07
 
 ### Added
 - `plugins/deepseek-harness/`: a DeepSeek Harness plugin bundle that installs the whole
@@ -277,7 +319,7 @@
 - Both READMEs now document the bundle as the DeepSeek Harness install path, and say that the
   skill needs no manual copy once the bundle is installed.
 
-## 0.13.0 - 2026-12-06
+## 0.4.9 - 2026-12-06
 
 ### Added
 - `README.zh-CN.md`: a full Chinese translation of the README, kept section-for-section in the
@@ -302,7 +344,7 @@
   agent work) and `close_all` hands the focus back. Previously the docs only promised that a
   busy tab is never interrupted, which left the focus change looking like a surprise.
 
-## 0.12.0 - 2026-12-06
+## 0.4.8 - 2026-12-06
 
 ### Fixed
 - Tab ownership is now the full identity `(client prefix, session_tag)`, not the tag
@@ -330,7 +372,7 @@
   ownerless legacy `.opened`, same-prefix reuse, agent fallback, claim scoping and prefix
   path-safety.
 
-## 0.11.0 - 2026-12-06
+## 0.4.7 - 2026-12-06
 
 ### Added
 - `session_tag` on every tool. A tag is a caller's persistent identity: its tabs are
@@ -366,7 +408,7 @@
   failure is reported; illegal tags are sanitised; same-tag calls serialise; untagged
   `run_on_host` / `put_file` close temporary connections.
 
-## 0.10.0 - 2026-12-06
+## 0.4.6 - 2026-12-06
 
 ### Added
 - One work tab per session: `open_local_tab()` now **reuses this session's idle Local
@@ -397,7 +439,7 @@
   host; `run_on_host` still reuses its idle own tab and a busy remote tab is still refused
   after a bounded wait rather than interrupted.
 
-## 0.9.0 - 2026-12-06
+## 0.4.5 - 2026-12-06
 
 ### Added
 - `run_script` works on a LOCAL PowerShell tab (a Windows Local Terminal). The script
@@ -422,7 +464,7 @@
 - The POSIX path is exactly as before: the script is uploaded to the host, run there
   and removed. `sudo=true` still needs a POSIX host.
 
-## 0.8.0 - 2026-12-06
+## 0.4.4 - 2026-12-06
 
 ### Added
 - `open_local_tab()`: opens a **new** Local Terminal tab in the current Termius window,
@@ -453,7 +495,7 @@
   keyed by a uuid minted at startup, so no client can reuse or close another's tabs. The
   trade-off is that tabs accumulate per client.
 
-## 0.7.0 - 2026-12-06
+## 0.4.3 - 2026-12-06
 
 ### Added
 - `close_tab(session)`: closes one terminal tab, but only a tab this MCP session opened.
@@ -474,7 +516,7 @@
   path through `onCloseTab`, and verifies the tab really disappeared. Passing the session
   uuid to the callback is silently ineffective; passing the tab path works.
 
-## 0.6.0 - 2026-12-06
+## 0.4.2 - 2026-12-06
 
 ### Added
 - `put_file` and `get_file` now stream through Termius' own SFTP subsystem, on the SSH
@@ -505,7 +547,7 @@
 `run_script` still uploads its script through the terminal and keeps the 256 KB cap; only
 `put_file`/`get_file` use SFTP.
 
-## 0.5.0 - 2026-12-06
+## 0.4.1 - 2026-12-06
 
 ### Added
 - Runtime shell identification per tab. The first command typed into a tab runs one probe that
