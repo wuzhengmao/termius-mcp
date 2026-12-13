@@ -31,6 +31,19 @@
   a real-tmux kill-and-rebuild cycle.
 
 ### Changed
+- **The dashboard doubles as the degraded control pane.** When the out-of-band channel is
+  unavailable, orchestration first borrows this identity's primary dashboard pane as the
+  screen-path control pane instead of creating a `kcctl-*` window. The render loop is
+  stopped only after two different heartbeat timestamps prove it is alive; a dashboard
+  with no heartbeat, a user program in the foreground, or copy-mode is left untouched and
+  the independent control window remains the fallback. On out-of-band recovery the
+  borrowed pane is restored to `@agent_state=dashboard` and the loop is restarted with
+  its state file intact — it is never killed. `progress` keeps updating that file while
+  the pane is lent out, so the latest panel appears as soon as it is restored.
+  `tmux_status` reports `control-mode=borrowed-dashboard|independent-window|none`.
+- **Render-loop heartbeat.** The dashboard loop now prints `刷新: HH:MM:SS` once a second
+  (`@agent_dash_ver=2`). Old loops are restarted on the next live snapshots that same
+  version check, which is also what makes the borrow liveness check possible.
 - `tmux_status` labels a dashboard pane and the tool descriptions now say "1 dashboard +
   3 task panes" instead of "4 task panes". `tmux_reclaim` never counts or kills a
   dashboard.

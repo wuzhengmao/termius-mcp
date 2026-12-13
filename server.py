@@ -5124,6 +5124,12 @@ TMUX_CONTROL_KIND = "control"
 # 工作窗口固定保留的第一个 pane 写 dashboard（跑渲染循环，永不参与任务分配）。
 TMUX_CONTROL_STATE = "control"
 TMUX_DASHBOARD_STATE = "dashboard"
+# dashboard 渲染循环的版本。v2 起每秒打印一行心跳（刷新: HH:MM:SS），借用前先证明
+# 屏上跑的确实是我们的循环，而不是用户手动跑起来的程序。
+TMUX_DASH_VER = "2"
+TMUX_BORROWED_OPT = "@agent_ctrl_borrowed"
+TMUX_DASH_BEAT_WAIT = 1.2
+TMUX_DASH_HEARTBEAT_RE = re.compile(r"刷新:\s*(\d{2}:\d{2}:\d{2})")
 # 每个工作窗口 = 1 个 dashboard pane + 最多 3 个任务 pane。
 TMUX_TASK_PANES = 3
 # 共享 poller 的一条脚本最多同时查几个 pane。与任务槽数量无关，沿用旧的 2×2 批量。
@@ -5911,9 +5917,9 @@ def _tmux_parse_windows(lines: list[str]) -> list[dict]:
 def _tmux_parse_panes(lines: list[str]) -> list[dict]:
     out = []
     for ln in lines or []:
-        # @agent_dash 是 dashboard 的状态文件路径，放在最后一列：路径里即使出现 `|`
-        # 也只会留在最后一段里，不会挤掉前面的 owner 等字段。
-        parts = ANSI.sub("", ln).strip().split("|", 14)
+        # dashboard 字段放在最后：@agent_dash（状态文件路径）、@agent_dash_ver、
+        # @agent_ctrl_borrowed。路径里即使出现 `|` 也只留在 dash 段里。
+        parts = ANSI.sub("", ln).strip().split("|", 16)
         if len(parts) < 13:
             continue
         try:
@@ -5935,6 +5941,8 @@ def _tmux_parse_panes(lines: list[str]) -> list[dict]:
             "width": int(parts[10] or 0), "height": int(parts[11] or 0),
             "owner": parts[13].strip() if len(parts) >= 14 else "",
             "dash": parts[14].strip() if len(parts) >= 15 else "",
+            "dash_ver": parts[15].strip() if len(parts) >= 16 else "",
+            "borrowed": parts[16].strip() if len(parts) >= 17 else "",
         })
     return out
 
@@ -6346,7 +6354,8 @@ def _tmux_dash_loop(expr: str) -> str:
     (not the scrollback) and re-reads the file every second."""
     return (_tmux_dash_assign(expr)
             + "; while :; do printf '\\033[H\\033[2J'; "
-              "cat \"$kcdash\" 2>/dev/null; sleep 1; done")
+              "cat \"$kcdash\" 2>/dev/null; "
+              "printf '刷新: %s\\n' \"$(date +%H:%M:%S)\"; sleep 1; done")
 
 
 def _tmux_dash_seed(owner: str) -> str:
@@ -6380,9 +6389,11 @@ def _tmux_dash_start(pane_expr: str, expr: str, owner: str, now: int,
         f"tmp=$(mktemp \"${{kcdash}}.XXXXXX\" 2>/dev/null) || tmp=\"$kcdash.$$\"; "
         f"printf '%s' {shlex.quote(seed)} > \"$tmp\" "
         "&& mv -f \"$tmp\" \"$kcdash\" || rm -f \"$tmp\"; }; "
+        f"tmux set-option -p -t {pane_expr} -u {TMUX_BORROWED_OPT}; "
         f"tmux send-keys -t {pane_expr} -l -- {shlex.quote(loop)} "
         f"&& tmux send-keys -t {pane_expr} Enter "
-        f"&& tmux set-option -p -t {pane_expr} @agent_dash {shlex.quote(expr)}")
+        f"&& tmux set-option -p -t {pane_expr} @agent_dash {shlex.quote(expr)} "
+        f"&& tmux set-option -p -t {pane_expr} @agent_dash_ver {TMUX_DASH_VER}")
 
 
 def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
@@ -6392,6 +6403,10 @@ def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
     Pure function. `expr` is the state-file expression for this tab/owner; an existing
     dashboard whose `@agent_dash` differs was started before a reconnect and reads a
     file nobody writes any more.
+
+    A borrowed dashboard (state=control + @agent_dash/@agent_ctrl_borrowed) is left
+    alone: the restore path owns it. A dashboard whose loop version is older than
+    TMUX_DASH_VER is restarted so the heartbeat/liveness check becomes available.
 
     Missing dashboard:
       - a window with a single idle own shell pane: that pane becomes the dashboard
@@ -6407,11 +6422,23 @@ def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
     for w in sorted(_tmux_work_windows(windows, owner),
                     key=lambda x: (int(x.get("index") or 0), x["id"])):
         mine = [p for p in panes if p["window"] == w["id"]]
+        borrowed = next((p for p in mine
+                         if p["state"] == TMUX_CONTROL_STATE
+                         and p.get("owner") in ("", owner)
+                         and (p.get("dash") or p.get("borrowed") == "1")), None)
+        if borrowed is not None:
+            continue                    # dashboard 正借给降级控制通道，恢复路径负责
         dash = next((p for p in mine
                      if p["state"] == TMUX_DASHBOARD_STATE
                      and p.get("owner") in ("", owner)), None)
         if dash is not None:
-            if (dash.get("dash") or "") != expr:
+            stale = ((dash.get("dash") or "") != expr
+                     or (dash.get("dash_ver") or "") != TMUX_DASH_VER)
+            # 只有前台仍像我们的循环（shell / sleep / cat / date）且不在 copy-mode
+            # 时才重启；用户在里面跑了别的程序就先不抢这个 pane。
+            owned = (dash.get("cmd") in TMUX_SHELLS
+                     or dash.get("cmd") in ("sleep", "cat", "date", "printf"))
+            if stale and owned and dash.get("mode") == "0":
                 out.append({"window": w["id"], "pane": dash["id"], "split": None,
                             "restart": True})
             continue
@@ -6470,6 +6497,73 @@ def _dashboard_focus_blocker(clients: list[dict], panes: list[dict], now: float,
         if now - activity < quiet:
             return f"client {name} 最近 {quiet:g}s 内有键盘输入"
     return None
+
+
+def _tmux_dash_heartbeat(read: dict, tm: dict) -> str | None:
+    """The render loop prints 刷新: HH:MM:SS once a second. Two different values
+    across a second prove the loop itself is alive, not just an old screen."""
+    view = _tmux_control_view(read, tm)
+    for line in reversed(view.get("lines") or []):
+        m = TMUX_DASH_HEARTBEAT_RE.search(ANSI.sub("", line))
+        if m:
+            return m.group(1)
+    return None
+
+
+def _tmux_clear_dashboard(tm: dict) -> bool:
+    changed = any(tm.get(k) is not None for k in _TMUX_DASH_KEYS)
+    for key in _TMUX_DASH_KEYS:
+        tm.pop(key, None)
+    return changed
+
+
+def _tmux_record_dashboard(tm: dict, windows: list[dict], panes: list[dict],
+                           owner: str) -> bool:
+    """Remember the primary work window's dashboard pane. The screen-only path uses
+    this to borrow it without another live query; progress / recovery use it too."""
+    work = sorted(_tmux_work_windows(windows, owner),
+                  key=lambda w: (int(w.get("index") or 0), w["id"]))
+    primary = work[0] if work else None
+    dash = None
+    if primary is not None:
+        mine = [p for p in panes if p["window"] == primary["id"]
+                and p.get("owner") in ("", owner)]
+        dash = next((p for p in mine
+                     if p["state"] == TMUX_DASHBOARD_STATE), None)
+        if dash is None:
+            dash = next((p for p in mine
+                         if p["state"] == TMUX_CONTROL_STATE
+                         and (p.get("dash") or p.get("borrowed") == "1")), None)
+    if primary is None or dash is None:
+        return _tmux_clear_dashboard(tm)
+    fresh = {"dashboard_window": primary["id"],
+             "dashboard_pane": dash["id"],
+             "dashboard_name": primary["name"],
+             "dashboard_index": int(primary["index"] or 0),
+             "dashboard_rect": [dash["left"], dash["top"],
+                                dash["width"], dash["height"]],
+             "dashboard_dash": dash.get("dash") or ""}
+    changed = any(tm.get(k) != v for k, v in fresh.items())
+    tm.update(fresh)
+    return changed
+
+
+def _tmux_control_mode(tm: dict, windows: list[dict],
+                       panes: list[dict]) -> str:
+    """none / borrowed-dashboard / independent-window / unknown."""
+    ctl = next((p for p in panes if p["id"] == tm.get("control_pane")), None)
+    if ctl is None or ctl.get("state") != TMUX_CONTROL_STATE:
+        return "none"
+    win = next((w for w in windows if w["id"] == ctl["window"]), None)
+    if win is None:
+        return "unknown"
+    if win.get("kind") == TMUX_WORK_KIND:
+        if ctl.get("dash") or ctl.get("borrowed") == "1":
+            return "borrowed-dashboard"
+        return "unknown"
+    if win.get("kind") == TMUX_CONTROL_KIND:
+        return "independent-window"
+    return "unknown"
 
 
 def _tmux_status_line(read: dict) -> str | None:
@@ -6931,7 +7025,9 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         # dashboard 的已有窗口由下一次 live 快照补齐。
         "if [ -n \"$p\" ]; then if [ \"$new\" = 1 ] || [ \"$fresh\" = 1 ]; then "
         + _tmux_dash_start('"$p"', dash_expr, owner, int(time.time()))
-        + "; fi; fi; "
+        + "; printf 'KCDASHPANE|%s|%s|' \"$wid\" \"$p\"; "
+        "tmux display-message -p -t \"$p\" "
+        "'#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}'; fi; fi; "
         "fi; "
         # 旧状态迁移：老版本把工作窗口第 0 格标成 control，现在它只是普通任务 pane。
         # 只改自己 owner 的工作窗口里带 control 标记的 pane；用户的 pane（没有标记）和
@@ -6940,8 +7036,12 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         + " -F '#{window_id}|#{@agent_window}|#{@agent_owner}' "
         + f"2>/dev/null | awk -F'|' '$2==\"{TMUX_WORK_KIND}\" && $3==\"{owner}\""
         "{print $1}'); do "
-        "for cp in $(tmux list-panes -t \"$w\" -F '#{pane_id}|#{@agent_state}' "
-        "2>/dev/null | awk -F'|' '$2==\"control\"{print $1}'); do "
+        # 借出去的 dashboard 也是 state=control，但它在工作窗里且带
+        # @agent_dash/@agent_ctrl_borrowed；只迁移真正的旧 control pane。
+        "for cp in $(tmux list-panes -t \"$w\" -F "
+        "'#{pane_id}|#{@agent_state}|#{@agent_dash}|#{@agent_ctrl_borrowed}' "
+        "2>/dev/null | awk -F'|' '$2==\"control\" && $3==\"\" "
+        "&& $4!=\"1\"{print $1}'); do "
         "tmux set-option -p -t \"$cp\" @agent_state idle 2>/dev/null; "
         f"tmux set-option -p -t \"$cp\" @agent_owner {qowner} 2>/dev/null; done; "
         "for ap in $(tmux list-panes -t \"$w\" -F "
@@ -7027,7 +7127,28 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
              "work_name": actual_work_name, "work_base": work_name,
              "created": not exists,
              "control_name": None, "control_window": None,
-             "control_index": None, "control_pane": None, "control_rect": None}
+             "control_index": None, "control_pane": None, "control_rect": None,
+             "control_borrowed": False}
+    # 新建 dashboard 时顺手把 pane id 与几何记下来：万一带外通道在第一次 live
+    # 查询之前就挂了，降级路径仍能直接借用它，而不是先建一个控制窗。
+    dash_line = next((ln for ln in body if ln.startswith("KCDASHPANE|")), "")
+    if dash_line:
+        dash_fields = dash_line.split("|")
+        if len(dash_fields) >= 7:
+            try:
+                dash_rect = [int(dash_fields[i] or 0) for i in range(3, 7)]
+            except ValueError:
+                dash_rect = None
+            dash_win = next((w for w in windows
+                             if w["id"] == dash_fields[1]), None)
+            if dash_win is not None and dash_fields[2]:
+                fresh.update({
+                    "dashboard_window": dash_win["id"],
+                    "dashboard_pane": dash_fields[2],
+                    "dashboard_name": dash_win["name"],
+                    "dashboard_index": int(dash_win["index"] or 0),
+                    "dashboard_rect": dash_rect,
+                    "dashboard_dash": dash_expr})
     if len(fields) >= 7 and fields[1] and fields[2]:
         cwid, pane = fields[1], fields[2]
         try:
@@ -7471,14 +7592,18 @@ def _tmux_note(info: dict | None) -> str:
         # 指向早已被 kill 的 pane（_tmux_apply_control 要到下次 live 查询才清掉）。
         if oob.get("ok"):
             where = "带外通道承载，不需要控制 pane；"
+        elif ctrl and st.get("control_borrowed"):
+            where = (f"控制 pane {ctrl} 借用 dashboard（窗口 "
+                     f"{st.get('control_name') or '?'}）；")
         else:
-            where = (f"控制 pane {ctrl}（窗口 {st.get('control_name') or '?'}）；"
+            where = (f"控制 pane {ctrl}（独立控制窗 {st.get('control_name') or '?'}）；"
                      if ctrl else "控制 pane 尚未建立（降级时才建）；")
         name = st.get("work_name") or "<client-prefix>-<session_tag>"
         return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
                 + where
                 + f"任务在 {name} 工作窗口的 pane 里并行执行（每窗 1 个 dashboard + 3 个任务 pane），"
-                "带外不可用时才另建控制 pane 走屏幕通道。" + extra)
+                "带外不可用时优先借用主工作窗的 dashboard 作控制 pane，"
+                "借不到才另建独立控制窗。" + extra)
     note = (info.get("note") or "").strip()
     if note:
         return " " + note
@@ -7534,7 +7659,16 @@ async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
         if not await _tmux_attach(p, s, shell, fresh):
             raise RuntimeError("重新 attach tmux 失败（读不到状态栏标记）；"
                                "没有继续键入。")
+    kept = {}
+    if tm.get("control_borrowed"):
+        # configure 只认领独立控制窗；借出去的 dashboard 不在它的视野里。若不保留，
+        # 一次 re-attach 就会丢掉 control 记录，随后可能重复建一个控制窗。
+        kept = {k: tm.get(k) for k in
+                (*_TMUX_CONTROL_KEYS, *_TMUX_DASH_KEYS)
+                if tm.get(k) is not None}
     tm.update(fresh)
+    if kept:
+        tm.update(kept)
     tm.update({"version": tm.get("version"), "at": time.time()})
     _write_tmux(s["id"], tm)
     return tm
@@ -7583,10 +7717,11 @@ async def _tmux_select_control(p: Page, s: dict, tm: dict,
 
 
 async def _tmux_create_control(p: Page, s: dict, tm: dict) -> dict:
-    """带外通道不可用时懒建立控制 pane，返回切过去之后的读屏。
+    """带外通道不可用、且没有可借的 dashboard 时，懒建立独立控制窗并返回读屏。
 
-    此刻 tab 的 shell 正被 tmux attach 占用，敲 shell 命令只会落进某个 pane，所以
-    建立动作只能走 tmux 自己的 command mode（prefix + ':'）——它不依赖任何 pane。
+    借用 dashboard 由 _tmux_borrow_dashboard 先尝试；这里只负责兜底。此刻 tab 的
+    shell 正被 tmux attach 占用，敲 shell 命令只会落进某个 pane，所以建立动作只能
+    走 tmux 自己的 command mode（prefix + ':'）——它不依赖任何 pane。
     控制窗用随机名字并立刻选中，再从状态栏把 pane id 读回来；读不到就报错，绝不
     向当前 pane 盲打。窗口标 @agent_window=control，不进工作窗口池，也不占主工作
     窗口的位置；带外恢复并稳定一个宽限期后由 _tmux_maybe_retire_control 回收。"""
@@ -7627,7 +7762,7 @@ async def _tmux_create_control(p: Page, s: dict, tm: dict) -> dict:
         f"set-option -p -t {pane} @agent_owner {qowner}")
     tm.update({"control_name": name, "control_window": None,
                "control_index": None, "control_pane": pane,
-               "control_rect": None})
+               "control_rect": None, "control_borrowed": False})
     if s.get("id"):
         _write_tmux(s["id"], tm)
     return await p.call("read", s["id"])
@@ -7645,14 +7780,137 @@ async def _tmux_select_window_pane(p: Page, s: dict, tm: dict,
         f"select-window -t {window} ; select-pane -t {pane}")
 
 
+async def _tmux_borrow_dashboard(p: Page, s: dict, tm: dict) -> dict | None:
+    """Try to use this identity's primary dashboard pane as the degraded control
+    pane. Returns the post-switch screen read on success, None on any doubt.
+
+    The borrow is deliberately conservative: the recorded pane must be the primary
+    work window's dashboard, the status bar must confirm it is active, and the render
+    loop must print two different heartbeat timestamps across a second. Only then is
+    Ctrl-C sent (to that pane, which is our own loop). If anything is off we leave the
+    pane untouched and let the caller fall back to a new control window.
+    """
+    if not _tmux_enabled():
+        return None
+    owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    pane = tm.get("dashboard_pane") or ""
+    window = tm.get("dashboard_window") or ""
+    name = tm.get("dashboard_name") or ""
+    rect = tm.get("dashboard_rect")
+    if not pane or not window or not name \
+            or not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return None
+    # 只借主工作窗的 dashboard：客户端回收永远不关主工作窗，借出去的 pane 才安全。
+    if name not in (tm.get("work_name"), tm.get("work_base")):
+        return None
+    data = await p.call("read", s["id"])
+    if not _tmux_status_line(data):
+        return None
+    saved = {k: tm.get(k) for k in _TMUX_CONTROL_KEYS}
+    tm.update({"control_window": window, "control_pane": pane,
+               "control_name": name,
+               "control_index": tm.get("dashboard_index"),
+               "control_rect": list(rect), "control_borrowed": True})
+    stopped = False
+    try:
+        await _tmux_select_window_pane(p, s, tm, window, pane)
+        data = await p.call("read", s["id"])
+        if _tmux_active_window(data) != name or _tmux_active_pane(data) != pane:
+            raise RuntimeError("dashboard pane 没有成为活动 pane")
+        if not _tmux_rect_fits_screen(data, tm):
+            raise RuntimeError("dashboard pane 的几何信息已过期")
+        loop = asyncio.get_running_loop()
+        # 循环每秒 clear + cat + 心跳；读到清屏那一帧时可能暂时没有心跳，重试几次。
+        deadline = loop.time() + 2.5
+        first = None
+        while True:
+            data = await p.call("read", s["id"])
+            if _tmux_active_window(data) != name \
+                    or _tmux_active_pane(data) != pane:
+                await _tmux_select_window_pane(p, s, tm, window, pane)
+                data = await p.call("read", s["id"])
+            first = _tmux_dash_heartbeat(data, tm)
+            if first or loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.2)
+        if not first:
+            raise RuntimeError("dashboard 渲染循环没有心跳")
+        await asyncio.sleep(TMUX_DASH_BEAT_WAIT)
+        deadline = loop.time() + 2.5
+        second = first
+        while True:
+            data = await p.call("read", s["id"])
+            value = _tmux_dash_heartbeat(data, tm)
+            if value:
+                second = value
+            if second != first or loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.2)
+        if second == first:
+            raise RuntimeError("dashboard 渲染循环的心跳没有变化")
+        # 心跳证明前台就是我们的循环；用 tmux 定向发送 Ctrl-C，避免用户把 tmux
+        # prefix 配成 C-c 时按键被 tmux 自己截走。
+        await _tmux_command_mode(
+            p, s, tm, f"send-keys -t {shlex.quote(pane)} C-c")
+        stopped = True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TMUX_PROMPT_WAIT + 1.5
+        delay = TMUX_POLL_FAST
+        while True:
+            await asyncio.sleep(delay)
+            data = await p.call("read", s["id"])
+            if _tmux_active_window(data) != name or _tmux_active_pane(data) != pane:
+                await _tmux_select_window_pane(p, s, tm, window, pane)
+                data = await p.call("read", s["id"])
+            if _tmux_on_control(data, tm) \
+                    and _at_prompt(_tmux_control_view(data, tm)):
+                break
+            if loop.time() >= deadline:
+                raise RuntimeError("dashboard pane 没有回到 shell 提示符")
+            delay = _tmux_next_poll(delay)
+        qp = shlex.quote(pane)
+        await _tmux_command_mode(
+            p, s, tm,
+            f"set-option -p -t {qp} @agent_state {TMUX_CONTROL_STATE} ; "
+            f"set-option -p -t {qp} {TMUX_BORROWED_OPT} 1 ; "
+            f"select-pane -t {qp} -T control")
+        if s.get("id"):
+            _write_tmux(s["id"], tm)
+        data = await p.call("read", s["id"])
+        if _tmux_on_control(data, tm):
+            return data
+        raise RuntimeError("借用后的 pane 没有通过控制 pane 判定")
+    except Exception:
+        # 只有真的停过循环才动这个 pane；否则它还在正常渲染，不能碰。
+        if stopped:
+            with contextlib.suppress(Exception):
+                qp = shlex.quote(pane)
+                await _tmux_command_mode(
+                    p, s, tm,
+                    f"set-option -p -t {qp} @agent_state "
+                    f"{TMUX_DASHBOARD_STATE} ; "
+                    f"set-option -p -t {qp} -u {TMUX_BORROWED_OPT} ; "
+                    f"set-option -p -t {qp} -u @agent_dash ; "
+                    f"set-option -p -t {qp} -u @agent_dash_ver ; "
+                    f"select-pane -t {qp} -T dashboard")
+            # 下一拍 live 快照发现 dashboard 没有 @agent_dash，会重新启动循环。
+        for key in _TMUX_CONTROL_KEYS:
+            if saved.get(key) is None:
+                tm.pop(key, None)
+            else:
+                tm[key] = saved[key]
+        return None
+
+
 async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> dict:
     """无条件切到控制 pane 并读屏确认。确认不了就报错；绝不把命令盲打进当前 pane。
     返回最后一次读屏结果：调用方可以直接用它做“控制 pane + 提示符”判定，省掉一次
     CDP 读（正常路径只读一次）。
 
-    控制 pane 只在降级路径存在：记录里没有（或记录里的 pane 已经被 kill）时，先用
-    tmux command mode 另建一个独立控制窗，再切过去。这样建立过程不依赖任何 pane，
-    也不会把 shell 命令敲进用户的窗口。
+    控制 pane 只在降级路径存在。记录里没有（或记录里的 pane 已经被 kill）时，先
+    尝试借用本身份主工作窗的 dashboard（_tmux_borrow_dashboard）；借不到才用 tmux
+    command mode 另建一个独立控制窗。两条路都不依赖任何 shell pane，也不会把命令
+    敲进用户正在用的窗口。
 
     切换用 select-pane：tmux 会自动把该 pane 所在窗口设为当前窗口，一条命令就够。
     控制 pane 所在窗口的序号在 0-9 时仍先用 prefix+数字快速切窗（少一次命令行往返），
@@ -7672,6 +7930,10 @@ async def _tmux_enter_control(p: Page, s: dict, tm: dict) -> dict:
         _tmux_clear_control(tm)
         if s.get("id"):
             _write_tmux(s["id"], tm)
+    # 先借本身份的 dashboard；只有确实借不到时才退回独立控制窗。
+    borrowed = await _tmux_borrow_dashboard(p, s, tm)
+    if borrowed is not None:
+        return borrowed
     data = await _tmux_create_control(p, s, tm)
     if _tmux_on_control(data, tm):
         return data
@@ -7853,11 +8115,14 @@ TMUX_WIN_FMT = ("#{window_id}|#{window_index}|#{window_name}|#{@agent_window}|"
 TMUX_PANE_FMT = ("#{window_id}|#{pane_id}|#{pane_index}|#{pane_current_command}|"
                  "#{pane_in_mode}|#{@agent_state}|#{@agent_since}|#{@agent_task}|"
                  "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|"
-                 "#{@agent_done}|#{@agent_owner}|#{@agent_dash}")
+                 "#{@agent_done}|#{@agent_owner}|#{@agent_dash}|"
+                 "#{@agent_dash_ver}|#{@agent_ctrl_borrowed}")
 
 
 _TMUX_CONTROL_KEYS = ("control_window", "control_pane", "control_name",
-                      "control_index", "control_rect")
+                      "control_index", "control_rect", "control_borrowed")
+_TMUX_DASH_KEYS = ("dashboard_window", "dashboard_pane", "dashboard_name",
+                   "dashboard_index", "dashboard_rect", "dashboard_dash")
 
 
 def _tmux_clear_control(tm: dict) -> bool:
@@ -7874,30 +8139,47 @@ def _tmux_apply_control(tm: dict, windows: list[dict],
     """用一次 live 查询刷新 tm 里的控制 pane 记录，返回是否有变化。
 
     控制 pane 的矩形会随窗口布局变化，持久化的旧值可能过期；cursor 回退判定依赖
-    它，所以每次取窗口/pane 表时顺手校准。控制窗是独立窗口（@agent_window=control，
-    不属于工作窗口），因此必须在全部 pane 里找，不能只扫 work 窗口。只认窗口和 pane
-    级 @agent_owner 都是自己的：共享会话里别的客户端的控制 pane 绝不能被接管。
-    找不到就清空记录并返回 True，让调用方把这次变化写回状态文件。"""
-    own_windows = {w["id"] for w in windows
-                   if w.get("kind") == TMUX_CONTROL_KIND
-                   and w.get("owner") == owner}
+    它，所以每次取窗口/pane 表时顺手校准。控制 pane 有两种：独立控制窗
+    （@agent_window=control）和借出去的 dashboard（仍在 work 窗口里，带
+    @agent_dash 或 @agent_ctrl_borrowed）。只认窗口和 pane 级 @agent_owner 都是
+    自己的：共享会话里别的客户端的控制 pane 绝不能被接管。找不到就清空记录并返回
+    True，让调用方把这次变化写回状态文件。"""
+    control_windows = {w["id"] for w in windows
+                       if w.get("kind") == TMUX_CONTROL_KIND
+                       and w.get("owner") == owner}
+    work_windows = {w["id"] for w in windows
+                    if w.get("kind") == TMUX_WORK_KIND
+                    and w.get("owner") == owner}
+
+    def usable(p: dict) -> bool:
+        if p["state"] != TMUX_CONTROL_STATE or p.get("owner") != owner:
+            return False
+        if p["window"] in control_windows:
+            return True
+        # 借出去的 dashboard 留在工作窗口里；@agent_dash / @agent_ctrl_borrowed
+        # 是它区别于旧版“工作窗里的 control pane”的唯一凭据。
+        return (p["window"] in work_windows
+                and bool(p.get("dash") or p.get("borrowed") == "1"))
+
     ctl = next((p for p in panes
-                if p["id"] == tm.get("control_pane")
-                and p["state"] == TMUX_CONTROL_STATE
-                and p.get("owner") == owner
-                and p["window"] in own_windows), None)
+                if p["id"] == tm.get("control_pane") and usable(p)), None)
     if ctl is None:
+        # 借出去的 dashboard 优先于独立控制窗：否则一次记录丢失就会把它永久
+        # 留在 state=control，既不是 dashboard 也不再被恢复路径认领。
         ctl = next((p for p in panes
-                    if p["state"] == TMUX_CONTROL_STATE
-                    and p.get("owner") == owner
-                    and p["window"] in own_windows), None)
+                    if usable(p) and p["window"] in work_windows
+                    and (p.get("dash") or p.get("borrowed") == "1")), None)
+    if ctl is None:
+        ctl = next((p for p in panes if usable(p)), None)
     win = next((w for w in windows if w["id"] == ctl["window"]), None) if ctl else None
     if ctl is None or win is None:
         return _tmux_clear_control(tm)
     fresh = {"control_window": win["id"], "control_pane": ctl["id"],
              "control_name": win["name"],
              "control_index": int(win["index"] or 0),
-             "control_rect": [ctl["left"], ctl["top"], ctl["width"], ctl["height"]]}
+             "control_rect": [ctl["left"], ctl["top"], ctl["width"], ctl["height"]],
+             "control_borrowed": bool(ctl.get("dash")
+                                      or ctl.get("borrowed") == "1")}
     changed = any(tm.get(k) != v for k, v in fresh.items())
     tm.update(fresh)
     return changed
@@ -7911,15 +8193,17 @@ def _tmux_retire_defer(s: dict, tm: dict) -> None:
 
 async def _tmux_maybe_retire_control(p: Page, s: dict, tm: dict,
                                      kind: str) -> None:
-    """带外通道恢复并稳定一段宽限期后，收掉降级时临时建立的控制窗。
+    """带外通道恢复并稳定一段宽限期后，收掉降级控制通道。
 
-    只在带外可用时做，且直接用带外 exec 发 kill——绝不能再走“敲控制 pane”的
-    降级路径，否则要销毁的正是自己脚下的 pane。三项安全条件都在同一条 tmux
-    命令里判定，避免查询与 kill 之间被别的输入插进来：
-      - 控制 pane 前台仍是 shell、不在 copy-mode、@agent_state 仍是 control；
-      - 窗口里只有它一格 -> kill-window；
-      - 还有别的 pane（可能是用户自己 split 的）-> 只 kill 控制 pane，并清掉
-        窗口的 @agent_window=control，让它变成普通窗口，不再被认成控制窗。
+    只在带外可用时做，且直接用带外 exec——绝不能再走“敲控制 pane”的降级路径，
+    否则要销毁/恢复的正是自己脚下的 pane。安全条件都在同一条 tmux 命令里判定，
+    避免查询与动作之间被别的输入插进来：
+      - 借出去的 dashboard（工作窗 + @agent_dash/@agent_ctrl_borrowed）：**只恢复**
+        成 dashboard、重启渲染循环，绝不 kill pane；
+      - 独立控制窗：前台仍是 shell、不在 copy-mode、@agent_state 仍是 control 时，
+        窗口里只有它一格 -> kill-window；还有别的 pane（可能是用户自己 split 的）
+        -> 只 kill 控制 pane 并清掉窗口标记；
+      - 工作窗里没有 dashboard 标记的旧 control pane：只迁移，绝不 kill 工作窗。
     控制 pane 已消失则只清记录。判定失败会推迟一个宽限期再试。"""
     if not kind:
         _tmux_oob_ok_reset(s, tm)
@@ -7939,10 +8223,13 @@ async def _tmux_maybe_retire_control(p: Page, s: dict, tm: dict,
     qowner = shlex.quote(owner)
     qp = shlex.quote(pane)
     shells = "|".join(sorted(TMUX_SHELLS))
+    dash_expr = _tmux_dash_expr(s, tm, owner)
+    restore = _tmux_dash_start(qp, dash_expr, owner, int(time.time()),
+                               restart=True)
     script = (
         f"cur=$(tmux display-message -p -t {qp} "
         "'#{pane_current_command}|#{pane_in_mode}|#{@agent_state}|#{window_id}|"
-        "#{@agent_owner}' 2>/dev/null); "
+        "#{@agent_owner}|#{@agent_dash}|#{@agent_ctrl_borrowed}' 2>/dev/null); "
         "if [ -z \"$cur\" ]; then "
         f"w={shlex.quote(tm.get('control_window') or '')}; "
         # 旧状态里记录可能指向工作窗：只清真正的、属于本客户端的控制窗标记；
@@ -7956,8 +8243,12 @@ async def _tmux_maybe_retire_control(p: Page, s: dict, tm: dict,
         "tmux set-option -w -t \"$w\" -u @agent_owner 2>/dev/null; }; fi; "
         "printf 'KCGONE\\n'; exit 0; fi; "
         # 逐段取值而不用 case 匹配整行：窗口 id / 状态都可能是空的。
-        "cmd=${cur%%|*}; rest=${cur#*|}; mode=${rest%%|*}; rest=${rest#*|}; "
-        "state=${rest%%|*}; rest=${rest#*|}; w=${rest%%|*}; pown=${rest#*|}; "
+        "cmd=${cur%%|*}; rest=${cur#*|}; "
+        "mode=${rest%%|*}; rest=${rest#*|}; "
+        "state=${rest%%|*}; rest=${rest#*|}; "
+        "w=${rest%%|*}; rest=${rest#*|}; "
+        "pown=${rest%%|*}; rest=${rest#*|}; "
+        "dash=${rest%%|*}; borrowed=${rest#*|}; "
         f"case \"$cmd\" in {shells}) ;; *) printf 'KCSKIP\\n'; exit 0 ;; esac; "
         # 记录里的 pane 已经明确属于别的客户端：只清掉自己的记录，绝不 kill。
         "if [ -n \"$pown\" ] && [ \"$pown\" != " + qowner + " ]; then "
@@ -7965,12 +8256,27 @@ async def _tmux_maybe_retire_control(p: Page, s: dict, tm: dict,
         "if [ \"$mode\" != 0 ] || [ \"$state\" != control ] "
         "|| [ \"$pown\" != " + qowner + " ]; then "
         "printf 'KCSKIP\\n'; exit 0; fi; "
-        # 窗口也必须属于本客户端，且仍是控制窗：共享会话里别的客户端的窗口不碰。
+        # 窗口也必须属于本客户端。
         "kw=$(tmux display-message -p -t \"$w\" "
         "'#{@agent_window}|#{@agent_owner}' 2>/dev/null); "
         "kind=${kw%%|*}; wown=${kw#*|}; "
         "if [ -n \"$wown\" ] && [ \"$wown\" != " + qowner + " ]; then "
         "printf 'KCGONE\\n'; exit 0; fi; "
+        # 借出去的 dashboard：工作窗 + @agent_dash / @agent_ctrl_borrowed。
+        # 只恢复成 dashboard 并重启渲染循环，绝不 kill pane。
+        "if [ \"$kind\" = " + TMUX_WORK_KIND + " ] && [ \"$wown\" = " + qowner + " ] "
+        "&& { [ -n \"$dash\" ] || [ \"$borrowed\" = 1 ]; }; then "
+        + "{ " + restore + "; } "
+        "&& printf 'KCRESTORED\\n' || { "
+        f"tmux set-option -p -t {qp} @agent_state {TMUX_DASHBOARD_STATE} "
+        "2>/dev/null; "
+        f"tmux set-option -p -t {qp} -u @agent_dash 2>/dev/null; "
+        f"tmux set-option -p -t {qp} -u @agent_dash_ver 2>/dev/null; "
+        "printf 'KCSKIP\\n'; }; exit 0; fi; "
+        # 工作窗里没有 dashboard 标记的旧 control pane：只迁移，不 kill 工作窗。
+        "if [ \"$kind\" = " + TMUX_WORK_KIND + " ]; then "
+        "printf 'KCSKIP\\n'; exit 0; fi; "
+        # 独立控制窗：保持原来的回收行为。
         "if [ \"$kind\" != " + TMUX_CONTROL_KIND + " ] "
         "|| [ \"$wown\" != " + qowner + " ]; then "
         "printf 'KCSKIP\\n'; exit 0; fi; "
@@ -7995,7 +8301,7 @@ async def _tmux_maybe_retire_control(p: Page, s: dict, tm: dict,
         return
     marks = {ln.strip() for ln in out.get("body") or []}
     if out.get("rc") in (0, None) \
-            and marks & {"KCKILLED", "KCPARTIAL", "KCGONE"}:
+            and marks & {"KCKILLED", "KCPARTIAL", "KCGONE", "KCRESTORED"}:
         _tmux_clear_control(tm)
         tm.pop("oob_ok_since", None)
         _tmux_write_state(s, tm)
@@ -8070,7 +8376,8 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
     # 任务池；独立控制窗（@agent_window=control）里的 control pane 不受影响。
     legacy = [x for x in panes
               if x["window"] in work_ids and x["state"] == TMUX_CONTROL_STATE
-              and x.get("owner") in ("", owner)]
+              and x.get("owner") in ("", owner)
+              and not (x.get("dash") or x.get("borrowed") == "1")]
     if legacy:
         now = int(time.time())
         for x in legacy:
@@ -8148,6 +8455,8 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
                 else:
                     hit.update(state=TMUX_DASHBOARD_STATE, owner=owner,
                                dash=dash_expr, task="", since=float(now))
+    if _tmux_record_dashboard(tm, windows, panes, owner):
+        state_dirty = True
     if (_tmux_apply_control(tm, windows, panes, owner) or state_dirty) \
             and s.get("id"):
         _write_tmux(s["id"], tm)
@@ -9660,13 +9969,15 @@ async def _tmux_install_script(p: Page, s: dict, skind: str, script: str,
 @mcp.tool(annotations=READ)
 async def tmux_status(session: str | None = None,
                       session_tag: str | None = None) -> str:
-    """Show this tab's tmux hosting state: session name, control pane (only present when
-    orchestration had to fall back to the screen), and every window / pane with its
-    state (control / dashboard / idle / busy), foreground command, idle time and last
-    exit code. Each work window keeps its first pane as a dashboard and holds up to 3
-    task panes behind it. Use it to see whether a timed-out task is still running and
-    whether the pane pool converged (no leaked panes). A plain tab reports that it has
-    no tmux state.
+    """Show this tab's tmux hosting state: session name, control mode, and every
+    window / pane with its state (control / dashboard / idle / busy), foreground
+    command, idle time and last exit code. `control-mode` is one of
+    `borrowed-dashboard` (the degraded screen path is using this identity's dashboard
+    pane as its control pane), `independent-window` (the fallback `kcctl-*` window),
+    or `none` (out-of-band orchestration, no control pane). Each work window keeps its
+    first pane as a dashboard and holds up to 3 task panes behind it. Use it to see
+    whether a timed-out task is still running and whether the pane pool converged (no
+    leaked panes). A plain tab reports that it has no tmux state.
     `session_tag` is required so another tag's tab cannot be inspected."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_status")
     async with Page() as p:
@@ -9700,6 +10011,7 @@ async def tmux_status(session: str | None = None,
             return f"[{s['name']}] tmux 状态无法读取：{e}"
     cwin = tm.get("control_window")
     owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+    ctl_mode = _tmux_control_mode(tm, windows, panes)
     # 会话是共享的：只报告本客户端的窗口，以及这些窗口里的 pane（用户可能在里面
     # 手工 split 过一格，它没有 owner，但值得显示为 foreign）。
     shown_windows = [w for w in windows if w.get("owner") == owner]
@@ -9707,7 +10019,7 @@ async def tmux_status(session: str | None = None,
     shown_panes = [x for x in panes
                    if x.get("owner") == owner or x["window"] in shown_ids]
     lines = [f"[{s['name']}] tmux={tm.get('version') or '?'} session={tm['session']} "
-             f"control-window={cwin or 'none'}"
+             f"control-mode={ctl_mode} control-window={cwin or 'none'}"
              + (f" (index {tm.get('control_index')})" if cwin else "")
              + f" control-pane={tm.get('control_pane') or 'none'} "
              f"active-window={active or '?'} active-pane={active_pane or '?'}"
@@ -9724,7 +10036,8 @@ async def tmux_status(session: str | None = None,
         bits = [f"  pane {x['id']} win={x['window']} state={x['state'] or 'foreign'}",
                 f"cmd={x['cmd'] or '?'}", f"copy-mode={copy_mode}"]
         if x["id"] == tm.get("control_pane"):
-            bits.append("(control pane)")
+            bits.append("(dashboard borrowed as control)"
+                        if ctl_mode == "borrowed-dashboard" else "(control pane)")
         if x["state"] == TMUX_DASHBOARD_STATE:
             bits.append("(dashboard)")
         if idle != "-":
@@ -9955,11 +10268,15 @@ async def progress(title: str, steps: list[dict] | None = None,
             primary = _tmux_primary_work(tm, windows, owner)
             dash = next((x for x in panes
                          if x["window"] == primary
-                         and x["state"] == TMUX_DASHBOARD_STATE
+                         and (x["state"] == TMUX_DASHBOARD_STATE
+                              or (x["state"] == TMUX_CONTROL_STATE
+                                  and (x.get("dash")
+                                       or x.get("borrowed") == "1")))
                          and x.get("owner") in ("", owner)), None)
             if dash is None:
                 return (f"[{s['name']}] dashboard pane 不可用：工作窗口里没有可用的"
                         " dashboard（创建可能失败）。任务不受影响。")
+            borrowed = dash["state"] == TMUX_CONTROL_STATE
             width = max(1, int(dash.get("width") or 80) - 1)
             text = _dashboard_render(clean_title, parsed, note, width=width,
                                      who=owner)
@@ -9974,8 +10291,9 @@ async def progress(title: str, steps: list[dict] | None = None,
                               "焦点未切换（" + (reason or "条件不满足") + "）")
     window = next((w for w in windows if w["id"] == dash["window"]), None)
     where = f"{dash['window']} {window['name']}" if window else dash["window"]
+    lent = "（该 pane 正借作控制 pane，恢复 dashboard 后立即显示）" if borrowed else ""
     return (f"[{s['name']}] 面板已更新：pane {dash['id']}（窗口 {where}）；"
-            f"{focus_note}。")
+            f"{focus_note}{lent}。")
 
 
 @mcp.tool(annotations=EXEC)

@@ -49,7 +49,7 @@ netstat -ano | grep 9222          # 有监听就正常
 | 传文件 | `put_file`（写入）、`get_file`（取回），走 Termius 自己的 SFTP 通道：终端零输出、无 256KB 上限、密码主机也能用 |
 | 关闭自己开的 tab | `close_tab(session)` 关一个；`close_extra_tabs()` 收尾时只留主 tab；`close_all()` 连主 tab 一起关；用户手开/别的 agent 开的 tab 会拒绝 |
 | 跑完就关 | `run_on_host(..., close_after=true)` 只关这次**新开**的 tab；复用 tab 不关 |
-| 看 tmux pane 池 | `tmux_status`：会话、控制窗、每个 pane 的状态/前台命令/空闲时长 |
+| 看 tmux pane 池 | `tmux_status`：会话、`control-mode`（借用 dashboard / 独立控制窗 / 无）、每个 pane 的状态/前台命令/空闲时长 |
 | 更新任务总览面板 | `progress(title, steps, note, session_tag)`：开工、每完成一步、拿到重要结果时调用；只写状态文件，不打扰任务 pane |
 | 立即回收空闲 pane | `tmux_reclaim`：只杀空闲、非 copy-mode、非用户手开的 pane；busy 的一律留下 |
 | 装 tmux | `install_tmux`：**先征得用户同意**再调用；默认用 awslabs 脚本，支持离线包；Windows 装进 WSL |
@@ -69,7 +69,7 @@ netstat -ano | grep 9222          # 有监听就正常
   窗口和 pane 都带 `@agent_owner`：一个客户端绝不复用、改写或回收另一个客户端的窗口或
   pane。旧版本留下的 `work` 窗口在重连或下一次 tmux 查询时会自动改名到新格式（只动自己
   owner 的 work 窗口）。命令在任务 pane 里跑：每窗口第 1 格固定是 dashboard，后面最多 3 个
-  任务 pane（左右 → 右侧上下 → 左侧上下），第 4 个并发任务开新窗口。控制 pane 只在带外通道不可用时才临时建立（独立窗口）。
+  任务 pane（左右 → 右侧上下 → 左侧上下），第 4 个并发任务开新窗口。带外通道不可用时，优先把本客户端主工作窗的 dashboard 借作控制 pane（先用心跳证明渲染循环是自己的，状态可疑就退回）；只有确实借不到时才临时建立独立控制窗。带外恢复后借用的 dashboard 会自动变回 dashboard 并重启面板，**绝不 kill 那个 pane**。
 - **共享 tab**：attach 成功后 tab 会改名为 `tmux`（本机）或 `tmux <地址>`（远程主机，
   例如 `tmux 10.168.4.160`），`<客户端前缀>-<session_tag>` 转而作为 tmux 里的**窗口名**。
   这条 tab 因此可以被别的身份复用——不同的 `session_tag`、不同的客户端（`dsh-` 与 `cc-`）、
@@ -114,13 +114,12 @@ POSIX、能跑 `sh -c`，可 `tmux` 并不在里面。早期版本只按 shell �
 - 装了多个发行版时，`wsl.exe` 用的是**默认发行版**；要和 tab 里 attach 的那个一致，就在
   `/etc/wsl.conf` 里设好默认发行版。
 
-agent 的键入**只落在控制窗**：每次键入前工具会切回控制窗并读状态栏标记确认，确认不了就
-返回错误、绝不盲打。所以用户随时可以自己切到任务窗看输出，agent 下一条命令会自动回到控制窗。
+agent 的键入**只落在控制 pane**（借用的 dashboard 或兜底独立控制窗）：每次键入前工具会切回它并读状态栏标记确认，确认不了就返回错误、绝不盲打。所以用户随时可以自己切到任务窗看输出，agent 下一条命令会自动回到控制 pane。
 
 **不要做的事**：
 
 - 不要手工 `tmux attach`、`tmux new-session`、`split-window`、`send-keys`、`capture-pane`。
-  会话、窗口、pane 池都由工具管理；自己敲会绕开控制窗确认。
+  会话、窗口、pane 池都由工具管理；自己敲会绕开控制 pane 确认。
 - 不要因为 tab 里有 tmux 状态栏、窗格边框，或 tab 看起来「忙」就以为命令没跑完：
   **完成判据是结束标记，不是提示符**。看到状态栏不代表任务没结束。
 - 不要为了并行自己开多个 tab：同一主机的任务用 pane 并行；只有确实要独立 shell 时才
@@ -421,7 +420,7 @@ run_on_host(hosts=["#142", "#145", "devbox"], command="uptime", repeat=3, interv
   非主 tab；都没有才新开。主 tab 被关掉后，现存最早的那个继任。
 - 如果 tab 正在跑前台程序（`Start-Sleep`、构建、`tail -f`），**不会打断**：先等最多
   `REUSED_PROMPT_WAIT`（5 秒）看它是否回到 prompt；还没回就**另开一个**新 tab，原来的
-  程序继续跑。绝不发 ctrl-c。tmux 模式下不适用：控制窗始终可用，新任务直接进任务 pane。
+  程序继续跑。绝不发 ctrl-c。tmux 模式下不适用：控制通道始终可用，新任务直接进任务 pane。
 - **tmux 模式下「tab 忙」是正常态**：tab 常驻 attach，不会回到普通提示符。不要因为 attach
   没返回、或提示符认不出来就关 tab；完成判据是结束标记。任务 pane 的并行与回收见上一节。
 - **每次 open 成功后自动收敛**：本 tag 其余「已连接、光标在 prompt、非 dirty、没被别的
