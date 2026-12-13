@@ -6300,19 +6300,29 @@ def _dashboard_render(title: str, steps: list[dict], note: str | None, *,
         note_col = min(width, max(24, width // 2))
         for index, step in enumerate(steps, 1):
             icon = PROGRESS_ICONS[step["status"]]
-            prefix = "  " + f"{index:>{number_w}}. {icon}"
-            prefix += " " * max(0, icon_w + 1 - _disp_width(icon))
+            marker = f"{index:>{number_w}}. {icon}"
+            marker += " " * max(0, icon_w + 1 - _disp_width(icon))
+            # `marker` carries the zero-padding of a right-aligned index (" 1." next
+            # to "10."). _wrap_display strips leading whitespace, so that padding is
+            # moved into `indent` and only the trimmed marker is wrapped.
+            right = marker.lstrip()
+            indent = "  " + " " * (_disp_width(marker) - _disp_width(right))
+            indent_w = _disp_width(indent)
+            prefix = indent + right
             body = prefix + step["text"]
-            wrapped = _wrap_display(body, width, " " * _disp_width(prefix))
+            wrapped = [indent + line for line in _wrap_display(
+                right + step["text"], max(1, width - indent_w),
+                " " * _disp_width(right))]
             note_text = ("备注: " + step["note"]) if step.get("note") else ""
             if note_text and len(wrapped) == 1 \
                     and _disp_width(body) < note_col \
                     and note_col + _disp_width(note_text) <= width:
                 wrapped[0] = _pad_display(body, note_col) + note_text
             elif note_text:
-                note_line = " " * _disp_width(prefix) + "↳ " + note_text
-                wrapped.extend(_wrap_display(note_line, width,
-                                             " " * (_disp_width(prefix) + 2)))
+                # Same trap as above: keep the indent out of _wrap_display's input.
+                note_indent = " " * _disp_width(prefix)
+                wrapped.extend(note_indent + line for line in _wrap_display(
+                    "↳ " + note_text, max(1, width - _disp_width(note_indent)), "  "))
             lines.extend(wrapped)
     else:
         lines.append("步骤: (none)")

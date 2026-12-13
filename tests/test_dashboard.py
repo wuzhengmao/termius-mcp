@@ -157,6 +157,45 @@ def test_note_alignment_uses_display_width_not_len():
     assert columns[0] == columns[1]
 
 
+def test_every_step_line_starts_at_the_same_column():
+    """实测抓到的回归：没有备注的步骤曾经丢掉行首缩进，序号贴到第 1 列。
+
+    `_wrap_display` 会吃掉输入开头的空白，而步骤前缀是以 "  " 开头的，
+    所以缩进必须在换行之后再加。备注续行（↳）同样要缩进。
+    """
+    text = server._dashboard_render(
+        "缩进", [{"text": "有备注", "status": "done", "note": "A"},
+                 {"text": "无备注", "status": "todo"}],
+        None, width=80, updated="t", who=OWNER)
+    step_lines = [ln for ln in text.splitlines() if re.match(r"\s*\d+\.", ln)]
+    assert len(step_lines) == 2, step_lines
+    leads = {len(ln) - len(ln.lstrip()) for ln in step_lines}
+    assert leads == {2}, step_lines
+
+
+def test_wide_index_padding_does_not_shift_the_step_text():
+    """序号右对齐到两位时，前导空白不能被 _wrap_display 吃掉。"""
+    text = server._dashboard_render(
+        "多步骤", [{"text": f"第{i}步", "status": "todo"} for i in range(1, 12)],
+        None, width=60, updated="t", who=OWNER)
+    lines = [ln for ln in text.splitlines() if ln.lstrip().split(".")[0].isdigit()]
+    assert len(lines) == 11
+    columns = {server._disp_width(ln.split(".")[0] + ".") for ln in lines}
+    # 每个序号的右边界（含点）必须落在同一列
+    assert len(columns) == 1, columns
+    assert all(server._disp_width(ln) <= 60 for ln in lines)
+
+
+def test_note_continuation_line_is_indented_under_the_step():
+    """放不进同一行的备注走 ↳ 续行，续行同样要缩进，不能贴第 1 列。"""
+    text = server._dashboard_render(
+        "续行", [{"text": "短", "status": "done", "note": "备" * 60}],
+        None, width=50, updated="t", who=OWNER)
+    arrow = [ln for ln in text.splitlines() if "↳" in ln]
+    assert arrow and all(ln.startswith(" ") for ln in arrow), arrow
+    assert all(server._disp_width(ln) <= 50 for ln in text.splitlines())
+
+
 def test_a_narrow_pane_wraps_instead_of_overflowing():
     text = server._dashboard_render(
         "一个非常非常长的中文标题用来验证窄终端不会横向溢出",
