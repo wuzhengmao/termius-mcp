@@ -30,12 +30,13 @@ def win(wid, index, name, kind=server.TMUX_WORK_KIND, owner=OWNER):
 
 
 def pane(wid, pid, left=0, top=0, state="busy", cmd="bash", mode="0",
-         since=1.0, owner=None, dash="", dash_ver="", borrowed=""):
+         since=1.0, owner=None, dash="", dash_ver="", borrowed="", paused=""):
     return {"window": wid, "id": pid, "index": "0",
             "cmd": cmd, "mode": mode, "state": state, "since": since,
             "task": "", "left": left, "top": top, "width": 80, "height": 40,
             "owner": ("" if state == "" else OWNER) if owner is None else owner,
-            "dash": dash, "dash_ver": dash_ver, "borrowed": borrowed}
+            "dash": dash, "dash_ver": dash_ver, "borrowed": borrowed,
+            "paused": paused}
 
 
 WORK = win("@0", 1, "dsh-dash-unit")
@@ -133,11 +134,12 @@ def test_display_width_counts_chinese_as_two_columns():
 def test_every_rendered_line_fits_the_requested_width():
     text = server._dashboard_render(
         "实现 work window 的 dashboard 面板，并让它支持中文宽度对齐",
-        [{"text": "读取 server.py 里 tmux 相关实现", "status": "done",
-          "note": "已确认 pane 分配与回收逻辑"},
-         {"text": "编写渲染循环", "status": "doing",
-          "note": "正在补窄终端换行"},
-         {"text": "更新文档", "status": "todo", "note": ""}],
+        [{"title": "实现面板", "status": "doing", "steps": [
+            {"text": "读取 server.py 里 tmux 相关实现", "status": "done",
+             "note": "已确认 pane 分配与回收逻辑"},
+            {"text": "编写渲染循环", "status": "doing",
+             "note": "正在补窄终端换行"},
+            {"text": "更新文档", "status": "todo", "note": ""}]}],
         "699 passed / 7 failed", width=36,
         updated="2026-12-13 14:00:00", who=OWNER)
     assert all(server._disp_width(line) <= 36 for line in text.splitlines())
@@ -145,11 +147,62 @@ def test_every_rendered_line_fits_the_requested_width():
     assert "✅" in text and "▶" in text and "⬜" in text
 
 
+def test_done_tasks_show_their_summary_but_never_their_steps():
+    text = server._dashboard_render(
+        "整体目标", [
+            {"title": "已完成", "status": "done", "summary": "交付了 A",
+             "steps": [{"text": "DONE_STEP_ONLY", "status": "done"}]},
+            {"title": "进行中甲", "status": "doing",
+             "steps": [{"text": "DOING_STEP_甲", "status": "doing"}]},
+            {"title": "进行中乙", "status": "doing",
+             "steps": [{"text": "DOING_STEP_乙", "status": "todo"}]},
+            {"title": "待办", "status": "todo",
+             "steps": [{"text": "TODO_STEP_ONLY", "status": "todo"}]}],
+        None, width=80, updated="t", who=OWNER)
+    assert "交付了 A" in text
+    assert "DONE_STEP_ONLY" not in text
+    assert "TODO_STEP_ONLY" not in text
+    assert "DOING_STEP_甲" in text and "DOING_STEP_乙" in text
+    assert "总目标: 整体目标" in text
+
+
+def test_an_all_done_panel_ends_with_the_end_marker():
+    text = server._dashboard_render(
+        None, [{"title": "甲", "status": "done", "summary": "A"},
+               {"title": "乙", "status": "done", "summary": "B"}],
+        None, width=80, updated="t", who=OWNER)
+    assert text.splitlines()[-1] == server.DASH_END_MARK
+    assert "A" in text and "B" in text
+
+
+def test_the_end_marker_survives_height_folding():
+    text = server._dashboard_render(
+        None, [{"title": f"任务{i}", "status": "done", "summary": f"要点{i}"}
+               for i in range(1, 10)],
+        None, width=60, height=6, updated="t", who=OWNER)
+    assert text.splitlines()[-1] == server.DASH_END_MARK
+    assert "另有" in text
+
+
+def test_height_folding_drops_done_tasks_but_keeps_the_running_one():
+    steps = [{"text": f"进行中步骤{i}", "status": "doing"} for i in range(1, 11)]
+    text = server._dashboard_render(
+        None, [{"title": "进行中", "status": "doing", "steps": steps},
+               {"title": "已完成", "status": "done", "summary": "已完成要点"},
+               {"title": "待办", "status": "todo"}],
+        None, width=60, height=12, updated="t", who=OWNER)
+    for i in range(1, 11):
+        assert f"进行中步骤{i}" in text
+    assert "已完成要点" not in text
+    assert "另有 1 个已完成子任务" in text
+
+
 def test_note_alignment_uses_display_width_not_len():
     """两个步骤的文本长度按 len() 不同、按显示宽度相同：备注必须从同一列开始。"""
     text = server._dashboard_render(
-        "对齐", [{"text": "中文", "status": "done", "note": "A"},
-                 {"text": "abcd", "status": "done", "note": "B"}],
+        "对齐", [{"title": "任务", "status": "doing", "steps": [
+            {"text": "中文", "status": "done", "note": "A"},
+            {"text": "abcd", "status": "done", "note": "B"}]}],
         None, width=80, updated="t", who=OWNER)
     lines = [ln for ln in text.splitlines() if "备注: " in ln]
     assert len(lines) == 2
@@ -164,21 +217,25 @@ def test_every_step_line_starts_at_the_same_column():
     所以缩进必须在换行之后再加。备注续行（↳）同样要缩进。
     """
     text = server._dashboard_render(
-        "缩进", [{"text": "有备注", "status": "done", "note": "A"},
-                 {"text": "无备注", "status": "todo"}],
+        "缩进", [{"title": "任务", "status": "doing", "steps": [
+            {"text": "有备注", "status": "done", "note": "A"},
+            {"text": "无备注", "status": "todo"}]}],
         None, width=80, updated="t", who=OWNER)
-    step_lines = [ln for ln in text.splitlines() if re.match(r"\s*\d+\.", ln)]
-    assert len(step_lines) == 2, step_lines
-    leads = {len(ln) - len(ln.lstrip()) for ln in step_lines}
-    assert leads == {2}, step_lines
+    steps = [ln for ln in text.splitlines() if re.match(r"^\s{4,}\d+\.", ln)]
+    task_rows = [ln for ln in text.splitlines() if re.match(r"^  \d+\. ", ln)]
+    assert len(task_rows) == 1 and len(steps) == 2, steps
+    leads = {len(ln) - len(ln.lstrip()) for ln in steps}
+    assert len(leads) == 1, steps
+    assert leads.pop() > len(task_rows[0]) - len(task_rows[0].lstrip())
 
 
 def test_wide_index_padding_does_not_shift_the_step_text():
     """序号右对齐到两位时，前导空白不能被 _wrap_display 吃掉。"""
     text = server._dashboard_render(
-        "多步骤", [{"text": f"第{i}步", "status": "todo"} for i in range(1, 12)],
+        "多步骤", [{"title": "任务", "status": "doing", "steps": [
+            {"text": f"第{i}步", "status": "todo"} for i in range(1, 12)]}],
         None, width=60, updated="t", who=OWNER)
-    lines = [ln for ln in text.splitlines() if ln.lstrip().split(".")[0].isdigit()]
+    lines = [ln for ln in text.splitlines() if re.match(r"^\s{4,}\d+\.", ln)]
     assert len(lines) == 11
     columns = {server._disp_width(ln.split(".")[0] + ".") for ln in lines}
     # 每个序号的右边界（含点）必须落在同一列
@@ -189,7 +246,8 @@ def test_wide_index_padding_does_not_shift_the_step_text():
 def test_note_continuation_line_is_indented_under_the_step():
     """放不进同一行的备注走 ↳ 续行，续行同样要缩进，不能贴第 1 列。"""
     text = server._dashboard_render(
-        "续行", [{"text": "短", "status": "done", "note": "备" * 60}],
+        "续行", [{"title": "任务", "status": "doing", "steps": [
+            {"text": "短", "status": "done", "note": "备" * 60}]}],
         None, width=50, updated="t", who=OWNER)
     arrow = [ln for ln in text.splitlines() if "↳" in ln]
     assert arrow and all(ln.startswith(" ") for ln in arrow), arrow
@@ -199,9 +257,57 @@ def test_note_continuation_line_is_indented_under_the_step():
 def test_a_narrow_pane_wraps_instead_of_overflowing():
     text = server._dashboard_render(
         "一个非常非常长的中文标题用来验证窄终端不会横向溢出",
-        [{"text": "步骤文本也很长很长很长很长", "status": "doing"}],
+        [{"title": "任务", "status": "doing", "steps": [
+            {"text": "步骤文本也很长很长很长很长", "status": "doing"}]}],
         "最近信息同样很长很长很长", width=20, updated="t", who=OWNER)
     assert all(server._disp_width(line) <= 20 for line in text.splitlines())
+
+
+def test_the_preliminary_panel_shows_stage_and_actions_without_subtasks():
+    text = server._dashboard_render(
+        "提前显示 dashboard", [], None, width=60, updated="t", who=OWNER,
+        stage="正在调查 work window 的创建路径",
+        activity=["读取 _tmux_configure", "核对 _tmux_attach 的调用点"])
+    assert "正在调查 work window 的创建路径" in text
+    assert "读取 _tmux_configure" in text
+    assert "核对 _tmux_attach 的调用点" in text
+    assert "总目标: 提前显示 dashboard" in text
+    assert "子任务:" not in text
+    assert "(等待 progress 更新…)" not in text
+    assert "任务清单尚未生成" in text
+    assert server.DASH_END_MARK not in text
+    assert all(server._disp_width(line) <= 60 for line in text.splitlines())
+
+
+def test_the_preliminary_panel_never_ends_the_render_loop():
+    text = server._dashboard_render(None, [], None, width=80, updated="t",
+                                    who=OWNER, stage="调查中")
+    assert "任务清单尚未生成" in text
+    assert server.DASH_END_MARK not in text
+
+
+def test_a_task_list_discards_stage_and_activity():
+    text = server._dashboard_render(
+        "目标", [{"title": "实现", "status": "doing",
+                  "steps": [{"text": "写代码", "status": "doing"}]}],
+        None, width=80, updated="t", who=OWNER,
+        stage="STAGE_MARKER_SHOULD_VANISH",
+        activity=["ACTIVITY_MARKER_SHOULD_VANISH"])
+    assert "实现" in text and "写代码" in text
+    assert "STAGE_MARKER_SHOULD_VANISH" not in text
+    assert "ACTIVITY_MARKER_SHOULD_VANISH" not in text
+    assert server.DASH_END_MARK not in text
+
+
+def test_height_folding_drops_the_oldest_preliminary_actions_first():
+    text = server._dashboard_render(
+        None, [], None, width=60, height=10, updated="t", who=OWNER,
+        stage="调查中",
+        activity=[f"ACTION_{i}_END" for i in range(1, 11)])
+    assert "ACTION_10_END" in text
+    assert "ACTION_1_END" not in text
+    assert "另有" in text
+    assert all(server._disp_width(line) <= 60 for line in text.splitlines())
 
 
 # ---- 焦点策略 ---------------------------------------------------------------
@@ -215,6 +321,14 @@ def test_focus_moves_only_when_every_client_is_on_an_agent_pane_and_quiet():
     panes = [pane("@0", "%1", state="idle", owner=OWNER)]
     assert server._dashboard_focus_blocker(
         [_client(activity=100)], panes, now=200) is None
+
+
+def test_every_quiet_client_on_an_agent_pane_allows_the_focus_move():
+    panes = [pane("@0", "%1", state=DASH, owner=OWNER),
+             pane("@0", "%2", state="idle", owner=OWNER)]
+    assert server._dashboard_focus_blocker(
+        [_client("a", activity=100, pane="%1"),
+         _client("b", activity=100, pane="%2")], panes, now=200) is None
 
 
 def test_a_user_pane_blocks_the_focus_switch():
@@ -285,6 +399,26 @@ def test_a_reconnect_restarts_the_loop_against_the_new_file():
         {"window": "@0", "pane": "%1", "split": None, "restart": True}]
 
 
+def test_handed_back_needs_both_the_paused_marker_and_a_shell_foreground():
+    """paused 是循环自己写的字符串；前台命令才是事实。四格真值表。"""
+    assert not server._tmux_dash_handed_back(
+        pane("@0", "%1", state=DASH, cmd="sleep", paused="1"))
+    assert server._tmux_dash_handed_back(
+        pane("@0", "%1", state=DASH, cmd="bash", paused="1"))
+    assert not server._tmux_dash_handed_back(
+        pane("@0", "%1", state=DASH, cmd="sleep", paused=""))
+    assert not server._tmux_dash_handed_back(
+        pane("@0", "%1", state=DASH, cmd="bash", paused=""))
+
+
+def test_a_stale_loop_still_running_is_restarted_despite_a_paused_marker():
+    """真机死角回归：paused=1 是旧 resume 留下的谎，cmd=sleep 证明循环还活着。"""
+    panes = [pane("@0", "%1", state=DASH, cmd="sleep", dash="/tmp/dash",
+                  dash_ver="5", paused="1")]
+    assert server._tmux_dash_repairs([WORK], panes, OWNER, "/tmp/dash") == [
+        {"window": "@0", "pane": "%1", "split": None, "restart": True}]
+
+
 def test_an_old_render_loop_is_restarted_for_the_heartbeat_version():
     panes = [pane("@0", "%1", state=DASH, cmd="sh", dash="/tmp/dash",
                   dash_ver="")]
@@ -315,15 +449,17 @@ def _tmux_for_progress():
 
 
 def _progress_env(monkeypatch, lockdir, focus_result=(False, "测试原因"),
-                  lent=False):
+                  lent=False, paused="", dash_cmd="sh", seen=None):
     bridge = FakeBridge([FakeTerm(TAB)])
     tm = _tmux_for_progress()
     expr = server._tmux_dash_expr({"id": TAB, "protocol": "local"}, tm, OWNER)
     dash = pane("@0", "%1",
                 state=server.TMUX_CONTROL_STATE if lent else DASH,
-                cmd="sh", owner=OWNER, dash=expr,
-                borrowed="1" if lent else "", left=0, top=0)
+                cmd=dash_cmd, owner=OWNER, dash=expr,
+                borrowed="1" if lent else "", left=0, top=0, paused=paused)
     dash["width"], dash["height"] = 60, 20
+    if seen is not None:
+        seen["dash"] = dash
     task = pane("@0", "%2", state="idle", owner=OWNER, left=61, top=0)
     calls = {"focus": []}
 
@@ -383,6 +519,232 @@ def test_progress_can_skip_the_focus_attempt(monkeypatch, lockdir):
     assert calls["focus"] == []
     assert "焦点未切换（未请求）" in out
     assert "todo 1" in open(expr, encoding="utf-8").read()
+
+
+def test_progress_accepts_a_task_list_and_writes_it_to_the_panel(monkeypatch,
+                                                                 lockdir):
+    expr, calls = _progress_env(monkeypatch, lockdir)
+    out = run(server.progress(
+        tasks=[{"title": "已完成", "status": "done", "summary": "要点甲",
+                "steps": [{"text": "不该出现的步骤", "status": "done"}]},
+               {"title": "进行中", "status": "doing",
+                "steps": [{"text": "正在跑的步骤", "status": "doing"}]},
+               {"title": "待办", "status": "todo"}],
+        goal="端到端目标", note="3 个任务", session_tag=TAG))
+    content = open(expr, encoding="utf-8").read()
+    assert "总目标: 端到端目标" in content
+    assert "要点甲" in content
+    assert "不该出现的步骤" not in content
+    assert "正在跑的步骤" in content
+    assert "面板已更新" in out
+    assert calls["focus"] == ["%1"]
+
+
+def test_the_old_title_plus_steps_form_is_one_doing_task(monkeypatch, lockdir):
+    expr, _calls = _progress_env(monkeypatch, lockdir)
+    run(server.progress("旧形态任务", steps=["第一步"], session_tag=TAG))
+    content = open(expr, encoding="utf-8").read()
+    tasks = [ln for ln in content.splitlines()
+             if re.match(r"^  \d+\. [✅▶⬜]", ln)]
+    assert len(tasks) == 1 and "▶" in tasks[0]
+    assert "旧形态任务" in tasks[0]
+    assert "第一步" in content
+    assert "总目标" not in content
+
+
+def test_progress_preliminary_then_tasks_clears_the_stage(monkeypatch, lockdir):
+    expr, _calls = _progress_env(monkeypatch, lockdir)
+    out1 = run(server.progress(stage="正在调查创建路径",
+                               activity=["读取 server.py"],
+                               goal="提前显示 dashboard", session_tag=TAG))
+    first = open(expr, encoding="utf-8").read()
+    assert "正在调查创建路径" in first and "读取 server.py" in first
+    assert "子任务:" not in first
+    assert server.DASH_END_MARK not in first
+    assert "面板已更新（预备期）" in out1
+
+    out2 = run(server.progress(
+        tasks=[{"title": "实现", "status": "doing", "steps": ["写代码"]}],
+        session_tag=TAG))
+    second = open(expr, encoding="utf-8").read()
+    assert "正在调查创建路径" not in second and "读取 server.py" not in second
+    assert "实现" in second and "写代码" in second
+    assert server.DASH_END_MARK not in second
+    assert "（预备期）" not in out2
+
+
+def test_the_seed_panel_is_a_ready_preliminary_form():
+    text = server._tmux_dash_seed("dsh/x")
+    assert "会话已就绪" in text and "准备任务" in text
+    assert "(等待 progress 更新…)" not in text
+    assert "子任务:" not in text
+
+
+def test_progress_restarts_a_paused_loop_only_after_writing(monkeypatch,
+                                                            lockdir):
+    expr, _calls = _progress_env(monkeypatch, lockdir, paused="1")
+    seen = {}
+
+    async def resume(p, s, tm, dash, now):
+        seen["content"] = open(expr, encoding="utf-8").read()
+        seen["now"] = now
+        return True, ""
+
+    monkeypatch.setattr(server, "_tmux_dash_resume", resume)
+    out = run(server.progress(tasks=[{"title": "继续", "status": "doing",
+                                      "steps": ["下一步"]}], session_tag=TAG))
+    assert "刷新循环已重启" in out
+    assert "继续" in seen["content"]
+    assert isinstance(seen["now"], int) and seen["now"] > 0
+
+
+def test_progress_does_not_restart_a_loop_that_is_still_running(monkeypatch,
+                                                                lockdir):
+    _expr, _calls = _progress_env(monkeypatch, lockdir)
+
+    async def resume(p, s, tm, dash, now):
+        raise AssertionError("a running loop must not be restarted")
+
+    monkeypatch.setattr(server, "_tmux_dash_resume", resume)
+    out = run(server.progress("任务", steps=["步骤"], session_tag=TAG))
+    assert "面板已更新" in out and "刷新循环" not in out
+
+
+def test_progress_leaves_a_pane_running_vim_alone(monkeypatch, lockdir):
+    _expr, _calls = _progress_env(monkeypatch, lockdir, paused="1",
+                                  dash_cmd="vim")
+    out = run(server.progress("任务", steps=["步骤"], session_tag=TAG))
+    assert "刷新循环未重启" in out and "vim" in out
+
+
+def test_resume_clears_the_pending_input_with_c_u_not_c_c(monkeypatch):
+    scripts = []
+
+    async def ready(p, s, tm):
+        return "oob", ""
+
+    async def oob(p, s, tm, script, timeout):
+        scripts.append(script)
+        return {"rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_oob_run", oob)
+    dash = pane("@0", "%1", state=DASH, cmd="bash", dash="/tmp/dash",
+                paused="1")
+    ok, why = run(server._tmux_dash_resume(None, {"id": TAB}, {}, dash,
+                                           now=1700000000))
+    assert ok and why == ""
+    assert "C-u" in scripts[0] and "C-c" not in scripts[0]
+    assert server.DASH_END_MARK in scripts[0]
+
+
+def test_resume_backfills_the_pane_markers_only_after_enter(monkeypatch):
+    scripts = []
+
+    async def ready(p, s, tm):
+        return "oob", ""
+
+    async def oob(p, s, tm, script, timeout):
+        scripts.append(script)
+        return {"rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_oob_run", oob)
+    dash = pane("@0", "%1", state=DASH, cmd="bash", dash="/tmp/dash",
+                paused="1")
+    ok, why = run(server._tmux_dash_resume(None, {"id": TAB}, {}, dash,
+                                           now=1700000000))
+    assert ok and why == ""
+    script = scripts[0]
+    chain = (f"tmux send-keys -t %1 Enter "
+             f"&& tmux set-option -p -t %1 @agent_dash_ver {server.TMUX_DASH_VER} "
+             f"&& tmux set-option -p -t %1 -u @agent_dash_paused "
+             f"&& tmux set-option -p -t %1 @agent_since 1700000000")
+    assert chain in script
+    for option in ("@agent_state", "@agent_owner", "@agent_task",
+                   "@agent_done", "@agent_rc"):
+        assert option not in script
+
+
+def test_resume_reports_a_stale_running_loop_instead_of_lying():
+    dash = pane("@0", "%1", state=DASH, cmd="sleep", dash="/tmp/dash",
+                dash_ver="7", paused="1")
+    ok, why = run(server._tmux_dash_resume(None, {"id": TAB}, {}, dash,
+                                           now=1700000000))
+    assert ok is False and why == server.TMUX_DASH_RESTART_NEEDED
+
+
+def test_resume_keeps_quiet_for_a_current_running_loop():
+    dash = pane("@0", "%1", state=DASH, cmd="sleep", dash="/tmp/dash",
+                dash_ver=server.TMUX_DASH_VER, paused="1")
+    ok, why = run(server._tmux_dash_resume(None, {"id": TAB}, {}, dash,
+                                           now=1700000000))
+    assert ok is False and why == ""
+
+
+def test_progress_hands_a_stale_live_loop_to_the_live_repair(monkeypatch,
+                                                             lockdir):
+    seen = {}
+    _expr, _calls = _progress_env(monkeypatch, lockdir, paused="1", seen=seen)
+    dash = seen["dash"]
+    live_calls = []
+
+    async def resume(p, s, tm, d, now):
+        # 快照之后旧循环又活了过来：同一个 pane dict 更新为真实前台。
+        d["cmd"] = "sleep"
+        return False, server.TMUX_DASH_RESTART_NEEDED
+
+    async def live(p, s, tm):
+        live_calls.append(True)
+        return [WORK], [dash]
+
+    monkeypatch.setattr(server, "_tmux_dash_resume", resume)
+    monkeypatch.setattr(server, "_tmux_live", live)
+    out = run(server.progress("任务", steps=["步骤"], session_tag=TAG))
+    assert live_calls == [True]
+    assert "旧刷新循环已重启" in out
+    assert "无需重启" not in out
+
+
+def test_the_render_loop_clears_scrollback_and_stops_on_the_marker():
+    loop = server._tmux_dash_loop("/tmp/dash")
+    assert "\\033[H\\033[2J\\033[3J" in loop
+    assert server.DASH_END_MARK in loop
+    assert "@agent_dash_paused" in loop
+
+
+def test_the_render_loop_redraws_only_when_the_file_changes():
+    loop = server._tmux_dash_loop("/tmp/dash")
+    # GNU stat first, BSD/macOS spelling as the fallback; mtime alone is too coarse.
+    assert "stat -c %Y:%i:%s" in loop
+    assert "stat -f %m:%i:%z" in loop
+    assert "kcfirst=1" in loop
+    assert '[ "$kcfirst" = 1 ]' in loop      # 首次迭代无条件绘制
+    assert '[ "$kcnow" != "$kclast" ]' in loop
+    assert "kclast=$kcnow" in loop
+    assert '[ -z "$kcnow" ]' in loop         # stat 不可用则退化为每秒重绘
+    assert 'sleep "$kcpoll"' in loop
+
+
+def test_the_render_loop_polls_sub_second_with_an_integer_fallback():
+    loop = server._tmux_dash_loop("/tmp/dash")
+    assert f"kcpoll={server.TMUX_DASH_POLL}" in loop
+    assert "sleep 0.01" in loop              # 一次性探测小数 sleep
+    assert "kcpoll=1" in loop                # 不支持小数时退回整数秒
+    assert 'sleep "$kcpoll"' in loop
+
+
+def test_the_render_loop_has_no_per_second_heartbeat():
+    loop = server._tmux_dash_loop("/tmp/dash")
+    assert "%H:%M:%S" not in loop
+    assert server.TMUX_DASH_HEARTBEAT_RE.search(loop) is None
+    assert "刷新: 内容已更新" in loop        # 静态行，只在真正重绘时出现
+
+
+def test_the_render_loop_leaves_focus_to_progress():
+    """一次 progress = 一次写文件 = 一次焦点判断；循环不得再抢第二次。"""
+    loop = server._tmux_dash_loop("/tmp/dash")
+    assert "select-pane" not in loop and "select-window" not in loop
 
 
 def test_progress_reports_plain_mode_without_tmux(monkeypatch, lockdir):
@@ -911,6 +1273,50 @@ def test_killing_the_dashboard_rebuilds_it_on_the_next_live_snapshot(
     screen = real_tmux("capture-pane", "-p", "-t", dashes[0]["id"]).stdout
     assert "PANEL_MARKER_中文" in screen
 
+
+def _early_dash_fixture(real_tmux):
+    """One existing work window with a single idle shell, no dashboard yet."""
+    wid = real_tmux("list-windows", "-t", "dash",
+                    "-F", "#{window_id}").stdout.split()[0]
+    pid = real_tmux("list-panes", "-t", wid,
+                    "-F", "#{pane_id}").stdout.split()[0]
+    real_tmux("set-option", "-w", "-t", wid, "@agent_window", "work")
+    real_tmux("set-option", "-w", "-t", wid, "@agent_owner", OWNER)
+    real_tmux("rename-window", "-t", wid, "dsh-dash-unit")
+    return wid, pid
+
+
+async def _fake_plain_configure(p, s, shell, script, timeout):
+    r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+    return {"status": "done", "rc": r.returncode,
+            "body": (r.stdout + r.stderr).splitlines()}
+
+
+def test_configure_creates_a_dashboard_on_an_existing_idle_work_window(
+        real_tmux, monkeypatch, lockdir):
+    _wid, pid = _early_dash_fixture(real_tmux)
+    monkeypatch.setattr(server, "_tmux_plain_run", _fake_plain_configure)
+    monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", "1")
+    tm = run(server._tmux_configure(
+        None, {"id": TAB, "protocol": "local"}, {"kind": "posix"},
+        "dash", OWNER, True, TAG, False))
+    assert tm["dashboard_pane"] == pid
+    option = real_tmux("show-options", "-p", "-t", pid, "@agent_dash").stdout
+    assert "@agent_dash" in option
+
+
+def test_the_early_dashboard_switch_restores_the_old_behaviour(
+        real_tmux, monkeypatch, lockdir):
+    _wid, pid = _early_dash_fixture(real_tmux)
+    monkeypatch.setattr(server, "_tmux_plain_run", _fake_plain_configure)
+    monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", "off")
+    run(server._tmux_configure(
+        None, {"id": TAB, "protocol": "local"}, {"kind": "posix"},
+        "dash", OWNER, True, TAG, False))
+    option = real_tmux("show-options", "-p", "-t", pid, "@agent_dash").stdout
+    assert option.strip() == ""
+
+
 def test_retire_restores_a_borrowed_dashboard_without_killing_it(
         real_tmux, monkeypatch, lockdir):
     wid = real_tmux("list-windows", "-t", "dash",
@@ -945,7 +1351,8 @@ def test_retire_restores_a_borrowed_dashboard_without_killing_it(
     assert real_tmux("show-options", "-p", "-t", pid,
                      "@agent_state").stdout.strip() == "@agent_state dashboard"
     assert real_tmux("show-options", "-p", "-t", pid,
-                     "@agent_dash_ver").stdout.strip() == "@agent_dash_ver 2"
+                     "@agent_dash_ver").stdout.strip() == (
+        f"@agent_dash_ver {server.TMUX_DASH_VER}")
     assert "@agent_ctrl_borrowed" not in real_tmux(
         "show-options", "-p", "-t", pid, "@agent_ctrl_borrowed").stdout
     assert "control_pane" not in tm and "control_borrowed" not in tm

@@ -4,6 +4,7 @@
 验证；这里用纯函数和假 Page 把每条安全规则钉住。
 """
 import asyncio
+import inspect
 import re
 import shlex
 import shutil
@@ -1278,6 +1279,52 @@ def test_configure_does_not_rename_an_already_new_work_window(monkeypatch):
     assert tm["work_name"] == CTRL_NAME
 
 
+def test_the_early_dashboard_switch_defaults_on_and_can_be_disabled(monkeypatch):
+    monkeypatch.delenv("TERMIUS_TMUX_EARLY_DASH", raising=False)
+    assert server._tmux_early_dashboard() is True
+    for value in ("off", "0", "no", "false"):
+        monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", value)
+        assert server._tmux_early_dashboard() is False
+    monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", "on")
+    assert server._tmux_early_dashboard() is True
+
+
+def _configure_script(monkeypatch):
+    scripts = []
+
+    async def fake(p, s, shell, script, timeout):
+        scripts.append(script)
+        return {"status": "done", "rc": 0,
+                "body": ["KCPREFIX", "prefix C-b", "KCCONTROL||", "",
+                         "KCWORK|@0", "KCWINDOWS",
+                         f"@0|1|{CTRL_NAME}|work|{OWNER}"]}
+
+    monkeypatch.setattr(server, "_tmux_plain_run", fake)
+    return scripts
+
+
+def test_configure_probes_an_existing_window_for_the_early_dashboard(
+        monkeypatch):
+    scripts = _configure_script(monkeypatch)
+    monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", "1")
+    run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                               OWNER, True, TAG, False))
+    script = scripts[0]
+    assert "pane_current_command" in script
+    assert "@agent_state idle" in script
+    assert sh_syntax_ok(script)[0]
+
+
+def test_configure_skips_the_early_dashboard_probe_when_disabled(monkeypatch):
+    scripts = _configure_script(monkeypatch)
+    monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", "off")
+    run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                               OWNER, True, TAG, False))
+    script = scripts[0]
+    assert "pane_current_command" not in script
+    assert sh_syntax_ok(script)[0]
+
+
 def test_configure_never_renames_other_owners_or_user_windows(monkeypatch):
     """改名只作用于认领到的、owner 是自己的 work 窗口。"""
     scripts = []
@@ -2127,6 +2174,22 @@ def test_resuming_a_tab_does_not_pay_for_calibration_on_the_screen_path(
     assert CTRL_PANE in server._tmux_note(out)
 
 
+def test_a_failed_early_dashboard_does_not_fail_the_connection(
+        monkeypatch, lockdir):
+    """面板提前创建失败只留一句说明；连接本身仍然成功返回。"""
+    s = {"id": TAB, "name": "itest", "protocol": "local"}
+    bridge = FakeBridge([FakeTerm(TAB)])
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+
+    async def boom(p, s, tag, temp=False, scope=None, allow_join=True):
+        raise RuntimeError("dashboard create failed")
+
+    monkeypatch.setattr(server, "_tmux_enter_mode", boom)
+    out = run(server._tmux_after_connect(bridge, s, "tag"))
+    assert out["enabled"] is True
+    assert "dashboard create failed" in out["error"]
+
+
 def test_retire_leaves_a_busy_control_pane_alone(monkeypatch, lockdir):
     """控制 pane 前台还在跑程序（或处于 copy-mode）时只推迟回收，不 kill。"""
     tm = tmux_state()
@@ -2430,3 +2493,52 @@ def test_the_control_pane_survives_the_extra_field():
     got = server._tmux_parse_panes(rows)
     assert got[0]["state"] == server.TMUX_CONTROL_STATE
     assert got[0]["window"] == "@0"
+
+
+def test_the_paused_field_is_its_own_pane_field():
+    """18 字段、borrowed 为空、paused=1：paused 不能被并进 borrowed。"""
+    row = ("@0|%33|0|sh|0|idle|1700000000||0|0|80|24||dsh/tag|"
+           "/tmp/dash|6||1")
+    got = server._tmux_parse_panes([row])[0]
+    assert got["dash"] == "/tmp/dash"
+    assert got["dash_ver"] == "6"
+    assert got["borrowed"] == ""
+    assert got["paused"] == "1"
+
+
+def test_the_borrowed_field_is_its_own_pane_field():
+    """18 字段、borrowed=1、paused 为空：borrowed 不能被并进 paused。"""
+    row = ("@0|%33|0|sh|0|idle|1700000000||0|0|80|24||dsh/tag|"
+           "/tmp/dash|6|1|")
+    got = server._tmux_parse_panes([row])[0]
+    assert got["dash"] == "/tmp/dash"
+    assert got["dash_ver"] == "6"
+    assert got["borrowed"] == "1"
+    assert got["paused"] == ""
+
+
+def test_the_pane_parser_maxsplit_tracks_the_format_field_count():
+    """格式串与解析器字段数必须一起改，防止 paused 再次被并进 borrowed。
+
+    字段数从 TMUX_PANE_FMT 本身推算；split 上限从解析器源码里取。最后做一次
+    「按格式串拼值 → split → parse」的完整往返，确认末尾四个字段各归其位。
+    """
+    fields = server.TMUX_PANE_FMT.split("|")
+    assert len(fields) == 18, "TMUX_PANE_FMT 字段数变了，必须同步修改解析器与本断言"
+    m = re.search(r'\.split\("\|",\s*(\d+)\)',
+                  inspect.getsource(server._tmux_parse_panes))
+    assert m is not None, "解析器必须按 | split pane 行"
+    assert int(m.group(1)) == len(fields) - 1
+
+    values = ["0"] * len(fields)
+    values[fields.index("#{@agent_dash}")] = "/tmp/a/b"
+    values[fields.index("#{@agent_dash_ver}")] = "6"
+    values[fields.index("#{@agent_ctrl_borrowed}")] = ""
+    values[fields.index("#{@agent_dash_paused}")] = "1"
+    parsed = server._tmux_parse_panes(["|".join(values)])[0]
+    assert parsed["dash"] == "/tmp/a/b"
+    assert parsed["dash_ver"] == "6"
+    assert parsed["borrowed"] == ""
+    assert parsed["paused"] == "1"
+    # @agent_done 只用来覆盖 state，不单独成键；其余字段各有一个键。
+    assert len(parsed) == len(fields) - 1

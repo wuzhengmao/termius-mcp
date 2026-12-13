@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.5.5 - 2026-12-13
+
+### Added
+- **Subtask list in `progress`.** `progress` now takes `tasks`, one entry per subtask:
+  `{title, status: todo|doing|done, summary, steps}`, plus an optional one-line `goal`
+  shown above the list. A `done` subtask collapses to its title and one-line `summary`
+  and never renders its steps; a `doing` subtask renders its numbered steps, and several
+  subtasks may be `doing` at once for parallel work; a `todo` subtask shows only its
+  title. Passing `title` + `steps` without `tasks` keeps working unchanged: it is one
+  `doing` subtask and the title is not treated as the goal.
+- **The panel stops when the job is done.** When every subtask is `done` the rendered
+  file ends with `@@END@@`; the loop prints the panel without that line, sets
+  `@agent_dash_paused=1`, and exits so the pane returns to a shell prompt and stops
+  redrawing. A later `progress` writes the file and starts the loop again with one
+  `send-keys`, after clearing a half-typed command line with `C-u` (never `C-c`); a pane
+  whose foreground is another program (vim, less, ...) is left alone and the result says
+  why. Every repaint clears the scrollback with `\033[3J`, so scrolling up cannot show
+  stale frames.
+- New tests cover the subtask statuses, the old `title` + `steps` form, the end marker,
+  height folding and the paused-loop resume/occupied paths.
+- **The dashboard can show a preliminary stage before a task list exists.**
+  `progress` accepts `stage` (one line: what is being investigated) and `activity`
+  (a short feed of recent actions). With no `tasks` it renders a preliminary panel —
+  goal, stage, activity and a "task list not ready" footer, with no `子任务:` section —
+  so the pane is useful while the job is still being scoped. A call with a non-empty
+  `tasks` replaces that content wholesale; stage/activity are never folded into the
+  task panel or left in the recent line, and a preliminary panel never trips the
+  all-done stop.
+- **The dashboard is created when the tab enters tmux.** An existing work window whose
+  only pane is an idle shell gets its dashboard inside the same configure round trip,
+  and new sessions/windows already do; the seed now says the session is ready and the
+  task list is being prepared instead of showing an empty "waiting" shell. The new
+  `TERMIUS_TMUX_EARLY_DASH=off` switch restores the old on-demand creation. A failure
+  to create the dashboard never fails the tab/connection: it is reported as a note
+  alongside the normal success. `TMUX_DASH_VER` is now 9.
+
+### Changed
+- **The dashboard redraws only when its state file changes.** The render loop remembers
+  `mtime:inode:size` (GNU `stat -c`, with `stat -f` for BSD/macOS; when neither works it
+  falls back to redrawing on every poll) and clears + prints the panel only when that
+  value differs. The first iteration always draws. `progress` atomically replaces the
+  file, so the inode changes on every update and two updates inside the same second are
+  still seen.
+- **Sub-second polling.** The loop checks `mtime:inode:size` every `TMUX_DASH_POLL`
+  (0.25 s) instead of once a second, so the focus move `progress` performs right after
+  writing the file and the repaint of the new content appear to happen together. It
+  probes fractional `sleep` once at startup (`sleep 0.01`) and falls back to whole
+  seconds when the host's `sleep` rejects it, so the loop never errors or spins.
+- **No per-second heartbeat.** The loop no longer prints `刷新: HH:MM:SS`; it prints one
+  static `刷新: 内容已更新` line only on an actual repaint. The panel's `更新:` line still
+  comes from the state file itself. `TMUX_DASH_VER` is now 8, so the next live snapshot
+  restarts loops started by any older version.
+- **Focus stays a Python-side decision.** `progress` remains the only place that moves
+  the focus (right after writing the file), through the tested
+  `_dashboard_focus_blocker`; the loop never runs `select-pane`/`select-window`, so one
+  update cannot trigger two focus grabs. The rules are unchanged: every attached client
+  must be on an agent-owned pane, none may have typed within the quiet window, and
+  copy-mode is never interrupted.
+- Because the change-driven loop has no changing heartbeat line, the degraded control
+  path's heartbeat probe no longer finds one; borrowing a dashboard therefore declines
+  and that path conservatively falls back to its independent control window.
+
+### Fixed
+- **Height folding no longer cuts into a running subtask.** Folding an early finished
+  subtask deleted lines using an index that drifted once a block had been folded, so a
+  later fold could remove part of a `doing` subtask's steps. Finished blocks and their
+  tasks are now dropped together, and the `@@END@@` decision is made before folding so
+  an all-done panel keeps its marker even when the height folds every finished block.
+- **The `paused` pane field was never parsed.** `_tmux_parse_panes` still split pane
+  rows with `maxsplit=16` after `TMUX_PANE_FMT` had grown to 18 fields, so
+  `@agent_dash_paused` was appended to the `borrowed` value and the `paused` key was
+  always empty. `progress` therefore never took its resume-the-render-loop branch. The
+  split now uses 17 separators for 18 fields, `borrowed` and `paused` are independent,
+  and a new round-trip test derives the field count from `TMUX_PANE_FMT` and checks the
+  parser's split limit, so the two cannot drift apart again.
+- **A resumed loop now refreshes its pane markers.** `_tmux_dash_resume` restarted the
+  render loop but left `@agent_dash_ver`, `@agent_dash_paused` and `@agent_since` at
+  their pre-resume values, so a live panel advertised the old version and "paused"
+  forever: `_tmux_dash_repairs` would never replace it again, and every later `progress`
+  re-entered the resume branch and reported "no restart needed". The marker writes are
+  now chained with `&&` after the `Enter` that starts the loop (a failed send leaves the
+  old values in place) and only touch those three options; the state-file path and the
+  task/owner markers are still left alone. The loop version was bumped to 8 so panes
+  carrying the lying markers are rebuilt by the next live snapshot.
+- **A stale `paused=1` marker can no longer hide a live loop.** `@agent_dash_paused` is
+  written by the loop itself, so a loop from an older version (or a resume that did not
+  backfill the marker) can carry a stale "1" while still running. `_tmux_dash_repairs`
+  treated that marker as proof the pane had been handed back and never replaced the old
+  loop, and `_tmux_dash_resume` returned "no restart needed". The pane's foreground
+  command is now the fact: a new pure `_tmux_dash_handed_back` predicate only believes
+  the marker when the foreground is a shell. A stale loop whose foreground is one of
+  the loop commands is restarted with `restart=True`, and `_tmux_dash_resume` returns
+  `TMUX_DASH_RESTART_NEEDED` for that state so `progress` hands it to the live repair
+  path instead of typing a second loop. User programs (vim, less, ...) and copy-mode
+  still block all typing. `TMUX_DASH_VER` is now 8.
+
 ## 0.5.3 - 2026-12-13
 
 ### Added

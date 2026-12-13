@@ -46,7 +46,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.3"
+__version__ = "0.5.5"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -5124,9 +5124,20 @@ TMUX_CONTROL_KIND = "control"
 # 工作窗口固定保留的第一个 pane 写 dashboard（跑渲染循环，永不参与任务分配）。
 TMUX_CONTROL_STATE = "control"
 TMUX_DASHBOARD_STATE = "dashboard"
-# dashboard 渲染循环的版本。v2 起每秒打印一行心跳（刷新: HH:MM:SS），借用前先证明
-# 屏上跑的确实是我们的循环，而不是用户手动跑起来的程序。
-TMUX_DASH_VER = "2"
+# dashboard 渲染循环的版本。v4 起只在状态文件变化时重绘，v5 起用亚秒轮询，v6 起
+# 解析器能正确读到 @agent_dash_paused，v7 起复活时回填版本/暂停/时间标记，v8 起
+# paused 只在 shell 前台时才可信（活循环的 paused 可能是过期脏标记），v9 起面板有
+# 预备期形态（阶段/动作流水）并在 attach 时就创建；旧循环靠版本戳在下次 live 快照
+# 时被重启。
+TMUX_DASH_VER = "9"
+# _tmux_dash_resume 的返回值：循环还活着但版本落后。调用方必须走 live 修复路径
+# （_tmux_dash_repairs → _tmux_dash_start(restart=True)）先 C-c 再重发，不能往一个
+# 正在跑的循环里再键一整套循环。
+TMUX_DASH_RESTART_NEEDED = "needs-restart"
+# 渲染循环的轮询间隔（秒）。亚秒级让 progress 写完文件后的下一次 stat 就能重绘，
+# 焦点切换与新内容几乎同时出现。POSIX 没有强制 sleep 支持小数，循环启动时探测
+# 一次，失败退回整数秒。
+TMUX_DASH_POLL = "0.25"
 TMUX_BORROWED_OPT = "@agent_ctrl_borrowed"
 TMUX_DASH_BEAT_WAIT = 1.2
 TMUX_DASH_HEARTBEAT_RE = re.compile(r"刷新:\s*(\d{2}:\d{2}:\d{2})")
@@ -5166,6 +5177,11 @@ TMUX_CONTROL_RETIRE_GRACE = float(
     os.environ.get("TERMIUS_TMUX_CONTROL_GRACE", "60"))
 # pane 前台是这些命令时，才算“空闲、可以接新任务”。
 TMUX_SHELLS = {"bash", "zsh", "sh", "fish", "dash", "ksh", "mksh", "ash", "busybox"}
+# Foreground commands of the dashboard render loop itself (`sleep $TMUX_DASH_POLL`
+# between checks, `grep`/`cat`/`date`/`printf` inside one). A dashboard pane whose
+# foreground is one of these still has a live loop; its foreground being a shell instead
+# means the loop has exited and handed the pane back to the human.
+TMUX_LOOP_CMDS = ("sleep", "cat", "date", "printf", "grep")
 
 
 def _tmux_next_poll(delay: float) -> float:
@@ -5176,6 +5192,15 @@ def _tmux_enabled() -> bool:
     """TERMIUS_TMUX=off disables automatic probing/attaching (plain mode everywhere).
     The install tool and an existing tmux state stay usable; only auto-entry is off."""
     return os.environ.get("TERMIUS_TMUX", "auto").strip().lower() not in (
+        "off", "0", "no", "false", "disable", "disabled")
+
+
+def _tmux_early_dashboard() -> bool:
+    """Create the work window + dashboard as soon as a tab enters tmux (default on).
+
+    TERMIUS_TMUX_EARLY_DASH=off restores the old behaviour: the first `progress`
+    creates them on demand."""
+    return os.environ.get("TERMIUS_TMUX_EARLY_DASH", "1").strip().lower() not in (
         "off", "0", "no", "false", "disable", "disabled")
 
 
@@ -5917,9 +5942,10 @@ def _tmux_parse_windows(lines: list[str]) -> list[dict]:
 def _tmux_parse_panes(lines: list[str]) -> list[dict]:
     out = []
     for ln in lines or []:
-        # dashboard 字段放在最后：@agent_dash（状态文件路径）、@agent_dash_ver、
-        # @agent_ctrl_borrowed。路径里即使出现 `|` 也只留在 dash 段里。
-        parts = ANSI.sub("", ln).strip().split("|", 16)
+        # TMUX_PANE_FMT 现在有 18 个字段（最后四个是 @agent_dash、@agent_dash_ver、
+        # @agent_ctrl_borrowed、@agent_dash_paused）；maxsplit 必须等于字段数 - 1，
+        # 否则最后一段会被并进前一个字段，paused 永远读不到。
+        parts = ANSI.sub("", ln).strip().split("|", 17)
         if len(parts) < 13:
             continue
         try:
@@ -5943,6 +5969,10 @@ def _tmux_parse_panes(lines: list[str]) -> list[dict]:
             "dash": parts[14].strip() if len(parts) >= 15 else "",
             "dash_ver": parts[15].strip() if len(parts) >= 16 else "",
             "borrowed": parts[16].strip() if len(parts) >= 17 else "",
+            # 渲染循环自己退出时置 1（全部子任务完成，pane 交还给 shell）。它是
+            # 「循环已停」的权威信号：pane_current_command 在循环刚启动时也可能是
+            # shell，靠它判断会重复启动循环。
+            "paused": parts[17].strip() if len(parts) >= 18 else "",
         })
     return out
 
@@ -6167,6 +6197,12 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
 PROGRESS_ICONS = {"done": "✅", "doing": "▶", "todo": "⬜"}
 PROGRESS_STATUSES = ("done", "doing", "todo")
 
+# A finished panel carries this marker on its own line. The render loop prints the file
+# with that line filtered out and then *stops*, which hands the pane back to the shell:
+# the human can type in it again, and nothing keeps redrawing. `progress` clears the
+# marker by rewriting the file, and restarts the loop when the pane is back at a prompt.
+DASH_END_MARK = "@@END@@"
+
 
 def _disp_width(text: str) -> int:
     """Terminal display width: East Asian wide/fullwidth chars count as 2, combining
@@ -6283,53 +6319,262 @@ def _progress_steps(steps) -> list[dict]:
     return out
 
 
-def _dashboard_render(title: str, steps: list[dict], note: str | None, *,
+def _progress_activity(activity) -> list[str]:
+    """Normalise the preliminary panel's action feed: one short line per action.
+
+    A plain string is one line (agents often pass a sentence); a JSON array string is
+    parsed. This is deliberately independent of `steps`: it describes what the agent
+    is doing before a task list exists."""
+    if activity is None:
+        return []
+    if isinstance(activity, str):
+        text = activity.strip()
+        if text.startswith("["):
+            try:
+                activity = json.loads(text)
+            except ValueError:
+                activity = [text]
+        else:
+            activity = [text]
+    if not isinstance(activity, (list, tuple)):
+        raise ValueError("activity 必须是字符串数组")
+    out = []
+    for item in list(activity)[:20]:
+        if isinstance(item, dict):
+            item = item.get("text")
+        text = _progress_text(item, 300)
+        if text:
+            out.append(text)
+    return out
+
+
+def _progress_tasks(tasks) -> list[dict]:
+    """Normalise the tool's `tasks` argument into the panel's task list.
+
+    One entry per subtask: `{"title", "status": done|doing|todo, "summary", "steps"}`.
+    `summary` is the one-line takeaway of a finished subtask (its steps are dropped
+    once it is done, which is what keeps the panel short); `steps` is only rendered
+    while the subtask is `doing`, so unfinished work shows its detail and finished
+    work shows its result."""
+    if tasks is None:
+        return []
+    if isinstance(tasks, str):
+        try:
+            tasks = json.loads(tasks)
+        except ValueError:
+            raise ValueError("tasks 必须是数组；无法解析成 JSON")
+    if not isinstance(tasks, (list, tuple)):
+        raise ValueError("tasks 必须是数组，每项含 title/status/summary/steps")
+    out = []
+    for item in list(tasks)[:40]:
+        if isinstance(item, str):
+            item = {"title": item}
+        if not isinstance(item, dict):
+            raise ValueError("tasks 的每一项必须是对象或字符串")
+        title = _progress_text(item.get("title"), 200)
+        if not title:
+            continue
+        status = str(item.get("status") or "todo").strip().lower()
+        if status not in PROGRESS_STATUSES:
+            status = "todo"
+        out.append({"title": title, "status": status,
+                    "summary": _progress_text(item.get("summary"), 300),
+                    "steps": _progress_steps(item.get("steps"))})
+    return out
+
+
+def _task_lines(index: int, task: dict, width: int, number_w: int,
+                icon_w: int, note_col: int) -> list[str]:
+    """One subtask block: the numbered task row, its one-line summary when done, and
+    the numbered steps while it is still `doing`.
+
+    The indent is applied *after* wrapping in every branch: `_wrap_display` strips
+    leading whitespace, so an indent built into its input silently disappears."""
+    icon = PROGRESS_ICONS[task["status"]]
+    marker = f"{index:>{number_w}}. {icon}"
+    marker += " " * max(0, icon_w + 1 - _disp_width(icon))
+    # A right-aligned index carries zero-padding (" 1." beside "10."); that padding is
+    # moved into the indent because _wrap_display would eat it.
+    right = marker.lstrip()
+    indent = "  " + " " * (_disp_width(marker) - _disp_width(right))
+    indent_w = _disp_width(indent)
+    prefix = indent + right
+    body = prefix + task["title"]
+    wrapped = [indent + line for line in _wrap_display(
+        right + task["title"], max(1, width - indent_w),
+        " " * _disp_width(right))]
+
+    summary = task.get("summary") or ""
+    if task["status"] == "done" and summary:
+        text = "要点: " + summary
+        if len(wrapped) == 1 and _disp_width(body) < note_col \
+                and note_col + _disp_width(text) <= width:
+            wrapped[0] = _pad_display(body, note_col) + text
+        else:
+            wrapped.extend(indent + line for line in _wrap_display(
+                "↳ " + text, max(1, width - indent_w), "  "))
+    elif task["status"] != "doing":
+        # todo / blocked: title only. Steps of a task that is not running yet would be
+        # noise; they appear the moment the task turns `doing`.
+        pass
+
+    if task["status"] == "doing" and task["steps"]:
+        steps = task["steps"]
+        step_no_w = len(str(len(steps)))
+        step_indent = " " * _disp_width(prefix)
+        step_room = max(8, width - _disp_width(step_indent))
+        for si, step in enumerate(steps, 1):
+            sicon = PROGRESS_ICONS[step["status"]]
+            smarker = f"{si:>{step_no_w}}. {sicon}"
+            smarker += " " * max(0, icon_w + 1 - _disp_width(sicon))
+            sright = smarker.lstrip()
+            sindent = " " * (_disp_width(smarker) - _disp_width(sright))
+            sbody = step_indent + sindent + sright + step["text"]
+            slines = [step_indent + sindent + line for line in _wrap_display(
+                sright + step["text"], step_room, " " * _disp_width(sright))]
+            note_text = ("备注: " + step["note"]) if step.get("note") else ""
+            if note_text and len(slines) == 1 \
+                    and _disp_width(sbody) < note_col \
+                    and note_col + _disp_width(note_text) <= width:
+                slines[0] = _pad_display(sbody, note_col) + note_text
+            elif note_text:
+                nindent = " " * _disp_width(sbody[:len(sbody) - len(step["text"])])
+                slines.extend(nindent + line for line in _wrap_display(
+                    "↳ " + note_text,
+                    max(8, width - _disp_width(nindent)), "  "))
+            wrapped.extend(slines)
+    return wrapped
+
+
+def _dashboard_render_prep(goal: str | None, stage: str, activity: list[str],
+                           note: str | None, *, width: int, updated: str,
+                           who: str, height: int | None) -> str:
+    """The preliminary panel: what the agent is doing before a task list exists.
+
+    There is deliberately no `子任务:` section and no DASH_END_MARK: the job is not
+    decomposed yet, so "every subtask is done" cannot be true. The last line says the
+    task list is still being prepared. `height` folds the *oldest* actions first; the
+    goal, stage and footer are never folded."""
+    width = max(1, int(width))
+    activity = list(activity)
+    head = [_truncate_display("任务总览" + (f" · {who}" if who else ""), width)]
+    head.append("-" * max(1, min(width, _disp_width(head[0]))))
+    if goal:
+        head.extend(_wrap_display("总目标: " + _progress_text(goal, 300), width))
+    head.extend(_wrap_display("阶段: " + _progress_text(stage, 300), width))
+
+    def activity_body(items: list[str], folded: int = 0) -> list[str]:
+        if not items and not folded:
+            return []
+        block = ["进行中:"]
+        if folded:
+            block.append(f"  … 另有 {folded} 条更早动作")
+        number_w = len(str(folded + len(items)))
+        for index, text in enumerate(items, folded + 1):
+            marker = f"{index:>{number_w}}. "
+            wrapped = _wrap_display(marker + text, max(1, width - 2),
+                                    " " * _disp_width(marker))
+            block.extend("  " + line for line in wrapped)
+        return block
+
+    body = activity_body(activity)
+    tail: list[str] = []
+    if note:
+        tail.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
+    tail.append("更新: " + updated)
+    tail.append("任务清单尚未生成，正在梳理中…")
+
+    if height:
+        budget = max(6, int(height) - len(head) - len(tail) - 1)
+        folded = 0
+        while activity and len(body) > budget:
+            activity = activity[1:]
+            folded += 1
+            body = activity_body(activity, folded)
+
+    lines = head + body + tail
+    return "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
+
+
+def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
                       width: int = 80, updated: str | None = None,
-                      who: str = "") -> str:
-    """Render the human-readable panel. Everything is aligned with _disp_width, and
-    every line is wrapped to `width`, so a narrow pane never gets horizontal overflow."""
+                      who: str = "", height: int | None = None,
+                      stage: str | None = None,
+                      activity: list[str] | None = None) -> str:
+    """Render the human-readable panel: the overall goal, the subtask list (done ones
+    collapsed to a one-line takeaway), the steps of whatever is running, and one recent
+    note.
+
+    With no tasks but a `stage` (or `activity`), the preliminary panel is rendered
+    instead: goal, current stage, action feed and a "task list not ready" footer. It
+    has no `子任务:` section and never carries DASH_END_MARK. A non-empty `tasks` list
+    cancels that content entirely — stage/activity are not carried into the task panel.
+
+    Everything is measured with _disp_width and wrapped to `width`, so a narrow pane
+    never overflows. When `height` is known the panel is capped to it by folding the
+    *earliest finished* subtasks first — the running ones and their steps always win.
+
+    A panel whose subtasks are all done gets `DASH_END_MARK` appended: the render loop
+    prints without it and then exits, returning the pane to the shell."""
     width = max(1, int(width))
     updated = updated or time.strftime("%Y-%m-%d %H:%M:%S")
-    lines = [_truncate_display("任务总览" + (f" · {who}" if who else ""), width)]
-    lines.append("-" * max(1, min(width, _disp_width(lines[0]))))
-    lines.extend(_wrap_display("任务: " + _progress_text(title, 300), width))
-    if steps:
-        lines.append("步骤:")
-        number_w = len(str(len(steps)))
-        icon_w = max(_disp_width(v) for v in PROGRESS_ICONS.values())
-        note_col = min(width, max(24, width // 2))
-        for index, step in enumerate(steps, 1):
-            icon = PROGRESS_ICONS[step["status"]]
-            marker = f"{index:>{number_w}}. {icon}"
-            marker += " " * max(0, icon_w + 1 - _disp_width(icon))
-            # `marker` carries the zero-padding of a right-aligned index (" 1." next
-            # to "10."). _wrap_display strips leading whitespace, so that padding is
-            # moved into `indent` and only the trimmed marker is wrapped.
-            right = marker.lstrip()
-            indent = "  " + " " * (_disp_width(marker) - _disp_width(right))
-            indent_w = _disp_width(indent)
-            prefix = indent + right
-            body = prefix + step["text"]
-            wrapped = [indent + line for line in _wrap_display(
-                right + step["text"], max(1, width - indent_w),
-                " " * _disp_width(right))]
-            note_text = ("备注: " + step["note"]) if step.get("note") else ""
-            if note_text and len(wrapped) == 1 \
-                    and _disp_width(body) < note_col \
-                    and note_col + _disp_width(note_text) <= width:
-                wrapped[0] = _pad_display(body, note_col) + note_text
-            elif note_text:
-                # Same trap as above: keep the indent out of _wrap_display's input.
-                note_indent = " " * _disp_width(prefix)
-                wrapped.extend(note_indent + line for line in _wrap_display(
-                    "↳ " + note_text, max(1, width - _disp_width(note_indent)), "  "))
-            lines.extend(wrapped)
-    else:
-        lines.append("步骤: (none)")
+    head = [_truncate_display("任务总览" + (f" · {who}" if who else ""), width)]
+    head.append("-" * max(1, min(width, _disp_width(head[0]))))
+    if goal:
+        head.extend(_wrap_display("总目标: " + _progress_text(goal, 300), width))
+    if not tasks:
+        stage_text = _progress_text(stage, 300)
+        actions = _progress_activity(activity)
+        if stage_text or actions:
+            return _dashboard_render_prep(
+                goal, stage_text or "正在梳理任务", actions, note,
+                width=width, updated=updated, who=who, height=height)
+        head.append("子任务: (等待 progress 更新…)")
+        tail = []
+        if note:
+            tail.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
+        tail.append("更新: " + updated)
+        return "\n".join(head + tail).rstrip() + "\n"
+
+    number_w = len(str(len(tasks)))
+    icon_w = max(_disp_width(v) for v in PROGRESS_ICONS.values())
+    note_col = min(width, max(24, width // 2))
+
+    blocks = [[f"子任务:"]]
+    for index, task in enumerate(tasks, 1):
+        blocks.append(_task_lines(index, task, width, number_w, icon_w, note_col))
+
+    tail: list[str] = []
     if note:
-        lines.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
-    lines.append("更新: " + updated)
-    return "\n".join(lines).rstrip() + "\n"
+        tail.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
+    tail.append("更新: " + updated)
+
+    all_done = bool(tasks) and all(task["status"] == "done" for task in tasks)
+
+    # Fold the earliest *finished* subtask blocks first when the pane is too short.
+    # A single "… 另有 N 个已完成子任务" replacement line stands in for each fold.
+    # blocks[0] is the header and blocks[i + 1] belongs to tasks[i]; folding drops
+    # the block and its task together so the two stay aligned.
+    body = [line for block in blocks for line in block]
+    if height:
+        budget = max(6, int(height) - len(head) - len(tail) - 1)
+        folded = 0
+        while len(body) > budget:
+            victim = next((i for i, task in enumerate(tasks)
+                           if task["status"] == "done"), None)
+            if victim is None:
+                break                       # nothing finished is left to fold
+            del blocks[victim + 1]
+            tasks = tasks[:victim] + tasks[victim + 1:]
+            folded += 1
+            body = [line for block in blocks for line in block]
+        if folded:
+            body.insert(1, f"  … 另有 {folded} 个已完成子任务（见最近记录）")
+
+    lines = head + body + tail
+    if all_done:
+        lines.append(DASH_END_MARK)
+    return "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
 
 
 def _tmux_dash_key(tab_id: str, owner: str) -> str:
@@ -6360,16 +6605,60 @@ def _tmux_dash_assign(expr: str) -> str:
 
 
 def _tmux_dash_loop(expr: str) -> str:
-    """The one-line loop typed into the dashboard pane. It clears the visible screen
-    (not the scrollback) and re-reads the file every second."""
+    """The one-line loop typed into the dashboard pane.
+
+    It redraws only when the state file changes. `progress` atomically replaces the
+    file, so `mtime:inode:size` changes on every update: mtime alone has one-second
+    resolution and could miss two updates in the same second, while the atomic replace
+    always mints a new inode (and usually a new size). GNU and BSD stat spell the
+    fields differently; when neither works the value is empty and the loop falls back
+    to redrawing on every check, which also becomes the old once-per-second behaviour
+    if fractional sleep is unavailable. The first iteration always draws.
+
+    The check runs every TMUX_DASH_POLL seconds when the host's sleep accepts a
+    fractional argument; the probe is a single `sleep 0.01`, and on failure the loop
+    uses whole seconds instead. Sub-second polling is what makes the focus move that
+    `progress` performs right after the write line up with the repaint of the new
+    content: the window is no longer up to a second wide.
+
+    `\\033[3J` drops the pane's scrollback on every repaint, so the human can never
+    wheel up into a pile of stale panels — only the current frame exists.
+
+    When the file carries DASH_END_MARK (every subtask done) the loop prints the panel
+    once more without that line and *exits*, handing the pane back to the shell: no
+    more redrawing, and the human can type commands in it again.
+
+    Focus is deliberately not handled here. `progress` moves it right after writing
+    the file, through the tested `_dashboard_focus_blocker` and a live pane snapshot;
+    moving it here as well would decide the same update twice, and the second
+    select-pane could pull a human back after they had already moved away."""
+    mark = DASH_END_MARK
     return (_tmux_dash_assign(expr)
-            + "; while :; do printf '\\033[H\\033[2J'; "
-              "cat \"$kcdash\" 2>/dev/null; "
-              "printf '刷新: %s\\n' \"$(date +%H:%M:%S)\"; sleep 1; done")
+            + "; kcdashstate() { stat -c %Y:%i:%s \"$1\" 2>/dev/null"
+              " || stat -f %m:%i:%z \"$1\" 2>/dev/null; }; "
+              "kcfirst=1; kclast=; kcpoll=1; "
+              "sleep 0.01 2>/dev/null && kcpoll=" + shlex.quote(TMUX_DASH_POLL) + "; "
+              "while :; do "
+              "kcnow=$(kcdashstate \"$kcdash\"); "
+              "if [ \"$kcfirst\" = 1 ] || [ -z \"$kcnow\" ] "
+              "|| [ \"$kcnow\" != \"$kclast\" ]; then "
+              "kcfirst=0; kclast=$kcnow; "
+              "printf '\\033[H\\033[2J\\033[3J'; "
+              "grep -v '^" + mark + "$' \"$kcdash\" 2>/dev/null; "
+              "printf '刷新: 内容已更新\\n'; "
+              "fi; "
+              "grep -q '^" + mark + "$' \"$kcdash\" 2>/dev/null && { "
+              "tmux set-option -p -t \"$TMUX_PANE\" @agent_dash_paused 1 2>/dev/null; "
+              "break; }; "
+              "sleep \"$kcpoll\"; done; "
+              "printf '\\n\\033[32m[dashboard 已停止]\\033[0m 全部子任务完成，"
+              "本 pane 已交还给 shell，可直接输入命令。\\n"
+              "再次调用 progress 会重新接管。\\n'")
 
 
 def _tmux_dash_seed(owner: str) -> str:
-    return _dashboard_render("等待 progress 更新…", [], None, width=80, who=owner)
+    return _dashboard_render(None, [], None, width=80, who=owner,
+                             stage="会话已就绪，正在准备任务清单")
 
 
 def _tmux_dash_start(pane_expr: str, expr: str, owner: str, now: int,
@@ -6394,6 +6683,7 @@ def _tmux_dash_start(pane_expr: str, expr: str, owner: str, now: int,
         f"tmux set-option -p -t {pane_expr} @agent_task ''; "
         f"tmux set-option -p -t {pane_expr} @agent_rc ''; "
         f"tmux set-option -p -t {pane_expr} @agent_done ''; "
+        f"tmux set-option -p -t {pane_expr} -u @agent_dash_paused; "
         f"tmux select-pane -t {pane_expr} -T dashboard; "
         f"{assign}; umask 077; [ -s \"$kcdash\" ] || {{ "
         f"tmp=$(mktemp \"${{kcdash}}.XXXXXX\" 2>/dev/null) || tmp=\"$kcdash.$$\"; "
@@ -6406,6 +6696,25 @@ def _tmux_dash_start(pane_expr: str, expr: str, owner: str, now: int,
         f"&& tmux set-option -p -t {pane_expr} @agent_dash_ver {TMUX_DASH_VER}")
 
 
+def _tmux_dash_paused_marker(pane: dict) -> bool:
+    """The raw `@agent_dash_paused` marker. This is the only place that reads it: the
+    string is written by the loop and can be stale, so it must never be trusted on its
+    own — use _tmux_dash_handed_back() to decide whether the loop is really gone."""
+    return pane.get("paused") == "1"
+
+
+def _tmux_dash_handed_back(pane: dict) -> bool:
+    """True only when the loop really exited and the pane is a shell again.
+
+    `@agent_dash_paused` is a string the loop itself writes, so it can lie: an old
+    loop version may carry a stale "1", and a resume that did not backfill the marker
+    leaves one behind. The foreground command is the fact — a shell means the loop is
+    gone and the paused value is believable; a loop command (sleep, grep, ...) means
+    the loop is alive and any paused value must be ignored."""
+    return (_tmux_dash_paused_marker(pane)
+            and pane.get("cmd") in TMUX_SHELLS)
+
+
 def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
                        expr: str) -> list[dict]:
     """Which work windows need a dashboard, or a loop restarted against a new file.
@@ -6416,7 +6725,7 @@ def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
 
     A borrowed dashboard (state=control + @agent_dash/@agent_ctrl_borrowed) is left
     alone: the restore path owns it. A dashboard whose loop version is older than
-    TMUX_DASH_VER is restarted so the heartbeat/liveness check becomes available.
+    TMUX_DASH_VER is restarted so an old unconditional-repaint loop is replaced.
 
     Missing dashboard:
       - a window with a single idle own shell pane: that pane becomes the dashboard
@@ -6444,11 +6753,17 @@ def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
         if dash is not None:
             stale = ((dash.get("dash") or "") != expr
                      or (dash.get("dash_ver") or "") != TMUX_DASH_VER)
-            # 只有前台仍像我们的循环（shell / sleep / cat / date）且不在 copy-mode
-            # 时才重启；用户在里面跑了别的程序就先不抢这个 pane。
-            owned = (dash.get("cmd") in TMUX_SHELLS
-                     or dash.get("cmd") in ("sleep", "cat", "date", "printf"))
-            if stale and owned and dash.get("mode") == "0":
+            # 只有「paused=1 且前台已经是 shell」才算真正交还给了人。paused 是循环
+            # 自己写的字符串，旧版本循环或未回填的 resume 可能留下过期的 1；前台
+            # 命令才是事实。循环还活着（sleep/grep/...）时即使 paused=1 也必须重启
+            # 成新版本，否则这个 pane 会永远停在旧循环上、躲过所有升级。真正交还的
+            # pane 仍然不自动重启 —— 交给人安静输入，由下一次 progress 复活。
+            # 前台必须是 shell 或循环自己的进程：用户在里面跑了别的程序
+            # （vim、less…）就绝不 send-keys 进去。
+            safe = (dash.get("cmd") in TMUX_SHELLS
+                    or dash.get("cmd") in TMUX_LOOP_CMDS)
+            if (stale and safe and not _tmux_dash_handed_back(dash)
+                    and dash.get("mode") == "0"):
                 out.append({"window": w["id"], "pane": dash["id"], "split": None,
                             "restart": True})
             continue
@@ -6510,8 +6825,10 @@ def _dashboard_focus_blocker(clients: list[dict], panes: list[dict], now: float,
 
 
 def _tmux_dash_heartbeat(read: dict, tm: dict) -> str | None:
-    """The render loop prints 刷新: HH:MM:SS once a second. Two different values
-    across a second prove the loop itself is alive, not just an old screen."""
+    """A heartbeat proves the loop itself is alive, not just an old screen. The
+    change-driven loop (TMUX_DASH_VER 9) prints none, so this returns None for it and
+    the borrow path conservatively refuses to interrupt a dashboard it cannot prove
+    alive."""
     view = _tmux_control_view(read, tm)
     for line in reversed(view.get("lines") or []):
         m = TMUX_DASH_HEARTBEAT_RE.search(ANSI.sub("", line))
@@ -6970,6 +7287,27 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
     # /tmp 路径。新建窗口的第 0 格直接就是 dashboard。
     dash_expr = _tmux_dash_expr(
         s, {"wsl": bool(shell.get("tmux_wsl"))}, owner)
+    # Early dashboard: an existing work window whose only pane is an idle shell gets
+    # its dashboard inside this same round trip, instead of waiting for the first
+    # progress. New sessions/windows already start one below. The switch restores the
+    # old on-demand behaviour.
+    early_dash = ""
+    if _tmux_early_dashboard():
+        shells = "|".join(sorted(TMUX_SHELLS))
+        early_dash = (
+            "if [ \"$kc_dash\" = 0 ]; then "
+            "kc_n=$(tmux list-panes -t \"$wid\" -F '#{pane_id}' 2>/dev/null "
+            "| awk 'END{print NR+0}'); "
+            "kc_cm=$(tmux display-message -p -t \"$p\" "
+            "'#{pane_current_command}|#{pane_in_mode}' 2>/dev/null); "
+            "kc_state=$(tmux show-options -p -t \"$p\" @agent_state 2>/dev/null); "
+            "kc_cmd=${kc_cm%%|*}; kc_mode=${kc_cm#*|}; kc_shell=0; "
+            "case \"$kc_cmd\" in " + shells + ") kc_shell=1 ;; esac; "
+            "if [ \"$kc_n\" = 1 ] && [ \"$kc_shell\" = 1 ] "
+            "&& [ \"$kc_mode\" = 0 ] "
+            "&& { [ -z \"$kc_state\" ] "
+            "|| [ \"$kc_state\" = \"@agent_state idle\" ]; }; then "
+            "kc_dash=1; fi; fi; ")
     parts = []
     if not exists:
         parts.append(f"tmux new-session -d -s {q} -n {qwork} "
@@ -7033,7 +7371,10 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         # 新建会话 / 新建窗口的第 0 格是本服务器创建的 dashboard：标记后立即启动
         # 渲染循环。已有窗口只迁移 control 标记，用户自己的 pane 绝不碰；缺
         # dashboard 的已有窗口由下一次 live 快照补齐。
-        "if [ -n \"$p\" ]; then if [ \"$new\" = 1 ] || [ \"$fresh\" = 1 ]; then "
+        "if [ -n \"$p\" ]; then kc_dash=0; "
+        "if [ \"$new\" = 1 ] || [ \"$fresh\" = 1 ]; then kc_dash=1; fi; "
+        + early_dash
+        + "if [ \"$kc_dash\" = 1 ]; then "
         + _tmux_dash_start('"$p"', dash_expr, owner, int(time.time()))
         + "; printf 'KCDASHPANE|%s|%s|' \"$wid\" \"$p\"; "
         "tmux display-message -p -t \"$p\" "
@@ -7830,7 +8171,8 @@ async def _tmux_borrow_dashboard(p: Page, s: dict, tm: dict) -> dict | None:
         if not _tmux_rect_fits_screen(data, tm):
             raise RuntimeError("dashboard pane 的几何信息已过期")
         loop = asyncio.get_running_loop()
-        # 循环每秒 clear + cat + 心跳；读到清屏那一帧时可能暂时没有心跳，重试几次。
+        # 旧循环清屏那一帧可能暂时没有心跳，所以重试几次。v4 的变化驱动循环根本
+        # 不打印心跳，这里会超时，借用随后保守放弃并回退到独立控制窗。
         deadline = loop.time() + 2.5
         first = None
         while True:
@@ -8126,7 +8468,7 @@ TMUX_PANE_FMT = ("#{window_id}|#{pane_id}|#{pane_index}|#{pane_current_command}|
                  "#{pane_in_mode}|#{@agent_state}|#{@agent_since}|#{@agent_task}|"
                  "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|"
                  "#{@agent_done}|#{@agent_owner}|#{@agent_dash}|"
-                 "#{@agent_dash_ver}|#{@agent_ctrl_borrowed}")
+                 "#{@agent_dash_ver}|#{@agent_ctrl_borrowed}|#{@agent_dash_paused}")
 
 
 _TMUX_CONTROL_KEYS = ("control_window", "control_pane", "control_name",
@@ -10138,6 +10480,59 @@ async def _tmux_dash_write(p: Page, s: dict, tm: dict, dash: dict,
     return True, ""
 
 
+async def _tmux_dash_resume(p: Page, s: dict, tm: dict, dash: dict,
+                            now: int) -> tuple[bool, str]:
+    """Re-take the dashboard pane after a finished loop handed it back to the shell.
+
+    The render loop exits on purpose once every subtask is done, so the pane is the
+    human's again. A later `progress` has to bring the loop back. Only a pane whose
+    foreground is a shell is taken over — a program the human started there is never
+    interrupted — and its pending input line is cleared with C-u rather than C-c, so a
+    half-typed command is neither executed nor left glued to the loop.
+
+    Only after the `Enter` send succeeds are the pane markers brought back in line with
+    `_tmux_dash_start`: the loop version is refreshed, `@agent_dash_paused` is cleared,
+    and `@agent_since` is reset to `now`. A failed send leaves them untouched so the
+    next live snapshot still sees the old (or paused) state and retries. The state-file
+    path and the task/owner markers are not rewritten: this is a resume, not a fresh
+    takeover, so those values still hold.
+
+    A loop that is already running needs no typing: when its version is current this
+    returns "not resumed" with no detail, and when it is stale it returns
+    TMUX_DASH_RESTART_NEEDED so the caller can hand the pane to the live repair path
+    (which interrupts our own loop with C-c before starting the new one)."""
+    cmd = dash.get("cmd") or ""
+    if cmd in TMUX_LOOP_CMDS:
+        if (dash.get("dash_ver") or "") == TMUX_DASH_VER:
+            return False, ""                # 版本已最新，改文件下一帧就能看到
+        # 循环活着但版本落后：不能往正在跑的循环里再键一整套循环，交给 live 修复
+        # 路径先 C-c 再重发（_tmux_dash_repairs 的 restart=True 分支）。
+        return False, TMUX_DASH_RESTART_NEEDED
+    if cmd not in TMUX_SHELLS:
+        return False, f"pane 前台在跑 {cmd or '别的程序'}，没有重启刷新循环"
+    expr = dash.get("dash") or ""
+    if not expr:
+        return False, "pane 上没有记录状态文件路径"
+    kind, why = await _tmux_oob_ready(p, s, tm)
+    if not kind:
+        return False, "带外通道不可用" + (f"（{why[:120]}）" if why else "")
+    qp = shlex.quote(dash["id"])
+    loop = _tmux_dash_loop(expr)
+    script = (f"tmux send-keys -t {qp} C-u; "
+              f"tmux send-keys -t {qp} -l -- {shlex.quote(loop)}; "
+              f"tmux send-keys -t {qp} Enter "
+              f"&& tmux set-option -p -t {qp} @agent_dash_ver {TMUX_DASH_VER} "
+              f"&& tmux set-option -p -t {qp} -u @agent_dash_paused "
+              f"&& tmux set-option -p -t {qp} @agent_since {now}")
+    try:
+        out = await _tmux_oob_run(p, s, tm, script, TMUX_SHELL_TIMEOUT)
+    except (TmuxOobUnavailable, TmuxOobUnknown) as e:
+        return False, str(e)
+    if out.get("rc") not in (0, None):
+        return False, "重启刷新循环失败"
+    return True, ""
+
+
 async def _tmux_focus_dashboard(p: Page, s: dict, tm: dict, pane: str,
                                 window: str, panes: list[dict]) -> tuple[bool, str]:
     """Move the client's focus to the dashboard when the safety rules allow it.
@@ -10226,20 +10621,47 @@ async def _tmux_work_window_ensure(p: Page, s: dict, tm: dict,
 
 
 @mcp.tool(annotations=PANEL)
-async def progress(title: str, steps: list[dict] | None = None,
-                   note: str | None = None, session: str | None = None,
-                   session_tag: str | None = None, focus: bool = True) -> str:
-    """Update the work window's dashboard panel (the first pane of this client's work
-    window) with a title, a step list and one optional recent note.
+async def progress(title: str | None = None, steps: list[dict] | None = None,
+                   note: str | None = None, tasks: list[dict] | None = None,
+                   goal: str | None = None, session: str | None = None,
+                   session_tag: str | None = None, focus: bool = True,
+                   stage: str | None = None,
+                   activity: list[str] | None = None) -> str:
+    """Update the work window's dashboard panel: the subtask list of the whole job, the
+    steps of whatever is running right now, and one recent note.
 
-    Call it when work starts, after every completed step, and whenever an important
-    result arrives (a test summary, a failing command, a decision). Do not batch the
-    whole task into one final update: the panel exists so the human watching the
-    Termius tab can see what the agent is doing while it runs.
+    Decompose the job into subtasks up front and pass them as `tasks`; do not batch the
+    panel into one final update. The panel exists so the human watching the Termius tab
+    can see which subtasks are pending, which are running (in parallel when they are),
+    and what each finished one amounted to.
+
+    `tasks` is a list of objects: `{"title": "...", "status": "todo|doing|done",
+    "summary": "...", "steps": [...]}`.
+      - a `done` subtask renders as one line: its `summary` is the takeaway, its steps
+        are dropped, so finished work never crowds the panel;
+      - a `doing` subtask renders its numbered `steps` (same shape as below) — several
+        may be `doing` at once for parallel work;
+      - a `todo` subtask renders its title only; its steps appear once it starts.
+    `goal` is the one-line overall objective shown above the list.
+
+    Before the task list exists, use `stage` (one line: what the agent is investigating
+    right now) and optionally `activity` (a short list of recent actions). With no
+    `tasks` that renders a preliminary panel — goal, stage, action feed and a "task list
+    not ready" footer, with no subtask section — so the dashboard is useful while the
+    work is still being scoped. The preliminary content is dropped entirely as soon as
+    a call carries a non-empty `tasks`; it is never folded into a task summary or left
+    in the recent line. A preliminary panel never trips the all-done stop.
 
     `steps` is a list of objects: `{"text": "...", "status": "done|doing|todo",
     "note": "..."}` (a plain string is accepted as a todo step; `note` is optional).
+    Passing `title` + `steps` without `tasks` is the short form for a single running
+    subtask and stays supported; it takes precedence over `stage`/`activity`.
     `note` is one short recent-information line, e.g. `699 passed / 7 failed`.
+
+    When every subtask is `done` the render loop stops on purpose and the pane returns
+    to a shell prompt: nothing keeps redrawing and the human can type in it. A later
+    call resumes the loop automatically, as long as the pane is still at a prompt.
+
     `session_tag` is required and selects the tab/window. The panel is rendered
     server-side with East-Asian display widths and wrapped to the dashboard pane, so
     Chinese text and narrow terminals stay aligned.
@@ -10255,10 +10677,25 @@ async def progress(title: str, steps: list[dict] | None = None,
     In a tab without tmux (plain mode, or TERMIUS_TMUX=off) there is no dashboard and
     the call reports that; it is a no-op, never an error."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "progress")
-    clean_title = _progress_text(title, 300)
-    if not clean_title:
-        raise ValueError("progress 的 title 不能为空")
-    parsed = _progress_steps(steps)
+    goal_text = _progress_text(goal, 300)
+    stage_text = _progress_text(stage, 300)
+    activity_lines = _progress_activity(activity)
+    parsed = _progress_tasks(tasks)
+    if parsed:
+        # A task list ends the preliminary phase: never carry stage/activity into it.
+        stage_text, activity_lines = "", []
+    else:
+        clean_title = _progress_text(title, 300)
+        if clean_title:
+            # 兼容旧形态：title + steps 就是「一个正在做的子任务」，title 不当总目标用。
+            parsed = [{"title": clean_title, "status": "doing", "summary": "",
+                       "steps": _progress_steps(steps)}]
+            goal_text = ""
+            stage_text, activity_lines = "", []
+        elif not (stage_text or activity_lines):
+            raise ValueError("progress 需要 tasks 数组（子任务列表），或 title+steps，"
+                             "或 stage/activity（预备期）")
+    prep_mode = not parsed and bool(stage_text or activity_lines)
     async with _tag_lock(tag):
         async with Page() as p:
             s = await _resolve(p, session, tag=tag)
@@ -10288,12 +10725,50 @@ async def progress(title: str, steps: list[dict] | None = None,
                         " dashboard（创建可能失败）。任务不受影响。")
             borrowed = dash["state"] == TMUX_CONTROL_STATE
             width = max(1, int(dash.get("width") or 80) - 1)
-            text = _dashboard_render(clean_title, parsed, note, width=width,
-                                     who=owner)
+            text = _dashboard_render(goal_text, parsed, note, width=width,
+                                     height=int(dash.get("height") or 24),
+                                     who=owner, stage=stage_text,
+                                     activity=activity_lines)
             wrote, why = await _tmux_dash_write(p, s, tm, dash, text, owner)
             if not wrote:
                 return f"[{s['name']}] 面板未更新：{why}。任务不受影响。"
+            resume_note = ""
+            cmd = dash.get("cmd") or ""
+            # 交还态 → 复活；paused 标记还在但前台是用户自己的程序 → 让 resume
+            # 报「被占用」（它不会键入）。活循环不进来：版本问题由 live 修复路径
+            # 处理，避免误报「无需重启」。
+            if (_tmux_dash_handed_back(dash)
+                    or (_tmux_dash_paused_marker(dash)
+                        and cmd not in TMUX_SHELLS
+                        and cmd not in TMUX_LOOP_CMDS)):
+                resumed, why_resume = await _tmux_dash_resume(
+                    p, s, tm, dash, int(time.time()))
+                if resumed:
+                    resume_note = "刷新循环已重启"
+                elif why_resume == TMUX_DASH_RESTART_NEEDED:
+                    # 快照时还是 shell，调用时旧循环已经活了：交给 live 修复路径
+                    # 统一重启（先 C-c 再重发），这里不复制 send-keys。
+                    windows, panes = await _tmux_live(p, s, tm)
+                    fresh = next((x for x in panes
+                                  if x["window"] == dash["window"]
+                                  and x["id"] == dash["id"]), None)
+                    if fresh is not None and \
+                            fresh.get("dash_ver") == TMUX_DASH_VER:
+                        resume_note = "刷新循环无需重启"
+                    elif fresh is not None and \
+                            fresh.get("cmd") in TMUX_LOOP_CMDS and \
+                            fresh.get("mode") == "0":
+                        resume_note = "旧刷新循环已重启"
+                    else:
+                        resume_note = "旧刷新循环未能重启"
+                elif why_resume:
+                    resume_note = f"刷新循环未重启：{why_resume}"
+                else:
+                    resume_note = "刷新循环无需重启"
             focus_note = "焦点未切换（未请求）"
+            # 焦点只由这里移动：一次 progress 写文件，紧接着做一次焦点判断。循环
+            # 检测到文件变化重绘时绝不自己 select-pane —— 否则同一次更新会有两次
+            # 抢焦点，第二次还可能把刚移开的人拽回来。
             if focus:
                 switched, reason = await _tmux_focus_dashboard(
                     p, s, tm, dash["id"], dash["window"], panes)
@@ -10302,8 +10777,10 @@ async def progress(title: str, steps: list[dict] | None = None,
     window = next((w for w in windows if w["id"] == dash["window"]), None)
     where = f"{dash['window']} {window['name']}" if window else dash["window"]
     lent = "（该 pane 正借作控制 pane，恢复 dashboard 后立即显示）" if borrowed else ""
-    return (f"[{s['name']}] 面板已更新：pane {dash['id']}（窗口 {where}）；"
-            f"{focus_note}{lent}。")
+    extra = f"；{resume_note}" if resume_note else ""
+    mode_tag = "（预备期）" if prep_mode else ""
+    return (f"[{s['name']}] 面板已更新{mode_tag}：pane {dash['id']}（窗口 {where}）；"
+            f"{focus_note}{extra}{lent}。")
 
 
 @mcp.tool(annotations=EXEC)
