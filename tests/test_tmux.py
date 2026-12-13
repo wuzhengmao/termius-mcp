@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -72,13 +73,164 @@ def test_the_probe_script_is_one_line_and_does_not_depend_on_double_quotes():
     assert "KCTMUX v=%s|in=%s" in script and "${TMUX:+1}" in script
 
 
-def test_windows_goes_through_wsl_and_never_probes_native_tmux():
+def test_windows_goes_through_wsl_and_never_inlines_the_script():
+    """PowerShell 5.1 的原生参数传递会在第一个内嵌双引号处截断，8 KB 的一行也等不到
+    屏幕通道的回显稳定窗口；所以 Windows 的 tmux 脚本必须先落盘，命令行里只出现
+    WSL 形式的路径。"""
     script = server._tmux_probe_script()
-    ps = server._tmux_host_cmd("powershell", script)
-    cmd = server._tmux_host_cmd("cmd", script)
-    assert ps.startswith("wsl.exe -e sh -c ") and cmd.startswith("wsl.exe -e sh -c ")
+    staged = "/mnt/c/Users/me/AppData/Local/Temp/.kc-tmux-1234.sh"
+    ps = server._tmux_host_cmd("powershell", script, script_path=staged)
+    cmd = server._tmux_host_cmd("cmd", script, script_path=staged)
+    assert ps.startswith("wsl.exe -e sh ") and cmd.startswith("wsl.exe -e sh ")
+    assert staged in ps and staged in cmd
+    assert "KCTMUX" not in ps and "KCTMUX" not in cmd
+    # 没有路径就不发命令：内联版本会在第一个双引号处静默丢内容。
+    with pytest.raises(ValueError):
+        server._tmux_host_cmd("powershell", script)
+    with pytest.raises(ValueError):
+        server._tmux_host_cmd("cmd", script)
     assert server._tmux_host_cmd("posix", script) == script
     assert server._tmux_host_cmd("fish", script).startswith("sh -c ")
+
+
+def test_open_local_tab_hosts_tmux_exactly_once(monkeypatch, lockdir):
+    """自动承载只调一次。调两次时第一次的真实失败会先把 tab 弄脏，第二次只能报
+    “not at a shell prompt”，把根因盖掉。"""
+    bridge = FakeBridge([FakeTerm(TAB, name="Local Terminal", protocol="local")])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    calls = []
+
+    async def fake_after(p, s, tag, temp=False, scope=None, allow_join=True):
+        calls.append(tag)
+        return {"enabled": True, "version": None, "state": None, "note": "一次"}
+
+    monkeypatch.setattr(server, "_tmux_after_connect", fake_after)
+    run(server.open_local_tab(session_tag="mine"))
+    assert calls == ["mine"]
+
+
+CONFIGURE_LIKE_SCRIPT = (
+    'case "$hl" in\n'
+    '  *) printf \'KCWORK|%s\\n\' "$wid" ;;\n'
+    'esac\n'
+    + "".join(f'tmux set-option -t "$s" @agent_opt{i} "value {i}"\n'
+              for i in range(200)))
+
+
+def test_a_long_script_never_appears_in_the_command_line():
+    staged = "/mnt/c/Users/me/AppData/Local/Temp/.kc-tmux-deadbeef.sh"
+    for kind in ("powershell", "cmd"):
+        cmd = server._tmux_host_cmd(kind, CONFIGURE_LIKE_SCRIPT,
+                                    script_path=staged)
+        assert staged in cmd
+        assert "case" not in cmd and "set-option" not in cmd
+        assert '"hl"' not in cmd and "value 199" not in cmd
+
+
+def test_a_local_windows_script_is_staged_byte_for_byte_and_removed(
+        tmp_path, monkeypatch):
+    """落盘文件必须和调用方传的脚本逐字节一致；命令行只有路径；跑完就删。"""
+    monkeypatch.setattr(server, "XFER_DIR", tmp_path)
+    seen = {}
+
+    async def fake_run_one(p, s, command, timeout, sudo_mark=None, shell=None):
+        files = list(tmp_path.glob(".kc-tmux-*.sh"))
+        assert len(files) == 1
+        seen["file"] = files[0]
+        seen["content"] = files[0].read_bytes()
+        seen["command"] = command
+        return {"status": "done", "rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_run_one", fake_run_one)
+    out = run(server._tmux_plain_run(
+        None, {"id": TAB, "protocol": "local"}, {"kind": "powershell"},
+        CONFIGURE_LIKE_SCRIPT, 8))
+    assert out["status"] == "done"
+    assert seen["content"] == CONFIGURE_LIKE_SCRIPT.encode("utf-8")
+    assert list(tmp_path.iterdir()) == []
+    assert seen["command"].startswith("wsl.exe -e sh ")
+    assert CONFIGURE_LIKE_SCRIPT not in seen["command"]
+    wsl_path = server._wsl_path(seen["file"])
+    assert seen["command"].endswith(server._ps_quote(wsl_path))
+    if re.match(r"[A-Za-z]:/", seen["file"].as_posix()):
+        assert wsl_path.startswith("/mnt/")
+
+
+def test_a_staged_script_is_removed_when_the_run_fails(tmp_path, monkeypatch):
+    """失败路径同样清理：异常向上抛，临时文件不留在盘上。"""
+    monkeypatch.setattr(server, "XFER_DIR", tmp_path)
+
+    async def boom(*args, **kwargs):
+        assert list(tmp_path.glob(".kc-tmux-*.sh"))
+        raise RuntimeError("the tab died")
+
+    monkeypatch.setattr(server, "_run_one", boom)
+    with pytest.raises(RuntimeError, match="the tab died"):
+        run(server._tmux_plain_run(
+            None, {"id": TAB, "protocol": "local"}, {"kind": "cmd"},
+            'echo "x"', 8))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_staging_failure_is_reported_and_never_falls_back_to_inline(
+        tmp_path, monkeypatch):
+    """落盘不可用时明确报错：退回内联就是退回已知会截断脚本的那条路。"""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setattr(server, "XFER_DIR", blocker)
+    called = []
+
+    async def fake_run_one(*args, **kwargs):
+        called.append(1)
+        return {"status": "done", "rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_run_one", fake_run_one)
+    with pytest.raises(OSError):
+        run(server._tmux_plain_run(
+            None, {"id": TAB, "protocol": "local"}, {"kind": "powershell"},
+            "echo hi", 8))
+    assert called == []
+
+
+def test_an_ssh_windows_script_is_uploaded_and_the_remote_copy_removed(
+        tmp_path, monkeypatch):
+    """SSH 到 Windows：SFTP 落进主机 %TEMP%，pane 侧用 /mnt/... 执行同一个文件，
+    退出时远端与本地副本都删掉。"""
+    monkeypatch.setattr(server, "XFER_DIR", tmp_path)
+    calls = []
+
+    async def fake_temp_dirs(p, s, kind, timeout):
+        calls.append(("temp", kind))
+        return "C:/Temp", "/mnt/c/Temp"
+
+    async def fake_sftp(p, s, method, args, timeout, what):
+        calls.append((method, args))
+        if method == "sftpPut":
+            calls.append(("content", Path(args[0]).read_bytes()))
+            return {"size": args[3]}
+        return True
+
+    async def fake_exec(p, s, command, timeout, sudo=False, tag=None):
+        calls.append(("exec", command))
+        return {"status": "done", "rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_tmux_windows_temp_dirs", fake_temp_dirs)
+    monkeypatch.setattr(server, "_sftp_call", fake_sftp)
+    monkeypatch.setattr(server, "_exec", fake_exec)
+    out = run(server._tmux_install_script(
+        None, {"id": TAB, "protocol": "ssh"}, "powershell",
+        CONFIGURE_LIKE_SCRIPT, 60))
+    assert out["status"] == "done"
+    kinds = [x[0] for x in calls]
+    assert kinds[0] == "temp" and kinds[1] == "sftpPut" and kinds[-1] == "sftpUnlink"
+    content = next(x[1] for x in calls if x[0] == "content")
+    assert content == CONFIGURE_LIKE_SCRIPT.encode("utf-8")
+    exec_cmd = next(x[1] for x in calls if x[0] == "exec")
+    assert exec_cmd.startswith("wsl.exe -e sh ")
+    assert "/mnt/c/Temp/" in exec_cmd
+    assert CONFIGURE_LIKE_SCRIPT not in exec_cmd
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_posix_shell_whose_tmux_lives_in_wsl_also_goes_through_wsl():

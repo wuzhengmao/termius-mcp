@@ -46,7 +46,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.5"
+__version__ = "0.5.6"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -2279,13 +2279,13 @@ async def _wait_connected(p: Page, s: dict) -> dict:
     return s
 
 
-async def _open_tagged_local(p: Page, tag: str,
-                             allow_join: bool = True) -> tuple[dict, str]:
+async def _open_tagged_local(p: Page, tag: str) -> tuple[dict, str]:
     """(the tab, the id Termius actually opened). A tab that never reaches a prompt is
     left open and owned so it can be diagnosed.
 
-    `allow_join=False`（`new_tab=true`）表示调用方明确要一个独立 tab：探测到 tmux 后
-    不接管已存在的共享 tab，而是改名成下一个共享后缀。返回的 id 与 tab 的 id 不同时，
+    tmux 承载不在这里做：`open_local_tab` 和 `_tab_for_run` 各自在拿到新 tab 后调
+    一次 `_tmux_after_connect`。两处都调会让第一次的失败先把 tab 弄脏，第二次只能
+    报“not at a shell prompt”，把真正的根因盖掉。返回的 id 与 tab 的 id 不同时，
     说明发生了竞态接管——命令落在了另一个 agent 先建好的那个 tab 上。"""
     res = await p.call("openLocalTab")
     new_id = res.get("id") if isinstance(res, dict) else None
@@ -2323,9 +2323,6 @@ async def _open_tagged_local(p: Page, tag: str,
         await _rename_tab(p, s, title)
     with contextlib.suppress(Exception):
         await _ensure_shell(p, s)
-    # 新 tab 已到干净提示符：有 tmux 就自动承载。失败只记录在状态文件之外，不影响返回。
-    with contextlib.suppress(Exception):
-        await _tmux_after_connect(p, s, tag, allow_join=allow_join)
     return s, new_id
 
 
@@ -2347,6 +2344,10 @@ async def _tab_for_run(p: Page, sessions: list[dict],
     if s is not None:
         return s, False
     tab, _opened_id = await _open_tagged_local(p, tag)
+    # 新 tab 已到干净提示符：有 tmux 就自动承载。只在这里调一次——open_local_tab
+    # 走不到 _tab_for_run，它自己在 else 分支调；两处都调会让第一次的失败先把 tab
+    # 弄脏，第二次只能报“not at a shell prompt”，把真正的根因盖掉。
+    await _tmux_after_connect(p, tab, tag)
     return tab, True
 
 
@@ -2502,7 +2503,7 @@ async def open_local_tab(new_tab: bool = False,
                         f"connected. Claimed by session_tag {tag!r}; use "
                         f"session='{s['id'][:8]}'.")
             else:
-                s, opened_id = await _open_tagged_local(p, tag, allow_join=not new_tab)
+                s, opened_id = await _open_tagged_local(p, tag)
                 tmux_info = await _tmux_after_connect(
                     p, s, tag, allow_join=not new_tab)
                 if s["id"] != opened_id:
@@ -5885,19 +5886,35 @@ def _tmux_probe_script() -> str:
         "printf 'KCTMUX v=%s|in=%s|w=%s\\n' $v ${i:-0} $w")
 
 
-def _tmux_host_cmd(shell_kind: str, script: str, wsl: bool = False) -> str:
+def _tmux_host_cmd(shell_kind: str, script: str, wsl: bool = False,
+                   script_path: str | None = None) -> str:
     """把一段 POSIX 脚本交给 tab 自己的 shell 执行。Windows 上进 WSL，不装原生 tmux。
-    script 只使用单引号，这样 PowerShell / cmd 的引号处理都不用猜。
+
+    PowerShell 5.1 的原生参数传递会在第一个内嵌双引号处截断：内联的
+    `wsl.exe -e sh -c 'case "$hl" in ...'` 到 WSL 手里只剩 `case "`。tmux 的配置脚本
+    满是双引号，所以 PowerShell / cmd 下的脚本必须先落盘，命令行里只出现路径
+    （`script_path`，WSL 形式的 `/mnt/c/...`）。缺了它内联必然静默丢内容，直接拒绝，
+    不猜。
 
     `wsl` 说的是「tmux 只存在于 WSL 里」，与 shell 种类无关：Termius 用 SSH 连 Windows
     时，默认 shell 往往是 Git Bash —— 那本身是 POSIX，但 `tmux` 不在 Git Bash 里，只在
-    WSL 里。这两种情况都要经 wsl.exe，区别只在于脚本原文有没有双引号可用
-    （PowerShell/cmd 要过 `_ps_quote`，Git Bash 可以直接单引号）。"""
+    WSL 里。Git Bash 的单引号能扛住双引号，所以 posix 分支的契约不变（内联，脚本只用
+    单引号）；传了 script_path 时同样只跑路径。"""
     if shell_kind == "powershell":
-        return f"wsl.exe -e sh -c {_ps_quote(script)}"
+        if script_path is None:
+            raise ValueError(
+                "PowerShell 下 tmux 脚本必须落盘后按路径执行；内联会在第一个双引号处"
+                "被截断，没有 script_path 就不发命令。")
+        return f"wsl.exe -e sh {_ps_quote(script_path)}"
     if shell_kind == "cmd":
-        return f'wsl.exe -e sh -c "{script}"'
+        if script_path is None:
+            raise ValueError(
+                "cmd 下 tmux 脚本必须落盘后按路径执行；内联的双引号会破坏 cmd 的外层"
+                "引号，没有 script_path 就不发命令。")
+        return f'wsl.exe -e sh "{script_path}"'
     if wsl:
+        if script_path is not None:
+            return f"wsl.exe -e sh {shlex.quote(script_path)}"
         return f"wsl.exe -e sh -c {shlex.quote(script)}"
     if shell_kind == "fish":
         return f"sh -c {shlex.quote(script)}"
@@ -7215,15 +7232,133 @@ async def _tmux_run_marked(p: Page, s: dict, command: str, timeout: int) -> dict
     return {"status": "timeout", "rc": None, "body": []}
 
 
+def _tmux_stage_script(text: str) -> Path:
+    """把脚本原样写成一个只有本进程能改的临时文件。
+
+    必须逐字节一致：文本模式写会在 Windows 上翻译换行，shell 读到的脚本就不再是
+    调用方传的那一份。所以按 UTF-8 字节写，不做任何替换。"""
+    XFER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=XFER_DIR, prefix=".kc-tmux-", suffix=".sh")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("utf-8"))
+        os.chmod(path, 0o700)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+_WIN_TEMP_PROBE = ("d=$(cygpath -w /tmp 2>/dev/null); [ -n \"$d\" ] || d=$TEMP; "
+                   "[ -n \"$d\" ] || d=$LOCALAPPDATA; "
+                   "printf 'KCTMP=%s\\n' \"$d\"")
+
+
+async def _tmux_windows_temp_dirs(p: Page, s: dict, kind: str,
+                                  timeout: float) -> tuple[str, str] | None:
+    """SSH 到的 Windows 主机上临时目录的两种写法：SFTP 侧的 `C:/...` 和 WSL 侧的
+    `/mnt/c/...`。SFTP 与 pane 看的是两个坐标系，只算一份必然出现「上传成功但
+    pane 找不到文件」。
+
+    带外通道优先（一次 exec，什么都不键入）；它答不上来时再敲一行问 tab 自己的
+    shell —— 一个取路径的小问题，哪怕整段脚本因为引号不能内联也打得出去。"""
+    res = None
+    with contextlib.suppress(Exception):
+        res = await _tmux_oob_run_raw(p, s, {"wsl": True}, _WIN_TEMP_PROBE,
+                                      max(8.0, min(float(timeout), 30.0)),
+                                      host_side=True)
+    found = ""
+    if res and res.get("rc") == 0:
+        for ln in res["lines"]:
+            m = re.match(r"\s*KCTMP=(.+?)\s*$", ln)
+            if m:
+                found = m.group(1)
+    if not found:
+        probe = {"powershell": "Write-Output $env:TEMP",
+                 "cmd": "echo %TEMP%"}.get(kind)
+        if probe is None:
+            probe = "cygpath -w /tmp 2>/dev/null || printf '%s\\n' \"$TEMP\""
+        try:
+            out = await _run_one(p, s, probe, max(8, min(int(timeout), 30)),
+                                 shell={"kind": kind})
+        except Exception:
+            return None
+        if out.get("rc") != 0:
+            return None
+        for ln in out["body"]:
+            text = ln.strip().strip('"')
+            if re.fullmatch(r"[A-Za-z]:[/\\].+", text):
+                found = text
+    if not found:
+        return None
+    win = found.replace("\\", "/").rstrip("/")
+    wsl = _win_drive_to_wsl(win)
+    if wsl == win:                      # 不是盘符路径：WSL 里根本到不了
+        return None
+    return win, wsl
+
+
+@contextlib.asynccontextmanager
+async def _tmux_staged_script(p: Page, s: dict, kind: str, script: str,
+                              timeout: float):
+    """产出一条「只含脚本路径」的命令行；脚本文件在退出时（成功、异常都一样）删掉。
+
+    本机 tab：文件落在 XFER_DIR，也就是这台机器自己的盘上，WSL 从 /mnt/<盘>/...
+    读到它。SSH 到 Windows 的主机：脚本经 SFTP 写进主机自己的 %TEMP%，pane 侧用
+    /mnt/... 执行同一个文件。两边都对不上时明确报错，绝不退回内联。"""
+    local = _tmux_stage_script(script)
+    remote = None
+    try:
+        if (s.get("protocol") or "").lower() == "ssh":
+            spots = await _tmux_windows_temp_dirs(p, s, kind, timeout)
+            if spots is None:
+                raise RuntimeError(
+                    "这台主机的 tmux 在 WSL 里，而 Windows 侧的临时目录没能确定；"
+                    "tmux 脚本无处落盘，没有执行。请确认带外通道可用后重试。")
+            win_dir, wsl_dir = spots
+            remote = f"{win_dir}/{local.name}"
+            size = local.stat().st_size
+            put_timeout = max(20, min(int(timeout), 120))
+            got = await _sftp_call(
+                p, s, "sftpPut",
+                (str(local.resolve()), remote, 0o700, size, put_timeout),
+                put_timeout, f"SFTP upload of the tmux script to {remote}")
+            if got.get("size") != size:
+                raise RuntimeError(f"tmux 脚本上传不完整（{got.get('size')} != "
+                                   f"{size} 字节）；没有执行。")
+            run_path = f"{wsl_dir}/{local.name}"
+        else:
+            run_path = _wsl_path(local)
+        yield _tmux_host_cmd(kind, script, True, script_path=run_path)
+    finally:
+        if remote:
+            unlink_timeout = max(10, min(int(timeout), 60))
+            with contextlib.suppress(Exception):
+                await _sftp_call(p, s, "sftpUnlink", (remote, unlink_timeout),
+                                 unlink_timeout, "removing the tmux script")
+        with contextlib.suppress(OSError):
+            local.unlink(missing_ok=True)
+
+
 async def _tmux_plain_run(p: Page, s: dict, shell: dict, script: str,
                           timeout: int) -> dict:
     """在 tab 自己的 shell 里跑一段 POSIX 脚本（Windows 上经 WSL）。
     POSIX tab 用 marker 判完成（快）；其他 shell 走原来的通用路径。
 
+    PowerShell / cmd 的脚本一律先落盘、命令行只传路径：PowerShell 5.1 会在脚本的
+    第一个双引号处截断原生参数，8 KB 的一行也等不到屏幕通道的回显稳定窗口。这里
+    没有带外通道可选（configure 发生在它建立之前），落盘是屏幕路径自己的投递方式；
+    落不了盘就报错，不退回内联。
+
     `shell["tmux_wsl"]` 由探测写上：tmux 只在 WSL 里时，脚本要先过 wsl.exe。放在
     shell 上而不是逐个调用点传参，是因为 configure / pick_session / kill-session 这些
     路径都从这里出去，漏一个就会在 Git Bash 里跑 tmux 命令然后报「没有 tmux」。"""
     kind = shell.get("kind") or "posix"
+    if kind in ("powershell", "cmd"):
+        async with _tmux_staged_script(p, s, kind, script, timeout) as cmd:
+            return await _run_one(p, s, cmd, timeout, shell=shell)
     cmd = _tmux_host_cmd(kind, script, bool(shell.get("tmux_wsl")))
     if kind == "posix":
         return await _tmux_run_marked(p, s, cmd, timeout)
@@ -7554,7 +7689,8 @@ def _scope_for_session(s: dict) -> dict:
 
     A local tab shares one screen for the whole machine; an SSH tab shares the screen
     of that saved host. This fallback is for paths that only have the session record
-    (`_open_tagged_local`, `install_tmux`); `_connect_tab` passes the resolved target.
+    (`open_local_tab`, `_tab_for_run`, `install_tmux`); `_connect_tab` passes the
+    resolved target.
     """
     if (s.get("protocol") or "").strip().lower() == "local":
         return {"scope": "local", "host_local_id": None,
@@ -10313,7 +10449,13 @@ def _tmux_package_install_cmd(path: str) -> str:
 
 async def _tmux_install_script(p: Page, s: dict, skind: str, script: str,
                                timeout: int, wsl: bool = False) -> dict:
-    """在普通 shell 里跑安装脚本。Windows 走 WSL（不装原生 tmux）。"""
+    """在普通 shell 里跑安装脚本。Windows 走 WSL（不装原生 tmux）。
+
+    与 tmux 配置脚本同一条投递路径：PowerShell / cmd 下安装脚本同样含双引号，
+    内联会被 PowerShell 5.1 截断，所以先落盘再按路径执行。其他 shell 的契约不变。"""
+    if skind in ("powershell", "cmd"):
+        async with _tmux_staged_script(p, s, skind, script, timeout) as cmd:
+            return await _exec(p, s, cmd, timeout, sudo=False, tag=None)
     cmd = _tmux_host_cmd(skind, script, wsl)
     return await _exec(p, s, cmd, timeout, sudo=False, tag=None)
 

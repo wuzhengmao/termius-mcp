@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.6 - 2026-12-13
+
+### Fixed
+- **A local PowerShell tab no longer fails to host tmux.** Every command built by
+  `_tmux_host_cmd` was inline: the whole script was typed into the tab as one command
+  line. On a Windows local tab that line is handed to PowerShell, whose parser cannot
+  read the multi-statement POSIX script, so the tab fell back to plain mode with "not at
+  a shell prompt" and left a `>>` continuation prompt behind. The PowerShell and cmd
+  branches now require a `script_path` and return `wsl.exe -e sh <path>`; called without
+  one they raise instead of guessing at an inline form. The posix, posix+WSL and fish
+  spellings are unchanged.
+- **Long scripts are staged to a file instead of being typed.** `_tmux_plain_run` and
+  the install path put a PowerShell/cmd script on disk first (`_tmux_stage_script`,
+  UTF-8 bytes written as-is so line endings are not translated, mode 0700) and pass only
+  the path on the command line, so a long `tmux set-option` run can no longer be cut off
+  by an input line limit or clobbered by the shell's parsing. A local tab stages under
+  `XFER_DIR` and addresses it by its `/mnt/...` WSL spelling; an SSH Windows host uploads
+  to that host's `%TEMP%` over SFTP. Local and remote copies are removed on success,
+  failure and timeout alike, and a staging failure is reported rather than falling back
+  to inline. The out-of-band channel is not touched and is still preferred wherever it
+  works, so this only affects the paths that had no choice but to type.
+- **`open_local_tab` hosts tmux exactly once.** `_tmux_after_connect` was called from
+  both `_tab_for_run` and `_open_tagged_local` (the latter inside
+  `contextlib.suppress`), so a freshly opened local tab ran the probe twice and any error
+  from the second round trip was silently dropped. The duplicate call and its now-unused
+  `allow_join` parameter are gone, and the remaining call is no longer suppressed.
+
 ## 0.5.5 - 2026-12-13
 
 ### Added
