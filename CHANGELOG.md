@@ -48,6 +48,15 @@
   3 task panes" instead of "4 task panes". `tmux_reclaim` never counts or kills a
   dashboard.
 
+### Fixed
+- **Step indentation in the rendered panel.** `_wrap_display` drops whitespace at the
+  start of a line, but the step prefix and the `↳` note continuation both built their
+  indent into the string being wrapped. A step without a note therefore had its number
+  flush to column 1 while steps with a note stayed aligned; once the list reached ten
+  steps the right-aligned index padding disappeared the same way, and a wrapped `↳` line
+  lost its indent entirely. The indent (including the index padding) is now applied after
+  wrapping and never handed to `_wrap_display`.
+
 ## 0.5.2 - 2026-12-13
 
 ### Added
