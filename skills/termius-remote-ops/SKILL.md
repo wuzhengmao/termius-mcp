@@ -50,6 +50,7 @@ netstat -ano | grep 9222          # 有监听就正常
 | 关闭自己开的 tab | `close_tab(session)` 关一个；`close_extra_tabs()` 收尾时只留主 tab；`close_all()` 连主 tab 一起关；用户手开/别的 agent 开的 tab 会拒绝 |
 | 跑完就关 | `run_on_host(..., close_after=true)` 只关这次**新开**的 tab；复用 tab 不关 |
 | 看 tmux pane 池 | `tmux_status`：会话、控制窗、每个 pane 的状态/前台命令/空闲时长 |
+| 更新任务总览面板 | `progress(title, steps, note, session_tag)`：开工、每完成一步、拿到重要结果时调用；只写状态文件，不打扰任务 pane |
 | 立即回收空闲 pane | `tmux_reclaim`：只杀空闲、非 copy-mode、非用户手开的 pane；busy 的一律留下 |
 | 装 tmux | `install_tmux`：**先征得用户同意**再调用；默认用 awslabs 脚本，支持离线包；Windows 装进 WSL |
 | 自己开本地 tab | `open_local_tab()`：默认**复用本会话空闲的** Local Terminal；忙/脏时等一小会再新开，绝不打断；`new_tab=true` 强制新开。自动命名 `<客户端前缀>-<session_tag>`（`dsh-` / `cc-` / `agent-`），可 `run_command` / `shell_info` / `rename_tab` / `close_tab`；不碰用户的 tab |
@@ -67,8 +68,8 @@ netstat -ano | grep 9222          # 有监听就正常
   `cc-…` / `agent-…`；更多窗口加 `-2`/`-3`，无 tag 的临时标签用 `<prefix>-tmp-<token>`），
   窗口和 pane 都带 `@agent_owner`：一个客户端绝不复用、改写或回收另一个客户端的窗口或
   pane。旧版本留下的 `work` 窗口在重连或下一次 tmux 查询时会自动改名到新格式（只动自己
-  owner 的 work 窗口）。命令在任务 pane 里跑：每窗口最多 4 个（左右 → 右侧上下 → 左侧上下），第 5 个
-  并发任务开新窗口。控制 pane 只在带外通道不可用时才临时建立（独立窗口）。
+  owner 的 work 窗口）。命令在任务 pane 里跑：每窗口第 1 格固定是 dashboard，后面最多 3 个
+  任务 pane（左右 → 右侧上下 → 左侧上下），第 4 个并发任务开新窗口。控制 pane 只在带外通道不可用时才临时建立（独立窗口）。
 - **共享 tab**：attach 成功后 tab 会改名为 `tmux`（本机）或 `tmux <地址>`（远程主机，
   例如 `tmux 10.168.4.160`），`<客户端前缀>-<session_tag>` 转而作为 tmux 里的**窗口名**。
   这条 tab 因此可以被别的身份复用——不同的 `session_tag`、不同的客户端（`dsh-` 与 `cc-`）、
@@ -130,6 +131,34 @@ agent 的键入**只落在控制窗**：每次键入前工具会切回控制窗�
 超过 `TERMIUS_TMUX_IDLE_TTL`（默认 10 分钟）自动回收；`tmux_reclaim` 可立即清理。
 `TERMIUS_TMUX=off` 关闭自动探测与承载。关闭 tab 时只会清理空闲 pane；还有任务在跑就保留
 会话，让任务继续。
+
+### 任务总览面板（dashboard）
+
+每个工作窗口的第 1 个 pane 固定是 **dashboard**（`@agent_state=dashboard`），里面跑一个
+每秒刷新的渲染循环，读一个按 tab + 客户端身份区分状态文件。它不参与任务分配，所以单窗任务
+槽是 **dashboard + 3 个任务 pane**；3 个都忙时照旧开下一个工作窗口。dashboard 被用户
+`kill-pane` 掉、或 Termius 重连换了 tab id 时，下一次派发/快照会自动重建或重启渲染循环。
+
+**agent 干活时必须维护这个面板**——它是给旁边看着 Termius 的人用的，不是最后交作业用的
+装饰：
+
+- **开工先建步骤列表**：第一件事就是调 `progress`，把「要做什么」写成 3–6 步的 todo 列表。
+- **每完成一步就更新一次**：把刚做完的标 `done`、当前那步标 `doing`，需要时补一句
+  `note`（比如「已确认 pane 分配逻辑」）。不要攒到最后一次性写。
+- **拿到重要结果立刻更新**：测试结果、构建失败、关键决定，放进 `note`（例如
+  `note="699 passed / 7 failed"`），人会先看到这一行。
+- 参数：`progress(title, steps=[{text, status, note}], note, session_tag, focus=true)`。
+  `status` 只能是 `done` / `doing` / `todo`；`title` 一句话说清当前在干什么；
+  `note` 是最新的一条重要信息。每次调用都必须带 `session_tag`。
+- 更新只写状态文件，**不会往任何 pane 里 send-keys**，跑着的任务不受影响。不要自己往
+  dashboard pane 里敲命令、也不要尝试手动刷新它。
+- 焦点策略：更新后服务器**尝试**把焦点切到 dashboard，但只有同时满足「每个 attached
+  client 当前都不在用户自己的 pane 上（没有 `@agent_owner` 的 pane 属于用户）」和「最近
+  约 3 秒内没有键盘输入（读 tmux 的 `client_activity`）」才会切；任一不满足就只刷新文件、
+  不动焦点，返回里会说明原因。用户明确说过「除非我在自己的 pane 上」，这两条就是它的
+  可执行化。`focus=false` 可以显式跳过切焦点。
+- plain 模式、或 `TERMIUS_TMUX=off` 时没有 dashboard，`progress` 会直接说明并返回，
+  这不是错误。
 
 ## 主机的三种写法
 

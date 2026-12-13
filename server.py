@@ -29,6 +29,7 @@ import shutil
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import uuid
 from pathlib import Path
@@ -45,7 +46,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -125,6 +126,8 @@ TYPE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=
 EXEC = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 CLAIM = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
                         openWorldHint=False)
+PANEL = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                        idempotentHint=True, openWorldHint=False)
 
 # The policy every tool shares lives here, not repeated in each tool description: a
 # description long enough to bury "it already claimed the tab for you" costs a reader
@@ -227,10 +230,15 @@ tmux hosting
   temporary tab with no tag. A work window left at a legacy name (such as `work`) is
   renamed in place to this format when the tab reconfigures or the next live pane
   snapshot is taken; other clients' windows and the user's windows are never renamed.
-  Each holds at most 4 task panes. Commands from run_command
+  Each work window keeps its first pane as a dashboard (`@agent_state=dashboard`, a
+  self-refreshing panel) and holds at most 3 task panes. Commands from run_command
   / run_bash / run_script / run_on_host fill a window in the order left/right, then right
   top/bottom, then left top/bottom; a task that arrives when every window is full opens
-  another work window.
+  another work window. The dashboard is never allocated, and send_text / send_key refuse
+  it. Keep it current with `progress(title, steps, note, session_tag)`: call it when work
+  starts, after every completed step and on important results. It only rewrites a state
+  file, never types into a pane, and may move the client focus to the dashboard only when
+  every attached client is on an agent pane and none typed in the last ~3 seconds.
 - Once a tab is hosted in tmux it is a SHARED tab, not an owned one: it is renamed `tmux`
   on this machine or `tmux <address>` on a host, and every identity (dsh / cc, any
   session_tag, any MCP process) joins that same tab instead of keeping a tab of its own.
@@ -3962,6 +3970,9 @@ async def _tmux_interactive_target(p: Page, s: dict, tm: dict) -> str:
     hit = next((x for x in panes if x["id"] == active), None)
     if hit is None:
         raise RuntimeError(f"tmux 活动 pane {active} 不在 pane 表里；文本没有键入。")
+    if hit["state"] == TMUX_DASHBOARD_STATE:
+        raise RuntimeError("当前焦点在 dashboard 面板上；文本没有键入。"
+                           "请把焦点切到本会话的任务 pane。")
     if hit["state"] == "" or hit.get("owner") != owner:
         raise RuntimeError("当前焦点在用户自己的 pane（或另一个客户端的 pane）上，"
                            "不属于本 session_tag；为避免误投，文本没有键入。"
@@ -4058,6 +4069,8 @@ async def _send_key_tmux_oob(p: Page, s: dict, tm: dict, key: str,
         hit = next((x for x in panes if x["id"] == pane), None)
         if hit is None:
             raise RuntimeError(f"tmux pane {pane} 不存在；按键没有发送。")
+        if hit.get("state") == TMUX_DASHBOARD_STATE:
+            raise RuntimeError(f"tmux pane {pane} 是 dashboard 面板；按键没有发送。")
         owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
         if hit.get("owner") not in ("", owner):
             raise RuntimeError(f"tmux pane {pane} 属于另一个客户端；按键没有发送。")
@@ -5107,10 +5120,16 @@ TMUX_GEOM_CMD = ("printf 'KCG|'; tmux display-message -p -t \"$TMUX_PANE\" "
 # 控制窗独立于工作窗口，正常路径（带外通道可用）下根本不存在。
 TMUX_WORK_KIND = "work"
 TMUX_CONTROL_KIND = "control"
-# pane 级标记：任务 pane 只写 idle / busy；只有降级路径临时建立的控制 pane 写 control。
+# pane 级标记：任务 pane 只写 idle / busy；降级路径临时建立的控制 pane 写 control；
+# 工作窗口固定保留的第一个 pane 写 dashboard（跑渲染循环，永不参与任务分配）。
 TMUX_CONTROL_STATE = "control"
-# 每个工作窗口 4 个 pane，全部是任务 pane。
-TMUX_MAX_PANES = 4
+TMUX_DASHBOARD_STATE = "dashboard"
+# 每个工作窗口 = 1 个 dashboard pane + 最多 3 个任务 pane。
+TMUX_TASK_PANES = 3
+# 共享 poller 的一条脚本最多同时查几个 pane。与任务槽数量无关，沿用旧的 2×2 批量。
+TMUX_POLL_BATCH = 4
+# dashboard 焦点策略：client 最近这么多秒内有过键盘输入就不抢焦点。
+TMUX_DASHBOARD_QUIET = float(os.environ.get("TERMIUS_TMUX_DASH_QUIET", "3"))
 # 长命令（几千行输出）必须保住开始标记，否则拿不到正文；用户的 tmux 默认值通常是
 # 2000，太小。只增不减，且只作用于本工具自己的会话。
 TMUX_HISTORY_LIMIT = 50000
@@ -5892,7 +5911,9 @@ def _tmux_parse_windows(lines: list[str]) -> list[dict]:
 def _tmux_parse_panes(lines: list[str]) -> list[dict]:
     out = []
     for ln in lines or []:
-        parts = ANSI.sub("", ln).strip().split("|", 13)
+        # @agent_dash 是 dashboard 的状态文件路径，放在最后一列：路径里即使出现 `|`
+        # 也只会留在最后一段里，不会挤掉前面的 owner 等字段。
+        parts = ANSI.sub("", ln).strip().split("|", 14)
         if len(parts) < 13:
             continue
         try:
@@ -5913,6 +5934,7 @@ def _tmux_parse_panes(lines: list[str]) -> list[dict]:
             "left": int(parts[8] or 0), "top": int(parts[9] or 0),
             "width": int(parts[10] or 0), "height": int(parts[11] or 0),
             "owner": parts[13].strip() if len(parts) >= 14 else "",
+            "dash": parts[14].strip() if len(parts) >= 15 else "",
         })
     return out
 
@@ -5988,14 +6010,24 @@ def _tmux_work_renames(windows: list[dict], owner: str, base: str,
     return renames
 
 
+def _tmux_task_panes(mine: list[dict]) -> list[dict]:
+    """窗口里的任务 pane：dashboard / 控制 pane / 用户 pane 都不算任务槽。
+
+    dashboard 跑着渲染循环，控制 pane 属于降级路径，用户手开的 pane 没有 @agent_state
+    —— 它们都不能被当成“空闲可派活”的任务格。"""
+    return [p for p in mine
+            if p["state"] not in ("", TMUX_DASHBOARD_STATE, TMUX_CONTROL_STATE)]
+
+
 def _tmux_plan_pane(windows: list[dict], panes: list[dict], owner: str) -> dict:
-    """pane 分配顺序：复用空闲 → 左右 → 右侧上下 → 左侧上下 → 满 4 格开新窗口。
+    """pane 分配顺序：复用空闲 → 左右 → 右侧上下 → 左侧上下 → 满 3 格开新窗口。
 
     纯函数，便于单测。panes 里 state=idle、前台是 shell、不在 copy-mode 且
     pane 级 @agent_owner 是自己的才算空闲；state 为空的 pane 不是本服务器创建的，
     不碰。别的客户端在共享会话里的窗口和 pane 一律不进候选。控制 pane（降级路径
-    才有）的 state 是 control，天然进不了复用列表。每个工作窗口 4 个任务 pane，
-    满了就开新窗口。新窗口的名字由调用方用 _tmux_next_work_name 生成。"""
+    才有）的 state 是 control，dashboard 的 state 是 dashboard，天然进不了复用列表。
+    每个工作窗口保留第 1 格做 dashboard，其余最多 3 个任务 pane；满了就开新窗口。
+    新窗口的名字由调用方用 _tmux_next_work_name 生成。"""
     work = _tmux_work_windows(windows, owner)
     work_ids = {w["id"] for w in work}
     idle = sorted((p for p in panes
@@ -6013,7 +6045,7 @@ def _tmux_plan_pane(windows: list[dict], panes: list[dict], owner: str) -> dict:
             continue                    # 别的客户端的 pane 混进来了：整窗不碰
         if not mine or any(p["state"] == "" for p in mine):
             continue                    # 用户手工开的 pane：不往里塞，也不拆它
-        if len(mine) < TMUX_MAX_PANES:
+        if len(_tmux_task_panes(mine)) < TMUX_TASK_PANES:
             writable.append((w, mine))
     if not writable:
         return {"action": "new-window"}
@@ -6041,10 +6073,12 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
     返回 {"panes": [...], "windows": [...]}。规则：
       - 空闲超过 TTL 的 pane 回收；busy、copy-mode、用户手工开的 pane 一律不碰。
       - 别的客户端 owner 的 pane / 窗口一律不在候选里 —— 会话是共享的。
-      - 同窗口超过 4 个任务 pane 时多出来的空闲 pane 也回收。
+      - 同窗口超过 3 个任务 pane 时多出来的空闲 pane 也回收；dashboard 与降级路径的
+        control pane 不算任务 pane，永远不会被回收。
       - 第 2+ 工作窗里任务 pane 全被回收（或本来就没有任务 pane）时，只关窗口。
       - 第 1 工作窗是任务池的锚点，永不关闭；它的 pane 全在回收名单里时也留一格，
-        否则清空窗口会让 tmux 关窗（唯一窗口时连会话一起消失）。
+        否则清空窗口会让 tmux 关窗（唯一窗口时连会话一起消失）。dashboard 本身就让
+        窗口非空，所以有 dashboard 时不需要保留空闲任务格。
     控制 pane 的 state 是 control，不是 idle，天然进不了回收列表；下面再显式断言一次，
     防止以后改过滤条件时误杀。控制窗是独立窗口（@agent_window=control），不参与
     这里的窗口回收。"""
@@ -6058,18 +6092,20 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
     if primary is None:
         primary = min(work, key=lambda w: int(w.get("index") or 0))["id"]
     control_ids = {p["id"] for p in panes if p["state"] == TMUX_CONTROL_STATE}
+    dash_ids = {p["id"] for p in panes if p["state"] == TMUX_DASHBOARD_STATE}
     idle = [p for p in panes
             if p["window"] in work_ids and p.get("owner") == owner
             and p["state"] == "idle"
             and p["cmd"] in TMUX_SHELLS and p["mode"] == "0"]
     assert not (control_ids & {p["id"] for p in idle})
+    assert not (dash_ids & {p["id"] for p in idle})
     kill: list[str] = []
     for p in sorted(idle, key=lambda p: (p["since"] or 0, p["id"])):
         if now - (p["since"] or 0) > ttl:
             kill.append(p["id"])
     for w in work:
         mine = [p for p in panes if p["window"] == w["id"]]
-        excess = len(mine) - TMUX_MAX_PANES
+        excess = len(_tmux_task_panes(mine)) - TMUX_TASK_PANES
         if excess <= 0:
             continue
         spare = sorted((p for p in mine
@@ -6095,7 +6131,8 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
         if w["id"] == primary:
             continue
         tasks = [p for p in panes
-                 if p["window"] == w["id"] and p["id"] not in control_ids]
+                 if p["window"] == w["id"] and p["id"] not in control_ids
+                 and p["id"] not in dash_ids]
         if any(p.get("owner") != owner for p in tasks):
             continue                    # 用户 / 别的客户端的 pane：整窗保留
         if all(p["id"] in kill_set for p in tasks):
@@ -6105,6 +6142,334 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
         window_of = {p["id"]: p["window"] for p in panes}
         kill = [pid for pid in kill if window_of.get(pid) not in close_set]
     return {"panes": kill, "windows": close}
+
+
+# ---------- dashboard pane ----------------------------------------------------
+# Each work window keeps its first pane as a dashboard: a long-lived shell loop that
+# clears the pane and cats a state file once per second. `progress` only rewrites that
+# file, so updating it never types into a pane and never disturbs a running task.
+#
+# The file lives next to the other per-tab state files on a local host. For a remote
+# host (or tmux inside WSL) it has to live on the tmux host instead, so a fixed /tmp
+# path is used there and written through the out-of-band channel. The tab id is part of
+# the name: a Termius reconnect mints a new id, the expected path changes, and the live
+# snapshot then restarts the loop against the new file (which is exactly the
+# orphan-recovery behaviour the shared tab already has).
+
+PROGRESS_ICONS = {"done": "✅", "doing": "▶", "todo": "⬜"}
+PROGRESS_STATUSES = ("done", "doing", "todo")
+
+
+def _disp_width(text: str) -> int:
+    """Terminal display width: East Asian wide/fullwidth chars count as 2, combining
+    marks and format chars as 0. `len()` would misalign every Chinese line."""
+    width = 0
+    for ch in text or "":
+        category = unicodedata.category(ch)
+        if category in ("Mn", "Me", "Cf") or unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _pad_display(text: str, column: int) -> str:
+    return text + " " * max(0, column - _disp_width(text))
+
+
+def _truncate_display(text: str, width: int) -> str:
+    if _disp_width(text) <= width:
+        return text
+    out, used = "", 0
+    for ch in text:
+        cw = _disp_width(ch)
+        if used + cw > max(0, width - 1):
+            break
+        out += ch
+        used += cw
+    return out + "…"
+
+
+def _wrap_display(text: str, width: int, subsequent_indent: str = "") -> list[str]:
+    """Wrap by display width, preferring spaces but hard-splitting a long token
+    (Chinese text has no spaces, so that path is the normal one).
+
+    `subsequent_indent` applies from the second line of THIS call onward; the first
+    line is already laid out by the caller (a step's number/icon prefix, for example)
+    and must not be indented twice."""
+    width = max(1, int(width))
+    indent_w = _disp_width(subsequent_indent)
+    lines: list[str] = []
+    first_line = True
+
+    def room() -> int:
+        return width if first_line else max(1, width - indent_w)
+
+    for raw in str(text).split("\n"):
+        cur, cur_w = "", 0
+
+        def flush() -> None:
+            nonlocal cur, cur_w, first_line
+            prefix = "" if first_line else subsequent_indent
+            lines.append(prefix + cur.rstrip())
+            cur, cur_w = "", 0
+            first_line = False
+
+        for token in re.findall(r"\s+|\S+", raw):
+            if token.isspace():
+                if cur and cur_w < room():
+                    cur += " "
+                    cur_w += 1
+                continue
+            tw = _disp_width(token)
+            if cur and cur_w + tw > room():
+                flush()
+            if tw <= room():
+                cur += token
+                cur_w += tw
+                continue
+            for ch in token:
+                cw = _disp_width(ch)
+                if cur and cur_w + cw > room():
+                    flush()
+                cur += ch
+                cur_w += cw
+        if cur:
+            flush()
+    return lines or [""]
+
+
+def _progress_text(value: str | None, limit: int = 400) -> str:
+    """One-line, length-capped progress text. Newlines would break the per-step layout,
+    and other control characters would either break the shell write or the terminal."""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _progress_steps(steps) -> list[dict]:
+    """Normalise the tool's steps argument. A JSON string is accepted because some
+    clients pass arrays through unchanged and others flatten them."""
+    if steps is None:
+        return []
+    if isinstance(steps, str):
+        try:
+            steps = json.loads(steps)
+        except ValueError:
+            raise ValueError("steps 必须是数组；无法解析成 JSON")
+    if not isinstance(steps, (list, tuple)):
+        raise ValueError("steps 必须是数组，每项含 text/status/note")
+    out = []
+    for item in list(steps)[:50]:
+        if isinstance(item, str):
+            item = {"text": item}
+        if not isinstance(item, dict):
+            raise ValueError("steps 的每一项必须是对象或字符串")
+        text = _progress_text(item.get("text"))
+        if not text:
+            continue
+        status = str(item.get("status") or "todo").strip().lower()
+        if status not in PROGRESS_STATUSES:
+            status = "todo"
+        out.append({"text": text, "status": status,
+                    "note": _progress_text(item.get("note"), 300)})
+    return out
+
+
+def _dashboard_render(title: str, steps: list[dict], note: str | None, *,
+                      width: int = 80, updated: str | None = None,
+                      who: str = "") -> str:
+    """Render the human-readable panel. Everything is aligned with _disp_width, and
+    every line is wrapped to `width`, so a narrow pane never gets horizontal overflow."""
+    width = max(1, int(width))
+    updated = updated or time.strftime("%Y-%m-%d %H:%M:%S")
+    lines = [_truncate_display("任务总览" + (f" · {who}" if who else ""), width)]
+    lines.append("-" * max(1, min(width, _disp_width(lines[0]))))
+    lines.extend(_wrap_display("任务: " + _progress_text(title, 300), width))
+    if steps:
+        lines.append("步骤:")
+        number_w = len(str(len(steps)))
+        icon_w = max(_disp_width(v) for v in PROGRESS_ICONS.values())
+        note_col = min(width, max(24, width // 2))
+        for index, step in enumerate(steps, 1):
+            icon = PROGRESS_ICONS[step["status"]]
+            prefix = "  " + f"{index:>{number_w}}. {icon}"
+            prefix += " " * max(0, icon_w + 1 - _disp_width(icon))
+            body = prefix + step["text"]
+            wrapped = _wrap_display(body, width, " " * _disp_width(prefix))
+            note_text = ("备注: " + step["note"]) if step.get("note") else ""
+            if note_text and len(wrapped) == 1 \
+                    and _disp_width(body) < note_col \
+                    and note_col + _disp_width(note_text) <= width:
+                wrapped[0] = _pad_display(body, note_col) + note_text
+            elif note_text:
+                note_line = " " * _disp_width(prefix) + "↳ " + note_text
+                wrapped.extend(_wrap_display(note_line, width,
+                                             " " * (_disp_width(prefix) + 2)))
+            lines.extend(wrapped)
+    else:
+        lines.append("步骤: (none)")
+    if note:
+        lines.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
+    lines.append("更新: " + updated)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _tmux_dash_key(tab_id: str, owner: str) -> str:
+    return hashlib.sha1(f"{tab_id}\0{owner}".encode("utf-8")).hexdigest()[:12]
+
+
+def _tmux_dash_expr(s: dict, tm: dict, owner: str) -> str:
+    """Path of the dashboard state file *on the tmux host*.
+
+    Local (non-WSL) tabs share this machine with the server, so the file sits next to
+    the other per-tab state files. Everything else (SSH, or tmux in WSL) must be
+    written through the out-of-band channel, and `/tmp` is a fixed path both the pane
+    shell and that channel can agree on. Do not use `${TMPDIR}` here: the pane inherits
+    the tmux server's environment while the out-of-band exec gets a fresh one, and the
+    two need not agree."""
+    key = _tmux_dash_key(s.get("id") or "", owner)
+    slug = _tmux_slug(owner)
+    if (s.get("protocol") or "").strip().lower() == "local" and not tm.get("wsl"):
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", s.get("id") or "tab")
+        return str((LOCK_DIR / f"{safe}.dash-{slug}-{key}").resolve())
+    return f"/tmp/termius-mcp-dash-{slug}-{key}"
+
+
+def _tmux_dash_assign(expr: str) -> str:
+    """`kcdash=<expr>` for a shell script. The name is deliberately not `d`: the
+    allocation scripts use `$d` for the new window's dashboard pane id."""
+    return f"kcdash={shlex.quote(expr)}"
+
+
+def _tmux_dash_loop(expr: str) -> str:
+    """The one-line loop typed into the dashboard pane. It clears the visible screen
+    (not the scrollback) and re-reads the file every second."""
+    return (_tmux_dash_assign(expr)
+            + "; while :; do printf '\\033[H\\033[2J'; "
+              "cat \"$kcdash\" 2>/dev/null; sleep 1; done")
+
+
+def _tmux_dash_seed(owner: str) -> str:
+    return _dashboard_render("等待 progress 更新…", [], None, width=80, who=owner)
+
+
+def _tmux_dash_start(pane_expr: str, expr: str, owner: str, now: int,
+                     restart: bool = False) -> str:
+    """Shell fragment: mark `pane_expr` as the dashboard and start its render loop.
+
+    The marker `@agent_dash` records the state-file expression and is written *after*
+    the loop was sent. A failed send therefore leaves the old/empty value in place,
+    and the next live snapshot retries instead of believing a dead panel is healthy.
+    `restart` first interrupts a loop that is still running against an old path (a
+    Termius reconnect changed the tab id)."""
+    qowner = shlex.quote(owner)
+    loop = _tmux_dash_loop(expr)
+    seed = _tmux_dash_seed(owner)
+    assign = _tmux_dash_assign(expr)
+    stop = f"tmux send-keys -t {pane_expr} C-c; sleep 0.1; " if restart else ""
+    return (
+        f"{stop}"
+        f"tmux set-option -p -t {pane_expr} @agent_state {TMUX_DASHBOARD_STATE}; "
+        f"tmux set-option -p -t {pane_expr} @agent_owner {qowner}; "
+        f"tmux set-option -p -t {pane_expr} @agent_since {now}; "
+        f"tmux set-option -p -t {pane_expr} @agent_task ''; "
+        f"tmux set-option -p -t {pane_expr} @agent_rc ''; "
+        f"tmux set-option -p -t {pane_expr} @agent_done ''; "
+        f"tmux select-pane -t {pane_expr} -T dashboard; "
+        f"{assign}; umask 077; [ -s \"$kcdash\" ] || {{ "
+        f"tmp=$(mktemp \"${{kcdash}}.XXXXXX\" 2>/dev/null) || tmp=\"$kcdash.$$\"; "
+        f"printf '%s' {shlex.quote(seed)} > \"$tmp\" "
+        "&& mv -f \"$tmp\" \"$kcdash\" || rm -f \"$tmp\"; }; "
+        f"tmux send-keys -t {pane_expr} -l -- {shlex.quote(loop)} "
+        f"&& tmux send-keys -t {pane_expr} Enter "
+        f"&& tmux set-option -p -t {pane_expr} @agent_dash {shlex.quote(expr)}")
+
+
+def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
+                       expr: str) -> list[dict]:
+    """Which work windows need a dashboard, or a loop restarted against a new file.
+
+    Pure function. `expr` is the state-file expression for this tab/owner; an existing
+    dashboard whose `@agent_dash` differs was started before a reconnect and reads a
+    file nobody writes any more.
+
+    Missing dashboard:
+      - a window with a single idle own shell pane: that pane becomes the dashboard
+        (no layout change, no extra pane);
+      - otherwise split the leftmost own pane with `-b -h`, which puts the dashboard
+        to its left (the first slot) without typing into any pane.
+    A window with only user panes is left alone: splitting a human's pane is not ours
+    to do. Returns one dict per repair:
+      {"window", "pane" (start on this existing pane), "split" (target or None),
+       "restart": bool}
+    """
+    out = []
+    for w in sorted(_tmux_work_windows(windows, owner),
+                    key=lambda x: (int(x.get("index") or 0), x["id"])):
+        mine = [p for p in panes if p["window"] == w["id"]]
+        dash = next((p for p in mine
+                     if p["state"] == TMUX_DASHBOARD_STATE
+                     and p.get("owner") in ("", owner)), None)
+        if dash is not None:
+            if (dash.get("dash") or "") != expr:
+                out.append({"window": w["id"], "pane": dash["id"], "split": None,
+                            "restart": True})
+            continue
+        own = [p for p in mine
+               if p.get("owner") in ("", owner)
+               and p["state"] not in ("", TMUX_DASHBOARD_STATE, TMUX_CONTROL_STATE)]
+        if not own:
+            continue                    # only user panes (or nothing): leave it alone
+        idle = [p for p in own
+                if p["state"] == "idle" and p["cmd"] in TMUX_SHELLS
+                and p["mode"] == "0"]
+        if len(mine) == 1 and idle:
+            out.append({"window": w["id"], "pane": idle[0]["id"], "split": None,
+                        "restart": False})
+            continue
+        target = min(own, key=lambda p: (p.get("left", 0), p.get("top", 0),
+                                         p["id"]))
+        out.append({"window": w["id"], "pane": None, "split": target["id"],
+                    "restart": False})
+    return out
+
+
+def _dashboard_focus_blocker(clients: list[dict], panes: list[dict], now: float,
+                             quiet: float = TMUX_DASHBOARD_QUIET) -> str | None:
+    """Why the focus must NOT be moved to the dashboard, or None when it may move.
+
+    The user's rule is "unless I am on my own pane". Two executable conditions:
+      - every attached client is looking at a pane that carries `@agent_owner`
+        (a pane without it is a pane the human opened);
+      - every attached client has had no keyboard input for `quiet` seconds, read
+        from tmux's own `client_activity` timestamp.
+
+    All clients attached to the shared session are checked, not just one: `select-pane`
+    moves the session's active pane for everyone, so one human on a user pane or one
+    person typing is enough to keep the focus where it is. Copy-mode is also refused
+    (the human is scrolling history), matching the existing focus-follow rule.
+    """
+    if not clients:
+        return "没有 attached client"
+    by_id = {p["id"]: p for p in panes}
+    for client in clients:
+        name = client.get("name") or "?"
+        pane = by_id.get(client.get("pane") or "")
+        if pane is None:
+            return f"client {name} 的活动 pane 未知"
+        if not pane.get("owner"):
+            return f"client {name} 停在用户自己的 pane {pane['id']} 上"
+        if pane.get("mode") == "1":
+            return f"client {name} 正在 copy-mode 翻历史"
+        try:
+            activity = float(client.get("activity"))
+        except (TypeError, ValueError):
+            return f"client {name} 的最近输入时间未知"
+        if activity <= 0:
+            return f"client {name} 的最近输入时间未知"
+        if now - activity < quiet:
+            return f"client {name} 最近 {quiet:g}s 内有键盘输入"
+    return None
 
 
 def _tmux_status_line(read: dict) -> str | None:
@@ -6497,6 +6862,10 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
     # 客户端覆盖，不再设置，也不再拿它判断“这个会话是谁的”。
     fmt = ("#{window_id}|#{window_index}|#{window_name}|"
            "#{@agent_window}|#{@agent_owner}")
+    # dashboard 的状态文件在 tmux 主机上；WSL 里的 tmux 和 SSH 主机都走固定的
+    # /tmp 路径。新建窗口的第 0 格直接就是 dashboard。
+    dash_expr = _tmux_dash_expr(
+        s, {"wsl": bool(shell.get("tmux_wsl"))}, owner)
     parts = []
     if not exists:
         parts.append(f"tmux new-session -d -s {q} -n {qwork} "
@@ -6557,11 +6926,12 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
         "[ -n \"$p\" ] || p=$(tmux list-panes -t \"$wid\" -F '#{pane_id}' "
         "2>/dev/null | head -1); "
         "[ -n \"$p\" ] || printf 'KCNOPANE\\n'; "
-        # 新建会话 / 新建窗口的第 0 格是本服务器创建的任务 pane，可以直接标 idle
-        # 参与分配；已有窗口只迁移 control 标记，用户自己的 pane 绝不碰。
-        "if [ \"$new\" = 1 ] || [ \"$fresh\" = 1 ]; then "
-        "tmux set-option -p -t \"$p\" @agent_state idle 2>/dev/null; "
-        f"tmux set-option -p -t \"$p\" @agent_owner {qowner} 2>/dev/null; fi; "
+        # 新建会话 / 新建窗口的第 0 格是本服务器创建的 dashboard：标记后立即启动
+        # 渲染循环。已有窗口只迁移 control 标记，用户自己的 pane 绝不碰；缺
+        # dashboard 的已有窗口由下一次 live 快照补齐。
+        "if [ -n \"$p\" ]; then if [ \"$new\" = 1 ] || [ \"$fresh\" = 1 ]; then "
+        + _tmux_dash_start('"$p"', dash_expr, owner, int(time.time()))
+        + "; fi; fi; "
         "fi; "
         # 旧状态迁移：老版本把工作窗口第 0 格标成 control，现在它只是普通任务 pane。
         # 只改自己 owner 的工作窗口里带 control 标记的 pane；用户的 pane（没有标记）和
@@ -7107,7 +7477,7 @@ def _tmux_note(info: dict | None) -> str:
         name = st.get("work_name") or "<client-prefix>-<session_tag>"
         return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
                 + where
-                + f"任务在 {name} 工作窗口的 pane 里并行执行（每窗 4 个），"
+                + f"任务在 {name} 工作窗口的 pane 里并行执行（每窗 1 个 dashboard + 3 个任务 pane），"
                 "带外不可用时才另建控制 pane 走屏幕通道。" + extra)
     note = (info.get("note") or "").strip()
     if note:
@@ -7483,7 +7853,7 @@ TMUX_WIN_FMT = ("#{window_id}|#{window_index}|#{window_name}|#{@agent_window}|"
 TMUX_PANE_FMT = ("#{window_id}|#{pane_id}|#{pane_index}|#{pane_current_command}|"
                  "#{pane_in_mode}|#{@agent_state}|#{@agent_since}|#{@agent_task}|"
                  "#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|"
-                 "#{@agent_done}|#{@agent_owner}")
+                 "#{@agent_done}|#{@agent_owner}|#{@agent_dash}")
 
 
 _TMUX_CONTROL_KEYS = ("control_window", "control_pane", "control_name",
@@ -7728,9 +8098,56 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
     if work_base and tm.get("work_base") != work_base:
         tm["work_base"] = work_base
         state_dirty = True
-    if stamps:
+    # dashboard：每个工作窗口的第 1 格。这里同时处理三种情况——首次进入、dashboard
+    # 被用户 kill 掉、Termius 重连换了 tab id（状态文件路径变了，旧循环读的文件没人
+    # 再写）。重建/重启都只走 tmux 命令和 send-keys，命令本身绝不落进任何任务 pane。
+    dash_expr = _tmux_dash_expr(s, tm, owner)
+    repairs = _tmux_dash_repairs(windows, panes, owner, dash_expr)
+    ops = list(stamps)
+    if any(r["split"] for r in repairs):
+        ops.append(_tmux_history_ensure(q))
+    now = int(time.time())
+    for repair in repairs:
+        if repair["split"]:
+            ops.append(
+                f"p=$(tmux split-window -b -h -t {shlex.quote(repair['split'])} "
+                "-P -F '#{pane_id}'); "
+                "if [ -n \"$p\" ]; then "
+                + _tmux_dash_start('"$p"', dash_expr, owner, now)
+                + f"; printf 'KCDASH|{repair['window']}|%s\\n' \"$p\"; fi")
+        else:
+            qp = shlex.quote(repair["pane"])
+            ops.append(
+                f"p={qp}; if [ -n \"$p\" ]; then "
+                + _tmux_dash_start('"$p"', dash_expr, owner, now,
+                                   restart=bool(repair["restart"]))
+                + f"; printf 'KCDASH|{repair['window']}|%s\\n' \"$p\"; fi")
+        # 转换/重启的 pane id 已知：先在内存里按新状态算，免得同一次分配把 dashboard
+        # 当成空闲任务 pane。真正以 tmux 为准的校准在下一拍 live 查询。
+        if repair["pane"]:
+            hit = next((x for x in panes if x["id"] == repair["pane"]), None)
+            if hit is not None:
+                hit.update(state=TMUX_DASHBOARD_STATE, owner=owner,
+                           dash=dash_expr, task="", since=float(now))
+    if ops:
         with contextlib.suppress(Exception):
-            await _tmux_control_locked(p, s, tm, "; ".join(stamps))
+            out = await _tmux_control_locked(p, s, tm, "; ".join(ops))
+            for line in out.get("body") or []:
+                text = ANSI.sub("", line).strip()
+                if not text.startswith("KCDASH|"):
+                    continue
+                _mark, wid, pid = (text.split("|", 2) + ["", ""])[:3]
+                hit = next((x for x in panes if x["id"] == pid), None)
+                if hit is None:
+                    panes.append({"window": wid, "id": pid, "index": "",
+                                  "cmd": "sh", "mode": "0",
+                                  "state": TMUX_DASHBOARD_STATE,
+                                  "since": float(now), "task": "",
+                                  "left": 0, "top": 0, "width": 80, "height": 24,
+                                  "owner": owner, "dash": dash_expr})
+                else:
+                    hit.update(state=TMUX_DASHBOARD_STATE, owner=owner,
+                               dash=dash_expr, task="", since=float(now))
     if (_tmux_apply_control(tm, windows, panes, owner) or state_dirty) \
             and s.get("id"):
         _write_tmux(s["id"], tm)
@@ -7827,6 +8244,7 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
     launch = "; " + _tmux_send_cmd('"$p"', send) if send is not None else ""
     q = shlex.quote(tm["session"])
     qowner = shlex.quote(owner)
+    dash_expr = _tmux_dash_expr(s, tm, owner)
     pane = ""
     if plan["action"] == "reuse":
         pane = plan["pane"]
@@ -7861,8 +8279,13 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
             _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q) + "; "
             + f"wp=$(tmux new-window -d -t {q}: "
             f"-n {shlex.quote(name)} -P -F '#{{window_id}}|#{{pane_id}}'); "
-            "w=${wp%%|*}; p=${wp#*|}; "
-            # new-window 失败时 w/p 为空；空 target 会落到当前窗口/pane 上。
+            "w=${wp%%|*}; p=''; d=${wp#*|}; "
+            # new-window 失败时 w/d 为空；空 target 会落到当前窗口/pane 上。第 0 格
+            # 先建成 dashboard，任务 pane 从它右边 split 出来（第 2 格）。
+            "if [ -n \"$w\" ] && [ -n \"$d\" ]; then "
+            + _tmux_dash_start('"$d"', dash_expr, owner, now)
+            + "; p=$(tmux split-window -h -d -t \"$d\" -P -F '#{pane_id}'); "
+            "fi; "
             "if [ -n \"$w\" ] && [ -n \"$p\" ]; then "
             "tmux set-option -w -t \"$w\" automatic-rename off; "
             f"tmux set-option -w -t \"$w\" @agent_window {TMUX_WORK_KIND}; "
@@ -7937,20 +8360,36 @@ def _tmux_batch_plans(windows: list[dict], panes: list[dict],
             height = base["height"] if base else 24
             wid = f"@batch{i}"
             name = _tmux_next_work_name(w, work_name)
-            p.append({"window": wid, "id": f"%batch{i}", "index": "0",
+            # 新窗口第 0 格是 dashboard（不占任务槽），任务 pane 从它右边 split 出来。
+            # 模拟时两个都要放进快照，否则下一个请求会把 dashboard 当成唯一任务 pane，
+            # 在错误的几何上再分一次。
+            half = width // 2
+            p.append({"window": wid, "id": f"%batchd{i}", "index": "0",
+                      "cmd": "sh", "mode": "0",
+                      "state": TMUX_DASHBOARD_STATE, "since": now, "task": "",
+                      "left": 0, "top": 0, "width": half, "height": height,
+                      "owner": owner, "dash": ""})
+            p.append({"window": wid, "id": f"%batch{i}", "index": "1",
                       "cmd": "bash", "mode": "0", "state": "busy",
-                      "since": now, "task": task_id, "left": 0, "top": 0,
-                      "width": width, "height": height, "owner": owner})
+                      "since": now, "task": task_id,
+                      "left": half + 1, "top": 0,
+                      "width": width - half - 1, "height": height,
+                      "owner": owner, "dash": ""})
             w.append({"id": wid, "index": str(next_index),
                       "name": name, "kind": TMUX_WORK_KIND, "owner": owner})
             next_index += 1
             plans.append({"req": req, "plan": plan, "task": task_id,
                           "pane": f"%batch{i}", "new_pane": f"%batch{i}",
-                          "new_window": wid, "new_name": name})
+                          "new_window": wid, "new_name": name,
+                          "new_dash": f"%batchd{i}"})
     return plans
 
 
 def _tmux_batch_expr(pid: str) -> str:
+    # 新窗口的 dashboard 占位是 %batchdN，脚本里对应 $dN；任务 pane 是 %batchN -> $pN。
+    # 顺序不能反，否则 %batchd0 会被当成任务 pane 的 %batch 前缀。
+    if pid.startswith("%batchd"):
+        return f'"$d{pid[len("%batchd"):]}"'
     if pid.startswith("%batch"):
         return f'"$p{pid[len("%batch"):]}"'
     if pid.startswith("@batch"):
@@ -7959,9 +8398,10 @@ def _tmux_batch_expr(pid: str) -> str:
 
 
 def _tmux_batch_script(plans: list[dict], session: str, now: int,
-                       owner: str = "") -> str:
+                       owner: str = "", dash_expr: str | None = None) -> str:
     q = shlex.quote(session)
     qowner = shlex.quote(owner)
+    dash_expr = dash_expr or "/tmp/termius-mcp-dash-unknown"
     parts = []
     for i, item in enumerate(plans):
         plan, task, req = item["plan"], item["task"], item["req"]
@@ -7990,7 +8430,11 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int,
             parts.append(
                 f"wp{i}=$(tmux new-window -d -t {q}: -n {name} "
                 "-P -F '#{window_id}|#{pane_id}'); "
-                f"w{i}=${{wp{i}%%|*}}; p{i}=${{wp{i}#*|}}; "
+                f"w{i}=${{wp{i}%%|*}}; d{i}=${{wp{i}#*|}}; p{i}=; "
+                f"if [ -n \"$w{i}\" ] && [ -n \"$d{i}\" ]; then "
+                + _tmux_dash_start(f'"$d{i}"', dash_expr, owner, now)
+                + f"; p{i}=$(tmux split-window -h -d -t \"$d{i}\" "
+                "-P -F '#{pane_id}'); fi; "
                 f"if [ -n \"$w{i}\" ] && [ -n \"$p{i}\" ]; then "
                 f"tmux set-option -w -t \"$w{i}\" automatic-rename off; "
                 f"tmux set-option -w -t \"$w{i}\" @agent_window {TMUX_WORK_KIND}; "
@@ -8072,8 +8516,9 @@ class _TmuxAllocBatch:
                             self.tm.get("work_base")
                             or self.tm.get("work_name") or "work",
                             owner)
-                        script = _tmux_batch_script(plans, self.tm["session"], now,
-                                                    owner)
+                        script = _tmux_batch_script(
+                            plans, self.tm["session"], now, owner,
+                            _tmux_dash_expr(self.s, self.tm, owner))
                         out = await _tmux_control_locked(self.page, self.s,
                                                          self.tm, script)
                         body = out["body"]
@@ -8352,9 +8797,9 @@ async def _tmux_poll_panes(p: Page, s: dict, tm: dict,
             return _tmux_parse_hint(out["body"], {w.pane for w in waiters})
         done: set[str] = set()
         # 一条脚本太长会把控制 pane 的 start 标记顶出可见区；按 2×2 的 pane 数分批。
-        for i in range(0, len(waiters), TMUX_MAX_PANES):
+        for i in range(0, len(waiters), TMUX_POLL_BATCH):
             out = await _tmux_control_locked(
-                p, s, tm, _tmux_poll_script(waiters[i:i + TMUX_MAX_PANES]),
+                p, s, tm, _tmux_poll_script(waiters[i:i + TMUX_POLL_BATCH]),
                 readonly=True)
             done |= _tmux_parse_poll(out["body"])
         return done
@@ -8751,7 +9196,8 @@ async def _tmux_cleanup(p: Page, s: dict, tm: dict,
         mine = [p for p in panes if p["window"] == w["id"]]
         if any(p.get("owner") != owner for p in mine):
             continue                    # 用户 / 别的客户端的 pane：整窗保留
-        tasks = [p for p in mine if p["state"] != TMUX_CONTROL_STATE]
+        tasks = [p for p in mine
+                 if p["state"] not in (TMUX_CONTROL_STATE, TMUX_DASHBOARD_STATE)]
         if not all(p["state"] == "idle" for p in tasks):
             continue                    # 还有 busy / 用户 pane：保留窗口
         try:
@@ -8760,7 +9206,7 @@ async def _tmux_cleanup(p: Page, s: dict, tm: dict,
             continue
         closed.append(w["id"])
         closed_ids.add(w["id"])
-        killed += [p["id"] for p in mine if p["state"] == "idle"]
+        killed += [p["id"] for p in mine]
     for item in panes:
         if item["state"] != "idle" or item.get("owner") != owner \
                 or item["window"] in closed_ids or item["id"] == anchor:
@@ -8971,7 +9417,8 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     tab this session_tag opened is closed if neither q nor ctrl-c recovers it. On an own
     PowerShell/cmd tab the pager-disabling variables are set once in the tab's own
     environment, so the caller's command line itself stays clean.
-    In tmux mode the command runs in a task pane (up to 4 per window, then a new window),
+    In tmux mode the command runs in a task pane (up to 3 per window behind the dashboard
+    pane, then a new window),
     so several calls can run at once. Completion is the exit-code marker, not a prompt; a
     timeout keeps the pane and reports status=running with its id. Pane-pool orchestration
     uses an out-of-band channel and never reads the terminal screen; only the command
@@ -9215,10 +9662,11 @@ async def tmux_status(session: str | None = None,
                       session_tag: str | None = None) -> str:
     """Show this tab's tmux hosting state: session name, control pane (only present when
     orchestration had to fall back to the screen), and every window / pane with its
-    state (control / idle / busy), foreground command, idle time and last exit code.
-    Work windows hold up to 4 task panes each. Use it to see whether a timed-out task
-    is still running and whether the pane pool converged (no leaked panes). A plain tab
-    reports that it has no tmux state.
+    state (control / dashboard / idle / busy), foreground command, idle time and last
+    exit code. Each work window keeps its first pane as a dashboard and holds up to 3
+    task panes behind it. Use it to see whether a timed-out task is still running and
+    whether the pane pool converged (no leaked panes). A plain tab reports that it has
+    no tmux state.
     `session_tag` is required so another tag's tab cannot be inspected."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_status")
     async with Page() as p:
@@ -9277,6 +9725,8 @@ async def tmux_status(session: str | None = None,
                 f"cmd={x['cmd'] or '?'}", f"copy-mode={copy_mode}"]
         if x["id"] == tm.get("control_pane"):
             bits.append("(control pane)")
+        if x["state"] == TMUX_DASHBOARD_STATE:
+            bits.append("(dashboard)")
         if idle != "-":
             bits.append(f"idle={idle}")
         if x.get("task"):
@@ -9290,10 +9740,11 @@ async def tmux_reclaim(session: str | None = None,
                        session_tag: str | None = None,
                        close_session: bool = False) -> str:
     """Reclaim idle task panes now: kill panes idle longer than TERMIUS_TMUX_IDLE_TTL
-    and surplus idle panes above 4 per window. A secondary work window whose task panes
-    are all idle is closed as a whole; the first work window is never closed. A control
-    window created by the degraded path is independent and is not touched here. Busy
-    panes, panes in copy-mode and panes a human opened are never killed.
+    and surplus idle panes above 3 per window. Dashboard panes are never task panes
+    and are never killed. A secondary work window whose task panes are all idle is
+    closed as a whole; the first work window is never closed. A control window created
+    by the degraded path is independent and is not touched here. Busy panes, panes in
+    copy-mode and panes a human opened are never killed.
     `close_session=true` also kills the tmux session when nothing is running (and no
     foreign pane remains)."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "tmux_reclaim")
@@ -9318,6 +9769,213 @@ async def tmux_reclaim(session: str | None = None,
         text += "; session killed" if rec["session_killed"] else \
             "; session kept (busy or foreign panes remain)"
     return text
+
+
+async def _tmux_dash_write(p: Page, s: dict, tm: dict, dash: dict,
+                           text: str, owner: str) -> tuple[bool, str]:
+    """Write the rendered panel to the dashboard's state file on the tmux host.
+
+    A local tab (not WSL) shares this machine with the server, so the file is written
+    directly and atomically. Everything else is written through the out-of-band
+    channel, which executes on the same host the dashboard loop runs on. No pane is
+    ever typed into here."""
+    expr = dash.get("dash") or _tmux_dash_expr(s, tm, owner)
+    local = (s.get("protocol") or "").strip().lower() == "local" \
+        and not tm.get("wsl")
+    if local:
+        try:
+            path = Path(expr)
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".{uuid.uuid4().hex[:8]}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(text)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            os.replace(tmp, path)
+            return True, ""
+        except OSError as e:
+            return False, f"无法写入本机状态文件：{e}"
+    kind, why = await _tmux_oob_ready(p, s, tm)
+    if not kind:
+        return False, "带外通道不可用" + (f"（{why[:120]}）" if why else "")
+    script = (f"{_tmux_dash_assign(expr)}; umask 077; "
+              "tmp=$(mktemp \"${kcdash}.XXXXXX\" 2>/dev/null) || tmp=\"$kcdash.$$\"; "
+              f"printf '%s' {shlex.quote(text)} > \"$tmp\" "
+              "&& mv -f \"$tmp\" \"$kcdash\" || rm -f \"$tmp\"")
+    try:
+        out = await _tmux_oob_run(p, s, tm, script, TMUX_SHELL_TIMEOUT)
+    except (TmuxOobUnavailable, TmuxOobUnknown) as e:
+        return False, str(e)
+    if out.get("rc") not in (0, None):
+        return False, "写入远程状态文件失败"
+    return True, ""
+
+
+async def _tmux_focus_dashboard(p: Page, s: dict, tm: dict, pane: str,
+                                window: str, panes: list[dict]) -> tuple[bool, str]:
+    """Move the client's focus to the dashboard when the safety rules allow it.
+
+    One out-of-band round trip lists every client attached to this session together
+    with its last-input timestamp and active pane. `_dashboard_focus_blocker` makes
+    the decision; only when it returns None is select-window/select-pane sent."""
+    kind, why = await _tmux_oob_ready(p, s, tm)
+    if not kind:
+        return False, "带外通道不可用" + (f"（{why[:120]}）" if why else "")
+    q = shlex.quote(tm["session"])
+    script = ("now=$(date +%s 2>/dev/null); "
+              "tmux list-clients -t " + q
+              + " -F '#{client_name}|#{client_activity}' "
+              "| while IFS='|' read -r n a; do "
+              "p=$(tmux display-message -c \"$n\" -p '#{pane_id}' 2>/dev/null); "
+              "printf 'KCCLIENT|%s|%s|%s|%s\\n' \"$n\" \"$a\" \"$now\" \"$p\"; done")
+    try:
+        out = await _tmux_oob_run(p, s, tm, script, TMUX_SHELL_TIMEOUT)
+    except (TmuxOobUnavailable, TmuxOobUnknown) as e:
+        return False, str(e)
+    if out.get("rc") not in (0, None):
+        return False, "tmux list-clients 失败"
+    clients = []
+    remote_now = None
+    for line in out.get("body") or []:
+        text = ANSI.sub("", line).strip()
+        if not text.startswith("KCCLIENT|"):
+            continue
+        parts = text.split("|", 4)
+        if len(parts) < 5:
+            continue
+        clients.append({"name": parts[1], "activity": parts[2], "pane": parts[4]})
+        try:
+            remote_now = float(parts[3])
+        except (TypeError, ValueError):
+            pass
+    blocker = _dashboard_focus_blocker(clients, panes,
+                                       remote_now if remote_now else time.time())
+    if blocker:
+        return False, blocker
+    if all(c.get("pane") == pane for c in clients):
+        return False, "焦点已在 dashboard"
+    try:
+        out = await _tmux_oob_run(
+            p, s, tm,
+            f"tmux select-window -t {shlex.quote(window)} && "
+            f"tmux select-pane -t {shlex.quote(pane)}", TMUX_SHELL_TIMEOUT)
+    except (TmuxOobUnavailable, TmuxOobUnknown) as e:
+        return False, str(e)
+    if out.get("rc") not in (0, None):
+        return False, "tmux select-pane 失败"
+    return True, ""
+
+
+async def _tmux_work_window_ensure(p: Page, s: dict, tm: dict,
+                                   owner: str) -> tuple[list[dict], list[dict]]:
+    """Return the live snapshot, creating this identity's first work window (with its
+    dashboard) when there is none yet. A shared-tab joiner has no work window until
+    its first command; `progress` must still be able to install a panel before that."""
+    windows, panes = await _tmux_live(p, s, tm)
+    if _tmux_work_windows(windows, owner):
+        return windows, panes
+    q = shlex.quote(tm["session"])
+    base = tm.get("work_base") or tm.get("work_name") \
+        or _tmux_work_name(tm.get("tag"), bool(tm.get("temp")))
+    name = _tmux_next_work_name(windows, base)
+    dash_expr = _tmux_dash_expr(s, tm, owner)
+    now = int(time.time())
+    out = await _tmux_control(
+        p, s, tm,
+        f"wp=$(tmux new-window -d -t {q}: -n {shlex.quote(name)} "
+        "-P -F '#{window_id}|#{pane_id}'); "
+        "w=${wp%%|*}; d=${wp#*|}; "
+        "if [ -n \"$w\" ] && [ -n \"$d\" ]; then "
+        "tmux set-option -w -t \"$w\" automatic-rename off; "
+        f"tmux set-option -w -t \"$w\" @agent_window {TMUX_WORK_KIND}; "
+        f"tmux set-option -w -t \"$w\" @agent_owner {shlex.quote(owner)}; "
+        + _tmux_dash_start('"$d"', dash_expr, owner, now)
+        + "; printf 'KCWIN=%s KCPANE=%s\\n' \"$w\" \"$d\"; fi")
+    if not any(ln.startswith("KCWIN=") for ln in out["body"]):
+        return windows, panes
+    tm["work_name"] = name
+    _tmux_write_state(s, tm)
+    return await _tmux_live(p, s, tm)
+
+
+@mcp.tool(annotations=PANEL)
+async def progress(title: str, steps: list[dict] | None = None,
+                   note: str | None = None, session: str | None = None,
+                   session_tag: str | None = None, focus: bool = True) -> str:
+    """Update the work window's dashboard panel (the first pane of this client's work
+    window) with a title, a step list and one optional recent note.
+
+    Call it when work starts, after every completed step, and whenever an important
+    result arrives (a test summary, a failing command, a decision). Do not batch the
+    whole task into one final update: the panel exists so the human watching the
+    Termius tab can see what the agent is doing while it runs.
+
+    `steps` is a list of objects: `{"text": "...", "status": "done|doing|todo",
+    "note": "..."}` (a plain string is accepted as a todo step; `note` is optional).
+    `note` is one short recent-information line, e.g. `699 passed / 7 failed`.
+    `session_tag` is required and selects the tab/window. The panel is rendered
+    server-side with East-Asian display widths and wrapped to the dashboard pane, so
+    Chinese text and narrow terminals stay aligned.
+
+    The state file is rewritten in place; nothing is typed into any pane, so running
+    tasks are never disturbed. After the update the server tries to move the client's
+    focus to the dashboard, but only while every attached client is on an agent-owned
+    pane (not the user's own pane) and none of them typed in the last ~3 seconds;
+    otherwise the file is refreshed and the focus is left alone. The result says
+    which pane was updated and whether the focus moved, with the reason when it did
+    not. `focus=false` skips the focus attempt entirely.
+
+    In a tab without tmux (plain mode, or TERMIUS_TMUX=off) there is no dashboard and
+    the call reports that; it is a no-op, never an error."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "progress")
+    clean_title = _progress_text(title, 300)
+    if not clean_title:
+        raise ValueError("progress 的 title 不能为空")
+    parsed = _progress_steps(steps)
+    async with _tag_lock(tag):
+        async with Page() as p:
+            s = await _resolve(p, session, tag=tag)
+            tm = _read_tmux(s["id"], tag)
+            if tm is None:
+                return f"[{s['name']}] plain 模式：没有 tmux dashboard 可更新。"
+            if not _tmux_enabled():
+                return f"[{s['name']}] TERMIUS_TMUX=off：没有 tmux dashboard 可更新。"
+            owner = tm.get("owner") or _tmux_owner(tm.get("tag"),
+                                                   bool(tm.get("temp")))
+            try:
+                tm = await _tmux_ensure_attached(p, s, tm)
+                windows, panes = await _tmux_work_window_ensure(p, s, tm, owner)
+            except Exception as e:
+                return (f"[{s['name']}] 面板未更新：{e}。"
+                        "进度面板不是任务的一部分，任务可继续。")
+            primary = _tmux_primary_work(tm, windows, owner)
+            dash = next((x for x in panes
+                         if x["window"] == primary
+                         and x["state"] == TMUX_DASHBOARD_STATE
+                         and x.get("owner") in ("", owner)), None)
+            if dash is None:
+                return (f"[{s['name']}] dashboard pane 不可用：工作窗口里没有可用的"
+                        " dashboard（创建可能失败）。任务不受影响。")
+            width = max(1, int(dash.get("width") or 80) - 1)
+            text = _dashboard_render(clean_title, parsed, note, width=width,
+                                     who=owner)
+            wrote, why = await _tmux_dash_write(p, s, tm, dash, text, owner)
+            if not wrote:
+                return f"[{s['name']}] 面板未更新：{why}。任务不受影响。"
+            focus_note = "焦点未切换（未请求）"
+            if focus:
+                switched, reason = await _tmux_focus_dashboard(
+                    p, s, tm, dash["id"], dash["window"], panes)
+                focus_note = ("焦点已切到 dashboard" if switched else
+                              "焦点未切换（" + (reason or "条件不满足") + "）")
+    window = next((w for w in windows if w["id"] == dash["window"]), None)
+    where = f"{dash['window']} {window['name']}" if window else dash["window"]
+    return (f"[{s['name']}] 面板已更新：pane {dash['id']}（窗口 {where}）；"
+            f"{focus_note}。")
 
 
 @mcp.tool(annotations=EXEC)

@@ -323,7 +323,7 @@ def test_without_the_pane_marker_the_cursor_rectangle_decides():
     assert server._tmux_on_control(screen(marker=False, row=5, col=10), tm) is False
 
 
-# ---- pane 规划：顺序、每窗 4 个任务 pane、满窗开新工作窗 ---------------------
+# ---- pane 规划：顺序、每窗 3 个任务 pane、满窗开新工作窗 ---------------------
 
 def win(wid, index, name, kind=server.TMUX_WORK_KIND, owner=OWNER):
     return {"id": wid, "index": str(index), "name": name, "kind": kind,
@@ -498,7 +498,7 @@ def test_the_third_task_splits_the_left_pane_down():
 
 
 def test_the_four_pane_limit_opens_a_new_work_window_for_the_next_task():
-    """# 新契约 D1/D2: 每窗 4 个任务 pane；满窗后开 dsh-<tag>-2。"""
+    """# 新契约 D1/D2: 每窗 3 个任务 pane（第 1 格是 dashboard）；满窗后开 dsh-<tag>-2。"""
     panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
         pane("@0", f"%{i}", left=(i - 1) % 2 * 41, top=(i - 1) // 2 * 21)
         for i in range(1, 4)]
@@ -563,7 +563,7 @@ def test_a_control_pane_is_never_reclaimed_even_with_an_ancient_since():
 
 
 def test_reclaim_removes_the_surplus_idle_panes_above_four_per_window():
-    """# 新契约 D5: 每窗上限 4 个任务 pane，多出的空闲 pane 从最旧的开始回收。"""
+    """# 新契约 D5: 每窗上限 3 个任务 pane，多出的空闲 pane 从最旧的开始回收。"""
     panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
         pane("@0", f"%{i}", state="idle", since=i) for i in range(1, 7)]
     plan = server._tmux_reclaim_plan([WORK], panes, now=1000, ttl=10 ** 9,
@@ -1318,8 +1318,8 @@ def test_configure_adopts_an_existing_dedicated_control_window(monkeypatch):
     assert tm["control_rect"] == [0, 0, 80, 40]
 
 
-def test_a_batch_new_window_uses_pane_zero_as_the_task_pane():
-    """# 新契约: 新窗口第 0 格就是任务 pane，不需要先标控制 pane 再 split。"""
+def test_a_batch_new_window_creates_the_dashboard_and_splits_the_task_beside_it():
+    """新窗口第 0 格是 dashboard；任务 pane 从它右边 split 出来。"""
     class Req:
         def __init__(self, send):
             self.send = send
@@ -1332,13 +1332,16 @@ def test_a_batch_new_window_uses_pane_zero_as_the_task_pane():
     assert plans[0]["new_name"] == "dsh-unit-2"
     assert plans[0]["new_window"] == "@batch0"
     assert plans[0]["pane"] == "%batch0"
+    # 新窗口在快照里是 dashboard + 一个 busy 任务：第二个请求拆右侧任务 pane。
     assert plans[1]["plan"] == {"action": "split", "window": "@batch0",
-                                "target": "%batch0", "dir": "-h"}
+                                "target": "%batch0", "dir": "-v"}
     script = server._tmux_batch_script(plans, "agent", 100, OWNER)
     assert "@agent_state control" not in script
     assert 'split-window -d -h -t "$c0"' not in script
     assert "new-window -d" in script
     assert "new-window -d -t agent: -n" in script
+    assert 'split-window -h -d -t "$d0"' in script
+    assert "@agent_state dashboard" in script
     assert 'tmux set-option -p -t "$p0" @agent_state busy' in script
     assert f'@agent_owner {OWNER}' in script
     # 焦点跟随：判定当前 pane 归属后，只在 agent 自己的 pane 上才 select 新格。
@@ -1932,10 +1935,14 @@ def test_live_demotes_a_legacy_control_pane_that_lives_in_a_work_window(
     tm = tmux_state()
     _windows, panes = run(server._tmux_live_locked(
         None, {"id": TAB}, tm))
-    assert panes[0]["state"] == "idle" and panes[0]["owner"] == OWNER
+    # 旧 control 先迁移成 idle，随后这个窗口唯一的空闲 pane 被提升为 dashboard。
+    assert panes[0]["state"] == server.TMUX_DASHBOARD_STATE
+    assert panes[0]["owner"] == OWNER
     migration = [x for x in scripts if "@agent_state idle" in x]
     assert migration and "@agent_since" in migration[0]
     assert f"@agent_owner {OWNER}" in migration[0]
+    assert any("@agent_state dashboard" in x and "@agent_dash" in x
+               for x in scripts)
     assert "control_pane" not in tm
 
 

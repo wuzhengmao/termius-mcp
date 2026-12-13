@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.3 - 2026-12-13
+
+### Added
+- **Dashboard pane in every work window.** The first pane of `<prefix>-<session_tag>` is
+  now kept as a dashboard: it is marked `@agent_state=dashboard` (plus the usual
+  `@agent_owner`, `@agent_dash`) and runs a one-second `clear + cat` loop that renders a
+  per-tab/per-identity state file. The task pool always skips it, so one work window now
+  holds a dashboard plus at most three task panes; the fourth concurrent task opens the
+  next work window exactly as before. The dashboard is created when a work window is
+  first built, rebuilt by the next live snapshot if a human kills it, and recognised
+  again after a Termius reconnect (a new tab id changes the state-file name, so the loop
+  is restarted against the new file).
+- **`progress(title, steps, note, session, session_tag, focus=true)`.** Agents (DSH and
+  Claude Code) use it to keep the dashboard current: a one-line task title, a list of
+  `{text, status: done|doing|todo, note}` steps, and one optional recent note such as
+  `699 passed / 7 failed`. The server renders the panel (step number + ✅/▶/⬜ + note +
+  recent info + update time), wraps it to the dashboard pane's width using East-Asian
+  display widths rather than `len()`, and writes the state file atomically. A progress
+  update never types into a pane, so running tasks are not disturbed.
+- **Focus policy for the dashboard.** After an update the server may move the client's
+  focus to the dashboard only while every attached tmux client is on a pane that carries
+  `@agent_owner` (a pane without it belongs to the user) and none of them has had keyboard
+  input in the last ~3 seconds, read from tmux's own `client_activity`. Otherwise the file
+  is refreshed and the focus is left alone; the tool result says which condition blocked
+  it. Copy-mode is refused too. All clients attached to the shared session are checked
+  because `select-pane` moves the session's active pane for all of them.
+- New tests cover dashboard exclusion from allocation, the 3-task-slot limit, Chinese
+  display-width alignment and narrow-pane wrapping, both focus no-switch conditions, and
+  a real-tmux kill-and-rebuild cycle.
+
+### Changed
+- `tmux_status` labels a dashboard pane and the tool descriptions now say "1 dashboard +
+  3 task panes" instead of "4 task panes". `tmux_reclaim` never counts or kills a
+  dashboard.
+
 ## 0.5.2 - 2026-12-13
 
 ### Added
