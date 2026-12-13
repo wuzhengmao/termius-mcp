@@ -26,6 +26,7 @@ import base64
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -46,7 +47,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.6"
+__version__ = "0.5.9"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -2525,9 +2526,87 @@ async def open_local_tab(new_tab: bool = False,
     return head + _convergence_note(adopted, closed, kept) + _tmux_note(tmux_info)
 
 
+# ---------- dashboard updates from host-driven calls -------------------------
+# run_on_host / run_script drive a remote host, but the panel explaining *what is
+# happening* on that host lives in that host's tab. These helpers write it only through
+# the out-of-band channel: the screen path types into a pane and can create kcctl-*
+# windows, which housekeeping must never do. Every failure is a returned note, never
+# an exception, and a dashboard write can never change a command's result.
+_DASH_SECRET_KV = re.compile(
+    r"(?i)\b(password|passwd|token|secret|apikey|api[_-]?key|key)(\s*[=:]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|\S+)")
+_DASH_SECRET_FLAG = re.compile(
+    r"(?i)(--?(?:password|passwd|token|secret|apikey|api-key|key)\s+)(\S+)")
+
+
+def _dash_command_summary(command: str, limit: int = 80) -> str:
+    """One redacted line for the panel: whitespace collapsed, secret values masked,
+    then truncated to `limit` characters."""
+    text = " ".join((command or "").split())
+    text = _DASH_SECRET_KV.sub(lambda m: f"{m.group(1)}{m.group(2)}***", text)
+    text = _DASH_SECRET_FLAG.sub(lambda m: f"{m.group(1)}***", text)
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+async def _dash_action_for_tab(p: Page, s: dict, tag: str | None, *,
+                               goal: str | None = None, stage: str | None = None,
+                               note: str | None = None,
+                               create: bool = False) -> str:
+    """Update one host's dashboard. Returns "" on success or one explanatory line.
+
+    `create=True` (a goal/stage was passed) may create the work window + dashboard when
+    the tab is in tmux mode but has none. Without it, a missing dashboard is left
+    alone. An unavailable out-of-band channel always skips — this path never falls back
+    to the screen channel. Never raises and never influences the command's result."""
+    name = s.get("name") or s["id"][:8]
+    tm = _read_tmux(s["id"], tag)
+    if tm is None:
+        return (f"[{name}] 面板：该 tab 是 plain 模式，没有 dashboard 可更新"
+                if (goal or stage) else "")
+    kind, why = None, ""
+    with contextlib.suppress(Exception):
+        kind, why = await _tmux_oob_ready(p, s, tm)
+    if not kind:
+        return (f"[{name}] 面板：带外通道不可用，已跳过 dashboard 更新"
+                + (f"（{why[:100]}）" if why else ""))
+    try:
+        owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
+        if create:
+            windows, panes = await _tmux_work_window_ensure(p, s, tm, owner)
+        else:
+            windows, panes = await _tmux_live(p, s, tm)
+        primary = _tmux_primary_work(tm, windows, owner)
+        dash = next((x for x in panes
+                     if x["window"] == primary
+                     and (x["state"] == TMUX_DASHBOARD_STATE
+                          or (x["state"] == TMUX_CONTROL_STATE
+                              and (x.get("dash") or x.get("borrowed") == "1")))
+                     and x.get("owner") in ("", owner)), None)
+        if dash is None:
+            return f"[{name}] 面板：没有可用的 dashboard pane" if create else ""
+        window = next((w for w in windows if w["id"] == dash["window"]), None)
+        width = max(1, int(dash.get("width") or 80) - 1)
+        height = int(dash.get("height") or 24)
+        text = _dashboard_render(
+            goal, [], None, width=width, height=height, who=owner,
+            stage=stage or ("正在执行远程命令" if goal else None),
+            activity=[note] if note else None)
+        wrote, err = await _tmux_dash_write(
+            p, s, tm, dash, text, owner, window["name"] if window else None)
+        if not wrote:
+            return f"[{name}] 面板未更新：{err}"
+        if _tmux_dash_handed_back(dash):
+            with contextlib.suppress(Exception):
+                await _tmux_dash_resume(p, s, tm, dash, int(time.time()))
+        return ""
+    except Exception as e:
+        return f"[{name}] 面板未更新：{e}"
+
+
 async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                         claimed: dict, opened: list[dict] | None = None,
-                        tag: str | None = None) -> tuple[dict, dict]:
+                        tag: str | None = None, goal: str | None = None,
+                        stage: str | None = None) -> tuple[dict, dict, str]:
     r = await _connect_tab(name, probe=False, ready=True,
                            wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag,
                            tmux=True)
@@ -2549,6 +2628,11 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
         opened.append(s)
     async with Page() as p:
         live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
+        # 面板先行：goal/stage 明确要求时连 dashboard 一起建；否则只更新已有面板。
+        # 失败只留一行 note，绝不影响下面的命令。
+        dash_note = await _dash_action_for_tab(
+            p, live, tag, goal=goal, stage=stage,
+            note=_dash_command_summary(command), create=bool(goal or stage))
         if _read_tmux(live["id"], tag):
             # tmux 模式：锁只在控制 pane 键入命令的那一小段持有，任务 pane 之间可并行。
             _require_claim(live, tag)
@@ -2559,7 +2643,7 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                 _require_claim(live, tag)
                 out = await _exec(p, live, command, timeout, sudo=sudo)
                 _touch_claim(live, tag)
-    return out, s
+    return out, s, dash_note
 
 
 async def _live_temp_tab(p: Page, s: dict) -> dict:
@@ -2618,6 +2702,7 @@ def _host_names(hosts: list[str] | str) -> list[str]:
 async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
                       sudo: bool = False, repeat: int = 1, interval: int = 0,
                       keep: bool = False, close_after: bool = False,
+                      goal: str | None = None, stage: str | None = None,
                       session_tag: str | None = None) -> str:
     """Run ONE command on one or SEVERAL saved hosts in a SINGLE call: it connects (or
     reuses a tab), claims, runs and releases by itself, so no connect_host /
@@ -2637,7 +2722,14 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     `close_after=true` closes the tagged tab(s) THIS call newly opened after every round;
     a tab that was reused is never closed, and a tab that never connected is left open
     for diagnosis. When the tab is in tmux mode the command runs in a task pane, so a
-    timed-out host keeps its pane and is reported as still running."""
+    timed-out host keeps its pane and is reported as still running.
+    `goal` / `stage` (same meaning as in progress) also update **every** host's own
+    dashboard before the command runs; when the host is in tmux mode but has no
+    dashboard yet, one is created. Without them only a dashboard that already exists is
+    refreshed with a redacted 80-character summary of the command as its latest action
+    (never creating one). These updates only ever use the out-of-band channel: without
+    it they are skipped and one line says so. A dashboard failure never changes the
+    command's output or exit status."""
     names = _host_names(hosts)
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
@@ -2645,15 +2737,22 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     repeat = max(1, min(int(repeat), 10))
     interval = max(0, min(int(interval), 300))
     cap = max(20, MAX_LINES // (len(names) * repeat))
+    goal = _progress_text(goal, 300) or None
+    stage = _progress_text(stage, 300) or None
     tag = _sanitize_session_tag(session_tag)
     if not tag:
         if keep:
             raise RuntimeError("keep=true 需要 session_tag；未传时临时 tab 会在执行后关闭。")
-        return await _run_on_host_temp(names, command, timeout, sudo, repeat, interval, cap)
+        out = await _run_on_host_temp(names, command, timeout, sudo, repeat, interval, cap)
+        if goal or stage:
+            out += ("\n(未传 session_tag：临时 tab 没有持久 dashboard，"
+                    "已跳过 goal/stage 面板更新)")
+        return out
 
     async with _tag_lock(tag):
         return await _run_on_host_tagged(names, command, timeout, sudo, repeat, interval,
-                                         keep, close_after, cap, tag)
+                                         keep, close_after, cap, tag,
+                                         goal=goal, stage=stage)
 
 
 async def _run_on_host_temp(names: list[str], command: str, timeout: int, sudo: bool,
@@ -2695,7 +2794,8 @@ async def _run_on_host_temp(names: list[str], command: str, timeout: int, sudo: 
 
 async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo: bool,
                               repeat: int, interval: int, keep: bool, close_after: bool,
-                              cap: int, tag: str) -> str:
+                              cap: int, tag: str, goal: str | None = None,
+                              stage: str | None = None) -> str:
     blocks, ok, failed, claimed = [], 0, 0, {}
     opened_tabs: list[dict] = []
     # A host that refused sudo is not asked again in a later round or a repeated name:
@@ -2713,8 +2813,9 @@ async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo
                     blocks.append(f"=== {label} SKIPPED: {sudo_dead[key]}")
                     continue
                 try:
-                    out, s = await _run_one_host(name, command, timeout, sudo, claimed,
-                                                 opened_tabs, tag)
+                    out, s, dash_note = await _run_one_host(
+                        name, command, timeout, sudo, claimed, opened_tabs, tag,
+                        goal=goal, stage=stage)
                 except SudoRefused as e:
                     failed += 1
                     blocks.append(f"=== {label} FAILED: {e}")
@@ -2727,7 +2828,8 @@ async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo
                     continue
                 ok += 1
                 blocks.append(f"=== {label} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
-                              + (_cap(out["body"], cap) if out["body"] else "(no output)"))
+                              + (_cap(out["body"], cap) if out["body"] else "(no output)")
+                              + (f"\n{dash_note}" if dash_note else ""))
     finally:
         if not keep:
             for tid in claimed:
@@ -3463,6 +3565,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                      host: str | None = None, session: str | None = None,
                      args: str = "", interpreter: str | None = None, timeout: int = 120,
                      sudo: bool = False, keep: bool = False,
+                     goal: str | None = None, stage: str | None = None,
                      session_tag: str | None = None) -> str:
     """Run a MULTI-LINE script and get its output and `exit=N` back.
 
@@ -3488,11 +3591,18 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     and closed immediately after the script finishes or fails. `session=` and `keep=true`
     need a tag because an untagged call may not keep or close a tab it did not create.
     In tmux mode the script is uploaded to a temporary file and run in a task pane (never
-    pasted through send-keys as a multi-line string)."""
+    pasted through send-keys as a multi-line string).
+    `goal` / `stage` (same meaning as in progress) also update this host's dashboard,
+    creating one when the tab is in tmux mode but has none; without them an existing
+    dashboard gets the script's first line as its latest action. Dashboard updates only
+    use the out-of-band channel (otherwise they are skipped with one note) and never
+    change the script's output or exit status."""
     if (script is None) == (local_path is None):
         raise ValueError("pass exactly one of script= or local_path=")
     _one_line(args, "args")
     _one_line(interpreter, "interpreter")
+    goal = _progress_text(goal, 300) or None
+    stage = _progress_text(stage, 300) or None
     tag = _sanitize_session_tag(session_tag)
     if not tag:
         if session is not None:
@@ -3516,10 +3626,22 @@ async def run_script(script: str | None = None, local_path: str | None = None,
         if not words:
             raise ValueError("interpreter is empty")
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
+    dash_note = ""
     async with _tag_lock(tag):
         async with _target(host, session, timeout, keep, tag=tag, temp=not tag,
                            create_local=True, ready=True, tmux=True) as (p, s):
             tm = _read_tmux(s["id"], tag)
+            dash_note = ""
+            if tm is not None and tag is not None:
+                first = (text.strip().splitlines() or [""])[0]
+                dash_note = await _dash_action_for_tab(
+                    p, s, tag, goal=goal, stage=stage,
+                    note=_dash_command_summary(
+                        first + (f" {args}" if args else "")),
+                    create=bool(goal or stage))
+            elif goal or stage:
+                dash_note = (f"[{s['name']}] 面板：临时 tab（无 session_tag），"
+                             "已跳过 dashboard 更新")
             if tm:
                 # tmux 模式：上传成临时文件再执行，绝不用 send-keys 拼多行脚本。
                 out = await _tmux_run_script(p, s, tm, text, args, interpreter,
@@ -3563,7 +3685,8 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                                      f"PowerShell scripts on a local PowerShell tab; this tab is "
                                      f"{_shell_name(shell)}")
     note = _temp_note(s, not tag)
-    return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
+    return (_fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
+            + (f"\n{dash_note}" if dash_note else ""))
 
 
 @mcp.tool(annotations=READ)
@@ -5128,9 +5251,11 @@ TMUX_DASHBOARD_STATE = "dashboard"
 # dashboard 渲染循环的版本。v4 起只在状态文件变化时重绘，v5 起用亚秒轮询，v6 起
 # 解析器能正确读到 @agent_dash_paused，v7 起复活时回填版本/暂停/时间标记，v8 起
 # paused 只在 shell 前台时才可信（活循环的 paused 可能是过期脏标记），v9 起面板有
-# 预备期形态（阶段/动作流水）并在 attach 时就创建；旧循环靠版本戳在下次 live 快照
-# 时被重启。
-TMUX_DASH_VER = "9"
+# 预备期形态（阶段/动作流水）并在 attach 时就创建；v10 起闲置超过
+# TERMIUS_TMUX_DASH_IDLE 没有 progress 更新就自己退出并交还 shell，且认识
+# stop_dashboards 写的 @@STOP@@；v11 起状态文件按 owner+工作窗口命名（与 tab id
+# 无关），并带 `-v2-` 格式标记。旧循环靠版本戳在下次 live 快照时被重启。
+TMUX_DASH_VER = "11"
 # _tmux_dash_resume 的返回值：循环还活着但版本落后。调用方必须走 live 修复路径
 # （_tmux_dash_repairs → _tmux_dash_start(restart=True)）先 C-c 再重发，不能往一个
 # 正在跑的循环里再键一整套循环。
@@ -5168,6 +5293,10 @@ TMUX_TYPE_GAP = float(os.environ.get("TERMIUS_TMUX_TYPE_GAP", "0.02"))
 TMUX_CLEAR_INPUT = "\x15\x0b"
 # 控制命令的结束标记会先于提示符重绘出现；等一瞬间提示符，不算放松安全判据。
 TMUX_PROMPT_WAIT = 0.5
+# 初始化命令（probe / configure / pick-session）之间只隔一次读屏：上一条命令的结束
+# 标记同样会先于提示符重绘出现，紧接着的读屏可能落在重绘中间态。最多等这么久再判
+# 失败；判据本身一点不放松（只有提示符 + SETTLE 后画面稳定才允许键入）。
+TMUX_READY_WAIT = 1.0
 # 空闲 pane 保留多久再回收；默认 10 分钟。
 TMUX_IDLE_TTL = float(os.environ.get("TERMIUS_TMUX_IDLE_TTL", "600"))
 TMUX_RECLAIM_EVERY = 30.0
@@ -5203,6 +5332,39 @@ def _tmux_early_dashboard() -> bool:
     creates them on demand."""
     return os.environ.get("TERMIUS_TMUX_EARLY_DASH", "1").strip().lower() not in (
         "off", "0", "no", "false", "disable", "disabled")
+
+
+def _tmux_dash_idle_seconds() -> float | None:
+    """How long a dashboard may go without a `progress` update before its own render
+    loop stops and hands the pane back to the shell. Default 30 minutes.
+
+    TERMIUS_TMUX_DASH_IDLE is in seconds; `m` / `h` suffixes are accepted for
+    convenience. 0/off/no/false/disable/disabled turns the self-stop off (same
+    spellings as TERMIUS_TMUX). An unparsable value keeps the default rather than
+    silently disabling the safety net."""
+    raw = os.environ.get("TERMIUS_TMUX_DASH_IDLE", "1800").strip().lower()
+    if raw == "":
+        raw = "1800"
+    if raw in ("off", "0", "no", "false", "disable", "disabled"):
+        return None
+    mult = 1.0
+    if raw.endswith("m"):
+        mult, raw = 60.0, raw[:-1]
+    elif raw.endswith("h"):
+        mult, raw = 3600.0, raw[:-1]
+    try:
+        value = float(raw) * mult
+    except ValueError:
+        value = 1800.0
+    return value if value > 0 else None
+
+
+def _tmux_dash_idle_text(seconds: float) -> str:
+    """`30 分钟` / `45 秒` — used verbatim in the loop's stop notice."""
+    mins = seconds / 60.0
+    if seconds >= 60 and abs(mins - round(mins)) < 1e-9:
+        return f"{int(round(mins))} 分钟"
+    return f"{seconds:g} 秒"
 
 
 # ---------- out-of-band tmux channel -----------------------------------------
@@ -5360,16 +5522,75 @@ def _tmux_oob_mark(s: dict, tm: dict, ok: bool, err: str = "",
             _write_tmux(s["id"], tm)
 
 
+# Windows 进程的 PATH 里没有 WSL 的 tmux：Local Terminal 的 shell 本身就是 WSL bash
+# 时，探测脚本（在 tab 里跑）看到的是 Linux + tmux，而执行端（本进程）看到的
+# `shutil.which("tmux")` 是 None。两边都没错，但带外通道永远建不起来。这里在
+# Windows 侧做一次能力探测：wsl.exe 里真的有 tmux 才把命令交给它。结果缓存，避免
+# 每次都付子进程开销；成功缓存久一点，失败短一点（用户可能刚在 WSL 里装好 tmux）。
+WSL_TMUX_CACHE_OK = 600.0
+WSL_TMUX_CACHE_FAIL = 30.0
+_WSL_TMUX: dict[str, float | bool | None] = {"at": 0.0, "ok": None}
+
+
+def _wsl_tmux_available() -> bool:
+    """Windows 侧的 `wsl.exe` 里有没有可用的 tmux？绝不抛异常。
+
+    一次很短的子进程探测，答案缓存。wsl.exe 不存在、超时或命令失败都只返回
+    False，让调用方干净地退回 plain / 降级路径，不炸掉连接。"""
+    now = time.time()
+    ok = _WSL_TMUX["ok"]
+    if ok is not None:
+        ttl = WSL_TMUX_CACHE_OK if ok else WSL_TMUX_CACHE_FAIL
+        if now - float(_WSL_TMUX["at"] or 0.0) < ttl:
+            return bool(ok)
+    try:
+        r = subprocess.run(
+            ["wsl.exe", "-e", "sh", "-c", "command -v tmux >/dev/null 2>&1"],
+            capture_output=True, timeout=5)
+        ok = r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    _WSL_TMUX.update(at=now, ok=ok)
+    return bool(ok)
+
+
+def _tmux_host_wsl(s: dict, shell: dict, info: dict) -> bool:
+    """这台 tab 的 tmux 主机是不是 WSL，即使探测脚本说它是"原生 Linux"。
+
+    探测在 tab 里跑：Windows 上 shell 本身就是 WSL bash 的 Local Terminal 会报
+    Linux + 有 tmux，于是 info["wsl"] 为假；而 MCP server 是 Windows 进程，PATH
+    里没有 tmux。执行端的能力探测能纠正这一点。只有 local tab 能走这个兜底：SSH
+    tab 的 tmux 在远端主机上，用 wsl.exe 会跑到错误的机器。"""
+    if info.get("wsl"):
+        return True
+    if sys.platform != "win32":
+        return False
+    if (s.get("protocol") or "").strip().lower() != "local":
+        return False
+    kind = shell.get("kind") or "posix"
+    if kind in ("powershell", "cmd"):
+        return True                     # 这两种 shell 的 tmux 只可能在 WSL 里
+    if shutil.which("tmux") is not None:
+        return False                    # 本进程自己就能跑原生 tmux
+    return _wsl_tmux_available()
+
+
 def _tmux_oob_argv(tm: dict, script: str) -> list[str] | None:
     if tm.get("wsl") or (sys.platform == "win32"
                          and (tm.get("shell_kind") or "") in ("powershell", "cmd")):
         return ["wsl.exe", "-e", "sh", "-c", script]
-    if shutil.which("tmux") is None:
-        return None
-    sh = shutil.which("sh") or ("/bin/sh" if Path("/bin/sh").exists() else None)
-    if sh is None:
-        return None
-    return [sh, "-c", script]
+    if shutil.which("tmux") is not None:
+        sh = shutil.which("sh") or ("/bin/sh" if Path("/bin/sh").exists() else None)
+        if sh is None:
+            return None
+        return [sh, "-c", script]
+    if sys.platform == "win32" and _wsl_tmux_available():
+        # tab 的 shell 是 WSL bash，而本进程在 Windows 上：同一个 tmux 只能经
+        # wsl.exe 到达。把这个判断记到状态里，状态文件路径 / run_script 的落盘
+        # 坐标也会跟着切到 WSL（下一次状态写入会持久化）。
+        tm["wsl"] = True
+        return ["wsl.exe", "-e", "sh", "-c", script]
+    return None
 
 
 async def _tmux_oob_local(tm: dict, script: str, timeout: float) -> dict:
@@ -6219,6 +6440,11 @@ PROGRESS_STATUSES = ("done", "doing", "todo")
 # the human can type in it again, and nothing keeps redrawing. `progress` clears the
 # marker by rewriting the file, and restarts the loop when the pane is back at a prompt.
 DASH_END_MARK = "@@END@@"
+# `stop_dashboards` writes this marker into the state file. The loop treats it like the
+# end marker (prints the panel once without the marker, sets @agent_dash_paused, exits)
+# but says the panel was stopped explicitly instead of "every subtask is done". The next
+# `progress` overwrites the file without it and the loop resumes as usual.
+DASH_STOP_MARK = "@@STOP@@"
 
 
 def _disp_width(text: str) -> int:
@@ -6594,25 +6820,101 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
     return "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
 
 
-def _tmux_dash_key(tab_id: str, owner: str) -> str:
-    return hashlib.sha1(f"{tab_id}\0{owner}".encode("utf-8")).hexdigest()[:12]
+def _tmux_dash_key(owner: str, window: str) -> str:
+    """Stable identity of one owner's dashboard: the owner and the *work window name*.
+
+    The tab id used to be part of this key, so every Termius reconnect (which mints a
+    new tab id) silently reset the panel to the seed and left the old file orphaned.
+    The work window lives in the tmux session and keeps its name across reconnects, so
+    the same owner + the same window always map to the same state file. Secondary work
+    windows (`-2`, `-3`, ...) get their own name and therefore their own file."""
+    return hashlib.sha1(f"{owner}\0{window}".encode("utf-8")).hexdigest()[:12]
 
 
-def _tmux_dash_expr(s: dict, tm: dict, owner: str) -> str:
+def _tmux_dash_expr(s: dict, tm: dict, owner: str, window: str | None = None) -> str:
     """Path of the dashboard state file *on the tmux host*.
 
-    Local (non-WSL) tabs share this machine with the server, so the file sits next to
-    the other per-tab state files. Everything else (SSH, or tmux in WSL) must be
-    written through the out-of-band channel, and `/tmp` is a fixed path both the pane
-    shell and that channel can agree on. Do not use `${TMPDIR}` here: the pane inherits
-    the tmux server's environment while the out-of-band exec gets a fresh one, and the
-    two need not agree."""
-    key = _tmux_dash_key(s.get("id") or "", owner)
+    `window` names the work window this dashboard belongs to; omitted, the primary work
+    window recorded on the state is used. The key never contains the tab id, so a
+    reconnect keeps the same file and the panel content continues.
+
+    Local (non-WSL) tabs share this machine with the server, so the file sits in the state
+    directory under a name derived from owner+window (never the tab id). Everything else
+    (SSH, or tmux in WSL) must be written through the out-of-band channel, and `/tmp` is
+    a fixed path both the pane shell and that channel can agree on. Do not use `${TMPDIR}`
+    here: the pane inherits the tmux server's environment while the out-of-band exec gets
+    a fresh one, and the two need not agree."""
+    if not window:
+        window = (tm.get("work_name") or tm.get("work_base")
+                  or _tmux_work_name(tm.get("tag"), bool(tm.get("temp"))))
+    key = _tmux_dash_key(owner, window)
     slug = _tmux_slug(owner)
     if (s.get("protocol") or "").strip().lower() == "local" and not tm.get("wsl"):
-        safe = re.sub(r"[^A-Za-z0-9_-]", "_", s.get("id") or "tab")
-        return str((LOCK_DIR / f"{safe}.dash-{slug}-{key}").resolve())
-    return f"/tmp/termius-mcp-dash-{slug}-{key}"
+        # The key already identifies owner+window; the tab id must NOT be part of the
+        # name or a reconnect would start a new file again.
+        return str((LOCK_DIR / f"dash-v2-{slug}-{key}").resolve())
+    # `-v2-` marks the window-keyed format. The GC uses it to tell these files from the
+    # old tab-id-keyed ones, which no v11 loop can ever read again.
+    return f"/tmp/termius-mcp-dash-v2-{slug}-{key}"
+
+
+DASH_FILE_PREFIX = "termius-mcp-dash-"
+DASH_GC_AGE_SECONDS = 24 * 3600
+# 老格式（按 tab id 命名，没有 `-v2-`）没有任何 v11 循环会再读：部署后第一次 live
+# 快照就会把所有旧循环重启到新文件。给一小时宽限，避免在重启发生前删掉旧循环正在
+# 读的文件。
+DASH_GC_LEGACY_AGE_SECONDS = 3600
+
+
+def _tmux_dash_gc_script(tmpdir: str = "/tmp") -> str:
+    """POSIX one-liner that removes this user's expired dashboard state files.
+
+    Safety ladder: only regular files, only the `termius-mcp-dash-` prefix, only our
+    own uid, and only when their age passes the format's threshold. Files that carry
+    the current `termius-mcp-dash-v2-` marker live 24 h after their last `progress`;
+    old tab-id-keyed files (no `-v2-`) get one hour — no v11 loop can read them once
+    the deployment's first live snapshot restarts it, and one hour covers that. A live
+    dashboard rewrites its file on every `progress` (atomic replace, so mtime moves),
+    which keeps it out of the window. Entries we cannot stat (another user's root-owned
+    file) make stat print nothing and are skipped silently. `tmpdir` is a parameter so
+    the script can be exercised against a temporary directory."""
+    qdir = shlex.quote(tmpdir.rstrip("/") or "/")
+    return (
+        "kcuid=$(id -u 2>/dev/null); kcnow=$(date +%s 2>/dev/null); "
+        "[ -n \"$kcuid\" ] && [ -n \"$kcnow\" ] || exit 0; "
+        f"for f in {qdir}/{DASH_FILE_PREFIX}*; do "
+        "[ -f \"$f\" ] || continue; "
+        "kcm=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null); "
+        "case \"$kcm\" in ''|*[!0-9]*) continue ;; esac; "
+        "kcu=$(stat -c %u \"$f\" 2>/dev/null || stat -f %u \"$f\" 2>/dev/null); "
+        "case \"$kcu\" in ''|*[!0-9]*) continue ;; esac; "
+        "[ \"$kcu\" = \"$kcuid\" ] || continue; "
+        f"case \"${{f##*/}}\" in {DASH_FILE_PREFIX}v2-*) "
+        f"kcage={DASH_GC_AGE_SECONDS} ;; "
+        f"*) kcage={DASH_GC_LEGACY_AGE_SECONDS} ;; esac; "
+        "[ $((kcnow - kcm)) -ge \"$kcage\" ] || continue; "
+        "rm -f -- \"$f\" 2>/dev/null && printf 'KCGONE|%s\\n' \"$f\"; "
+        "done")
+
+
+async def _tmux_dash_gc(p: Page, s: dict, tm: dict, oob_kind: str | None) -> str:
+    """Best-effort removal of expired dashboard state files on the tmux host.
+
+    Runs only when the out-of-band channel is already known usable: the screen path
+    types into a pane, which a housekeeping task must never do. Returns one short note
+    for the connect result; never raises and never changes the connection outcome."""
+    if not oob_kind:
+        return ""
+    try:
+        out = await _tmux_oob_run(p, s, tm, _tmux_dash_gc_script(),
+                                  TMUX_SHELL_TIMEOUT)
+    except Exception as e:
+        return f"dashboard 状态文件清理跳过：{str(e)[:120]}"
+    if out.get("rc") not in (0, None):
+        return "dashboard 状态文件清理跳过：命令失败"
+    gone = [ln.split("|", 1)[1].strip() for ln in out.get("body") or []
+            if ln.strip().startswith("KCGONE|")]
+    return f"已清理 {len(gone)} 个过期 dashboard 状态文件" if gone else ""
 
 
 def _tmux_dash_assign(expr: str) -> str:
@@ -6641,36 +6943,90 @@ def _tmux_dash_loop(expr: str) -> str:
     `\\033[3J` drops the pane's scrollback on every repaint, so the human can never
     wheel up into a pile of stale panels — only the current frame exists.
 
-    When the file carries DASH_END_MARK (every subtask done) the loop prints the panel
-    once more without that line and *exits*, handing the pane back to the shell: no
-    more redrawing, and the human can type commands in it again.
+    The loop stops for any of three reasons, and each prints its own notice:
+      - DASH_END_MARK: every subtask is done;
+      - DASH_STOP_MARK: `stop_dashboards` asked for it;
+      - idle: the state file has not been rewritten for TERMIUS_TMUX_DASH_IDLE
+        seconds (default 30 minutes). A missing state file counts as idle too, using
+        the loop start as the reference, so a file that never appears cannot spin
+        forever.
+    All three set `@agent_dash_paused 1` before exiting so `_tmux_dash_handed_back`
+    recognises the handed-back pane and a later `progress` resumes it.
+
+    The idle clock is cheap: a shell counter is bumped every poll, and only every
+    `kccheck` rounds does the loop fork `date` once (every 60 s by default, or
+    idle/4 for small thresholds). No extra per-round fork is added; the per-round
+    `stat` and `grep` are the same two forks the loop already paid.
 
     Focus is deliberately not handled here. `progress` moves it right after writing
     the file, through the tested `_dashboard_focus_blocker` and a live pane snapshot;
     moving it here as well would decide the same update twice, and the second
     select-pane could pull a human back after they had already moved away."""
-    mark = DASH_END_MARK
+    end = DASH_END_MARK
+    stop = DASH_STOP_MARK
+    idle = _tmux_dash_idle_seconds()
+    if idle:
+        limit = max(1, int(round(idle)))
+        every = max(1, min(60, int(idle / 4)))
+        human = _tmux_dash_idle_text(idle)
+        idle_init = (
+            f"kcidle={limit}; kccheck={every}; "
+            # 0.25 秒轮询时把秒数换算成轮数；整数秒回退时一轮就是 1 秒。
+            "[ \"$kcpoll\" = 1 ] || kccheck=$((kccheck * 4)); "
+            "kcstart=$(date +%s 2>/dev/null); "
+            "[ -n \"$kcstart\" ] || kcidle=0; ")
+        idle_check = (
+            "kcround=$((kcround + 1)); "
+            "if [ \"$kcidle\" != 0 ] && [ \"$kcround\" -ge \"$kccheck\" ]; then "
+            "kcround=0; kcnowsec=$(date +%s 2>/dev/null); "
+            "if [ -n \"$kcnowsec\" ]; then "
+            "if [ -n \"$kcnow\" ]; then kcthen=${kcnow%%:*}; "
+            "else kcthen=$kcstart; fi; "
+            "if [ -n \"$kcthen\" ] "
+            "&& [ $((kcnowsec - kcthen)) -ge \"$kcidle\" ]; then "
+            "tmux set-option -p -t \"$TMUX_PANE\" @agent_dash_paused 1 2>/dev/null; "
+            "kcwhy=idle; break; fi; fi; fi; ")
+        idle_notice = (
+            "elif [ \"$kcwhy\" = idle ]; then "
+            "printf '\\n\\033[32m[dashboard 已停止]\\033[0m 超过 " + human +
+            "没有 progress 更新，本 pane 已交还给 shell，可直接输入命令。\\n"
+            "再次调用 progress 会重新接管。\\n'; ")
+    else:
+        idle_init = idle_check = idle_notice = ""
     return (_tmux_dash_assign(expr)
             + "; kcdashstate() { stat -c %Y:%i:%s \"$1\" 2>/dev/null"
               " || stat -f %m:%i:%z \"$1\" 2>/dev/null; }; "
-              "kcfirst=1; kclast=; kcpoll=1; "
+              "kcfirst=1; kclast=; kcpoll=1; kcround=0; kcidle=0; kcwhy=done; "
               "sleep 0.01 2>/dev/null && kcpoll=" + shlex.quote(TMUX_DASH_POLL) + "; "
-              "while :; do "
+            + idle_init
+            + "while :; do "
               "kcnow=$(kcdashstate \"$kcdash\"); "
               "if [ \"$kcfirst\" = 1 ] || [ -z \"$kcnow\" ] "
               "|| [ \"$kcnow\" != \"$kclast\" ]; then "
               "kcfirst=0; kclast=$kcnow; "
               "printf '\\033[H\\033[2J\\033[3J'; "
-              "grep -v '^" + mark + "$' \"$kcdash\" 2>/dev/null; "
+              "grep -v -e '^" + end + "$' -e '^" + stop + "$' "
+              "\"$kcdash\" 2>/dev/null; "
               "printf '刷新: 内容已更新\\n'; "
               "fi; "
-              "grep -q '^" + mark + "$' \"$kcdash\" 2>/dev/null && { "
+              "kcend=$(grep -E '^(" + end + "|" + stop + ")$' "
+              "\"$kcdash\" 2>/dev/null); "
+              "if [ -n \"$kcend\" ]; then "
+              "case \"$kcend\" in *" + stop + "*) kcwhy=stop ;; "
+              "*) kcwhy=done ;; esac; "
               "tmux set-option -p -t \"$TMUX_PANE\" @agent_dash_paused 1 2>/dev/null; "
-              "break; }; "
-              "sleep \"$kcpoll\"; done; "
+              "break; fi; "
+            + idle_check
+            + "sleep \"$kcpoll\"; done; "
+              "if [ \"$kcwhy\" = stop ]; then "
+              "printf '\\n\\033[32m[dashboard 已停止]\\033[0m 收到 stop_dashboards "
+              "指令，刷新循环已退出，本 pane 已交还给 shell。\\n"
+              "再次调用 progress 会重新接管。\\n'; "
+            + idle_notice
+            + "else "
               "printf '\\n\\033[32m[dashboard 已停止]\\033[0m 全部子任务完成，"
               "本 pane 已交还给 shell，可直接输入命令。\\n"
-              "再次调用 progress 会重新接管。\\n'")
+              "再次调用 progress 会重新接管。\\n'; fi")
 
 
 def _tmux_dash_seed(owner: str) -> str:
@@ -6733,12 +7089,13 @@ def _tmux_dash_handed_back(pane: dict) -> bool:
 
 
 def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
-                       expr: str) -> list[dict]:
+                       expr: "str | Callable[[str], str]") -> list[dict]:
     """Which work windows need a dashboard, or a loop restarted against a new file.
 
-    Pure function. `expr` is the state-file expression for this tab/owner; an existing
-    dashboard whose `@agent_dash` differs was started before a reconnect and reads a
-    file nobody writes any more.
+    Pure function. `expr` is the state-file expression for this owner: either one string
+    for every window (old callers/tests) or a callable that maps the *window name* to its
+    own file, which is what the window-keyed layout uses. An existing dashboard whose
+    `@agent_dash` differs reads a file nobody writes any more.
 
     A borrowed dashboard (state=control + @agent_dash/@agent_ctrl_borrowed) is left
     alone: the restore path owns it. A dashboard whose loop version is older than
@@ -6754,6 +7111,7 @@ def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
       {"window", "pane" (start on this existing pane), "split" (target or None),
        "restart": bool}
     """
+    expr_for = expr if callable(expr) else (lambda _window: expr)
     out = []
     for w in sorted(_tmux_work_windows(windows, owner),
                     key=lambda x: (int(x.get("index") or 0), x["id"])):
@@ -6768,7 +7126,7 @@ def _tmux_dash_repairs(windows: list[dict], panes: list[dict], owner: str,
                      if p["state"] == TMUX_DASHBOARD_STATE
                      and p.get("owner") in ("", owner)), None)
         if dash is not None:
-            stale = ((dash.get("dash") or "") != expr
+            stale = ((dash.get("dash") or "") != expr_for(w["name"])
                      or (dash.get("dash_ver") or "") != TMUX_DASH_VER)
             # 只有「paused=1 且前台已经是 shell」才算真正交还给了人。paused 是循环
             # 自己写的字符串，旧版本循环或未回填的 resume 可能留下过期的 1；前台
@@ -7198,20 +7556,42 @@ async def _tmux_capture_deep(p: Page, s: dict, tm: dict, pane: str,
     return _tmux_extract(lines, start, _rc_re(mark), require_start=True), lines
 
 
+async def _tmux_await_ready(p: Page, s: dict) -> None:
+    """等到 tab 停在干净、稳定的 shell 提示符上，最多 TMUX_READY_WAIT 秒。
+
+    上一条初始化命令以结束标记收尾，提示符可能还在重绘；紧接着的读屏于是会看到
+    中间态。这属于瞬时状态，短暂重试即可。安全判据不放松：只有读到提示符、且
+    SETTLE 之后画面与光标都没变，才返回让调用方键入；重试只发生在判定为假时。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TMUX_READY_WAIT
+    delay = TMUX_POLL_FAST
+    while True:
+        before = await p.call("read", s["id"])
+        if not _at_prompt(before):
+            reason = ("cursor is not at a shell prompt (a command is still running "
+                      "in this tab, or text is already typed); nothing was sent.")
+        else:
+            await asyncio.sleep(SETTLE)
+            again = await p.call("read", s["id"])
+            if _at_prompt(again) and again["lines"] == before["lines"] \
+                    and again["cursor_row"] == before["cursor_row"]:
+                return
+            reason = ("the screen is still changing, so something is still running "
+                      "in this tab; nothing was sent.")
+        if loop.time() >= deadline:
+            raise RuntimeError(reason)
+        await asyncio.sleep(delay)
+        delay = _tmux_next_poll(delay)
+
+
 async def _tmux_run_marked(p: Page, s: dict, command: str, timeout: int) -> dict:
     """tmux 初始化专用：先做和 _run_locked 一样的“提示符 + 画面稳定”检查，完成判据
     改用「开始标记 + kcrc 结束标记」，不再等命令行回显逐帧稳定。初始化命令的输出
-    解析都自带 KCPREFIX/KCWINDOWS 之类的段落标记，不依赖回显后的行号。"""
-    before = await p.call("read", s["id"])
-    if not _at_prompt(before):
-        raise RuntimeError("cursor is not at a shell prompt (a command is still running "
-                           "in this tab, or text is already typed); nothing was sent.")
-    await asyncio.sleep(SETTLE)
-    again = await p.call("read", s["id"])
-    if again["lines"] != before["lines"] \
-            or again["cursor_row"] != before["cursor_row"] or not _at_prompt(again):
-        raise RuntimeError("the screen is still changing, so something is still running "
-                           "in this tab; nothing was sent.")
+    解析都自带 KCPREFIX/KCWINDOWS 之类的段落标记，不依赖回显后的行号。
+
+    就绪检查会短暂重试（`_tmux_await_ready`）：这条路径连续跑多条命令，前一条的
+    结束标记会先于提示符重绘出现，直接判失败会让整个自动承载偶发地退回 plain。"""
+    await _tmux_await_ready(p, s)
     mark = _rc_mark()
     start = f"KCS-{mark}"
     wrapped = f"printf '\\n{start}\\n'; " + _with_rc_posix(command, mark)
@@ -7421,7 +7801,8 @@ async def _tmux_configure(p: Page, s: dict, shell: dict, sess: str,
     # dashboard 的状态文件在 tmux 主机上；WSL 里的 tmux 和 SSH 主机都走固定的
     # /tmp 路径。新建窗口的第 0 格直接就是 dashboard。
     dash_expr = _tmux_dash_expr(
-        s, {"wsl": bool(shell.get("tmux_wsl"))}, owner)
+        s, {"wsl": bool(shell.get("host_wsl") or shell.get("tmux_wsl"))}, owner,
+        work_name)
     # Early dashboard: an existing work window whose only pane is an idle shell gets
     # its dashboard inside this same round trip, instead of waiting for the first
     # progress. New sessions/windows already start one below. The switch restores the
@@ -7719,10 +8100,14 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
     if not info["version"]:
         return {"version": None, "state": None,
                 "note": "该主机没有 tmux；plain 模式照常可用，需要时先征得用户同意再装。"}
+    # 主机是不是 WSL 得从执行端再确认一次：Windows 上 shell 本身就是 WSL bash 的
+    # local tab 会让探测报"原生 Linux"，而本进程的 PATH 里没有 tmux。
+    host_wsl = _tmux_host_wsl(s, shell, info)
     if info.get("wsl"):
-        # 从这里开始，凡是要跑 tmux 的脚本都得先过 wsl.exe；写进 shell 让
-        # _tmux_plain_run 的每个出口都自动带上，免得漏掉 configure/kill 这些支线。
+        # Git Bash + WSL：从这里开始，凡是要跑 tmux 的脚本都得先过 wsl.exe；写进
+        # shell 让 _tmux_plain_run 的每个出口都自动带上。
         shell = dict(shell, tmux_wsl=True)
+    shell = dict(shell, host_wsl=host_wsl)
     if info["inside"]:
         return {"version": info["version"], "state": None,
                 "error": "tab 已经在另一个 tmux client 里（不是本服务器启动的）；"
@@ -7747,7 +8132,7 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
                            "没有把它当成 tmux 模式，也没有继续键入。"
                            "read_terminal 可查看 tab 现在停在什么界面。")
     tm.update({"version": info["version"], "tag": tag, "temp": bool(temp),
-               "wsl": bool(info.get("wsl"))
+               "wsl": bool(shell.get("host_wsl"))
                       or shell.get("kind") in ("powershell", "cmd"),
                "shell_kind": shell.get("kind"), "at": time.time()})
     _write_tmux(s["id"], tm)
@@ -7756,6 +8141,10 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
     kind, _why = None, ""
     with contextlib.suppress(Exception):
         kind, _why = await _tmux_oob_ready(p, s, tm)
+    # Housekeeping on the way in: expired dashboard state files on the tmux host.
+    # Only the out-of-band channel is used (the screen path types into a pane, which
+    # housekeeping must never do); with no channel this is a silent no-op.
+    gc_note = await _tmux_dash_gc(p, s, tm, kind)
     if not temp and tag and kind and _tmux_enabled():
         # 只有带外通道可用时才共享：屏幕通道会往共用的 tab 里键入，多个身份根本没法
         # 安全地轮流使用同一块屏。改名失败则不写 .shared，别的身份无从发现它。
@@ -7771,7 +8160,7 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
                     s.update(other)
                     state = _read_tmux(other["id"], tag) or tm
                     return {"version": info["version"], "state": state,
-                            "joined": True,
+                            "joined": True, "gc": gc_note,
                             "note": "已加入另一个 agent 抢先建成的共享 tmux tab"}
             base = _shared_scope_title(scope)
             current = _tab_title(s)
@@ -7788,7 +8177,7 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
             if renamed:
                 _shared_join(s["id"], tag, scope, title)
                 s["title"] = title
-    return {"version": info["version"], "state": tm, "note": ""}
+    return {"version": info["version"], "state": tm, "gc": gc_note, "note": ""}
 
 
 async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
@@ -7938,6 +8327,32 @@ async def _shared_write_orphan_state(p: Page, s: dict, tag: str,
     return True
 
 
+def _shared_shape_lists(sessions: list[dict], scope: dict,
+                        target: dict | None, label: str | None, tag: str,
+                        skip_members: bool = False
+                        ) -> tuple[str, list[dict], list[dict]]:
+    """(base title, record-backed candidates, title-only candidates), suffix-sorted.
+
+    Selection order belongs to the caller. Record-backed tabs are preferred; a
+    title-only orphan must still prove `has-session` before it is used."""
+    base = _shared_scope_title(scope)
+    local = _scope_is_local(scope)
+    want = (label or "").strip().lower()
+    shapes = [s for s in sessions
+              if _shared_candidate_shape(s, local, target, want, base)]
+    if skip_members:
+        # open_local_tab 已经先问过“自己的空闲 tab”：成员在这里意味着那一步因为
+        # busy/dirty/被别的身份持有而放弃了它，不能再从后门拿回来。
+        shapes = [s for s in shapes if not _is_shared_member(s, tag)]
+
+    def key(s: dict) -> tuple[int, str]:
+        return (_shared_title_rank(_tab_title(s), base), s["id"])
+
+    recorded = [s for s in shapes if _read_shared(s["id"]) is not None]
+    orphans = [s for s in shapes if _read_shared(s["id"]) is None]
+    return base, sorted(recorded, key=key), sorted(orphans, key=key)
+
+
 async def _shared_candidate(p: Page, sessions: list[dict], scope: dict,
                             target: dict | None, label: str | None,
                             tag: str, skip_members: bool = False) -> dict | None:
@@ -7948,22 +8363,10 @@ async def _shared_candidate(p: Page, sessions: list[dict], scope: dict,
     """
     if not _tmux_enabled():
         return None
-    base = _shared_scope_title(scope)
-    local = _scope_is_local(scope)
-    want = (label or "").strip().lower()
-    shapes = [s for s in sessions
-              if _shared_candidate_shape(s, local, target, want, base)]
-    if skip_members:
-        # open_local_tab 已经先问过“自己的空闲 tab”：成员在这里意味着那一步因为
-        # busy/dirty/被别的身份持有而放弃了它，不能再从后门拿回来。
-        shapes = [s for s in shapes if not _is_shared_member(s, tag)]
-    recorded = [s for s in shapes if _read_shared(s["id"]) is not None]
-    orphans = [s for s in shapes if _read_shared(s["id"]) is None]
-    best = min(recorded,
-               key=lambda s: (_shared_title_rank(_tab_title(s), base), s["id"]),
-               default=None)
-    for s in sorted(orphans,
-                    key=lambda s: (_shared_title_rank(_tab_title(s), base), s["id"])):
+    base, recorded, orphans = _shared_shape_lists(
+        sessions, scope, target, label, tag, skip_members=skip_members)
+    best = recorded[0] if recorded else None
+    for s in orphans:
         if best is not None \
                 and _shared_title_rank(_tab_title(s), base) \
                 > _shared_title_rank(_tab_title(best), base):
@@ -7973,17 +8376,35 @@ async def _shared_candidate(p: Page, sessions: list[dict], scope: dict,
     return best
 
 
-async def _join_shared_now(p: Page, s: dict, tag: str, scope: dict) -> bool | None:
+async def _join_shared_now(p: Page, s: dict, tag: str, scope: dict,
+                           recover: bool = True) -> bool | None:
     """Join by records only: no typing, no screen read (D5).
 
     Returns True when this call created the claim, False when this identity already
     held it, None when the join failed. The OOB probe is the one thing that must work;
     its failure means the tab cannot be orchestrated without the screen channel, which
     a shared tab refuses, so the caller falls back to opening a new tab.
+
+    `recover=False` is the rename-race probe: it deliberately joins only a tab whose
+    cache is intact, so a new tab that is already attached is not yanked away from the
+    naming step by a state-less sibling it never chose.
     """
     state = _read_tmux_any(s["id"])
     if state is None:
-        return None
+        # `.shared` is the membership proof; `.tmux` is a cache and may be lost.
+        # Abandoning the tab here is what produced an unbounded series of
+        # `tmux <host>-N` tabs all attached to the same session: the caller read this
+        # None as "no shared tab" and opened another one. Rebuild the cache instead.
+        # (A lost cache is a real state: _tmux_cleanup used to clear it even when the
+        # kill-session it depended on failed, and Termius reconnect/cleanup can drop
+        # per-tab files. See the rc check in _tmux_cleanup.)
+        if not recover or _read_shared(s["id"]) is None:
+            return None
+        if not await _shared_orphan_recover(p, s, tag, scope):
+            return None
+        state = _read_tmux_any(s["id"])
+        if state is None:
+            return None
     was_member = _is_shared_member(s, tag)
     owner = _tmux_owner(tag, False)
     work = _tmux_work_name(tag, False)
@@ -8013,17 +8434,116 @@ async def _join_shared_now(p: Page, s: dict, tag: str, scope: dict) -> bool | No
     return not held
 
 
+def _shared_scope_same(rec: dict | None, scope) -> bool:
+    """Whether a `.shared` record names the same local screen / saved host as `scope`."""
+    if not isinstance(rec, dict):
+        return False
+    have, want = _scope_fields(rec), _scope_fields(scope)
+    return (have["scope"] == want["scope"]
+            and str(have["host_local_id"] or "") == str(want["host_local_id"] or "")
+            and str(have["address"] or "").lower()
+            == str(want["address"] or "").lower())
+
+
+def _scope_target(scope: dict) -> dict | None:
+    """The `_resolve_ref` target shape for a host scope, None for the local screen."""
+    if _scope_is_local(scope):
+        return None
+    if not isinstance(scope, dict):
+        return {"local_id": None, "address": str(scope), "label": None}
+    return {"local_id": scope.get("host_local_id"),
+            "address": scope.get("address"), "label": scope.get("label")}
+
+
+async def _close_redundant_shared(p: Page, s: dict, tag: str) -> bool:
+    """Close one duplicate shared tab by disconnecting its Termius view only.
+
+    Deliberately not `_close_tab_now`: that runs `_tmux_cleanup(kill_session=True)`,
+    which would kill this owner's task windows -- or the shared session itself -- while
+    the tab we just joined is still using them. Closing the tab detaches this client;
+    the tmux session and every other identity's panes keep running.
+    """
+    async with _tab_lock(s):
+        claim = _read_claim(s["id"])
+        if claim and not _mine(claim, tag):
+            return False                 # another identity is typing in it
+        if _dirty_reason(s["id"]) or not s.get("connected"):
+            return False
+        await p.call("closeTab", s["id"])
+    _forget_tab(s["id"])
+    return True
+
+
+async def _converge_shared_duplicates(p: Page, sessions: list[dict], scope: dict,
+                                      keep: dict, tag: str) -> None:
+    """Close redundant `tmux <host>-N` tabs of the scope we just joined.
+
+    Best effort. Only a connected, scope-matched shared tab whose title carries a
+    numeric suffix (rank >= 2) is eligible; the canonical `tmux <host>` tab is never
+    closed. Closing one of these tabs only disconnects that Termius view: this path
+    deliberately does NOT run `_tmux_cleanup`, so every window, pane and task --
+    including the caller's own running command -- keeps running. A failure here must
+    never fail the join that already succeeded.
+
+    There is deliberately no "busy pane" test here. `tmux list-panes` describes the
+    whole shared session: every attached tab reports the same panes, so a busy pane
+    cannot tell one tab from another and would block convergence forever while any
+    task (or the caller's own command) runs. The identity-level gate lives in
+    `_close_redundant_shared`: an active claim held by another identity keeps that tab
+    open, as do dirty/blocked and disconnected tabs."""
+    base = _shared_scope_title(scope)
+    if _shared_title_rank(_tab_title(keep), base) != 1:
+        return          # only converge onto the canonical title, never away from it
+    local = _scope_is_local(scope)
+    target = _scope_target(scope)
+    want = (scope.get("label") or "").strip().lower() \
+        if isinstance(scope, dict) else ""
+    dupes = [s for s in sessions
+             if s["id"] != keep["id"]
+             and _shared_title_rank(_tab_title(s), base) >= 2
+             and _shared_candidate_shape(s, local, target, want, base)
+             and _shared_scope_same(_read_shared(s["id"]), scope)]
+    for s in dupes:
+        try:
+            await _close_redundant_shared(p, s, tag)
+        except Exception:
+            continue
+
+
 async def _join_shared_tab(p: Page, sessions: list[dict], scope: dict,
                            target: dict | None, label: str | None,
                            tag: str, skip_members: bool = False
                            ) -> tuple[dict | None, bool]:
-    """(the tab, whether this call created its claim); (None, False) means open one."""
-    s = await _shared_candidate(p, sessions, scope, target, label, tag,
-                                skip_members=skip_members)
-    if s is None:
+    """(the tab, whether this call created its claim); (None, False) means open one.
+
+    Every existing candidate is tried, in suffix order, before the caller may open a
+    tab. Trying only the first one is what let a missing cache on the base tab turn
+    into a new `tmux <host>-N` on every call while sibling shared tabs were usable."""
+    if not _tmux_enabled():
         return None, False
-    created = await _join_shared_now(p, s, tag, scope)
-    return (s, bool(created)) if created is not None else (None, False)
+    _base, recorded, orphans = _shared_shape_lists(
+        sessions, scope, target, label, tag, skip_members=skip_members)
+    for s in recorded:
+        created = await _join_shared_now(p, s, tag, scope)
+        if created is not None:
+            await _converge_shared_duplicates(p, sessions, scope, s, tag)
+            return s, bool(created)
+    # A title-only candidate is not proof of a shared tab: a user may have renamed a
+    # tab to `tmux-4`. Keep the old rank guard, so one is tried only when it could
+    # outrank the best record-backed candidate (or when there is none at all).
+    best_rank = (_shared_title_rank(_tab_title(recorded[0]), _base)
+                 if recorded else None)
+    for s in orphans:
+        if best_rank is not None \
+                and _shared_title_rank(_tab_title(s), _base) > best_rank:
+            break
+        if not await _shared_orphan_recover(p, s, tag, scope):
+            continue
+        created = await _join_shared_now(p, s, tag, scope)
+        if created is not None:
+            await _converge_shared_duplicates(p, sessions, scope, s, tag)
+            return s, bool(created)
+    return None, False
 
 
 async def _shared_take_over_existing(p: Page, s: dict, tag: str,
@@ -8048,7 +8568,7 @@ async def _shared_take_over_existing(p: Page, s: dict, tag: str,
     other = await _shared_candidate(p, candidates, scope, target, label, tag)
     if other is None:
         return None
-    if await _join_shared_now(p, other, tag, scope) is None:
+    if await _join_shared_now(p, other, tag, scope, recover=False) is None:
         return None
     # 加入成功后才关自己刚建的这个。关不掉也照样切换：共享优先，残留 tab 留给
     # open_local_tab 的收敛或 close_extra_tabs 处理，绝不让它反过来拖住命令。
@@ -8086,11 +8606,12 @@ def _tmux_note(info: dict | None) -> str:
             where = (f"控制 pane {ctrl}（独立控制窗 {st.get('control_name') or '?'}）；"
                      if ctrl else "控制 pane 尚未建立（降级时才建）；")
         name = st.get("work_name") or "<client-prefix>-<session_tag>"
+        gc = (info.get("gc") or "").strip()
         return (f" tmux={info.get('version') or 'ok'} 已承载：会话 {st['session']}，"
                 + where
                 + f"任务在 {name} 工作窗口的 pane 里并行执行（每窗 1 个 dashboard + 3 个任务 pane），"
                 "带外不可用时优先借用主工作窗的 dashboard 作控制 pane，"
-                "借不到才另建独立控制窗。" + extra)
+                "借不到才另建独立控制窗。" + extra + (f" {gc}" if gc else ""))
     note = (info.get("note") or "").strip()
     if note:
         return " " + note
@@ -8161,12 +8682,35 @@ async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
     return tm
 
 
+def _tmux_command_prompt(read: dict) -> bool:
+    """True when the tmux client is sitting in its own `:` command prompt.
+
+    A previous command-mode line that was never submitted leaves this open; typing the
+    prefix and `:` into it again corrupts the line, so every later confirmation fails
+    while side effects (new-window) still happen. Callers clear it first."""
+    line = ANSI.sub("", read.get("prompt_line") or "").strip()
+    return line.startswith(":")
+
+
 async def _tmux_command_mode(p: Page, s: dict, tm: dict, command: str) -> None:
     """prefix + ':' 打开 tmux 自己的命令行。按键被 tmux 捕获，不会落进任何 pane，
-    所以即使当前窗口正跑着 vim/构建，这条通道也是安全的。"""
+    所以即使当前窗口正跑着 vim/构建，这条通道也是安全的。
+
+    键入前先确认 client 不在一个已经打开的 tmux 命令提示符上（上一条命令没提交成功
+    时它会一直留着）。Esc 取消它；清不掉就拒绝键入，绝不在错位的提示符上继续叠加
+    字符——那正是 kcctl-* 窗口建出来却确认不了的原因。"""
     prefix = _tmux_key_bytes(tm.get("prefix") or "")
     if not prefix:
         raise RuntimeError("没有可用的 tmux prefix；不键入。")
+    data = await p.call("read", s["id"])
+    if _tmux_command_prompt(data):
+        await p.call("input", s["id"], "\x1b")
+        await asyncio.sleep(TMUX_TYPE_GAP)
+        data = await p.call("read", s["id"])
+        if _tmux_command_prompt(data):
+            raise RuntimeError(
+                "tab 停在 tmux 命令提示符上，Esc 也没能退出；没有继续键入。"
+                "请用 read_terminal 查看，或先用 send_key 发 esc/ctrl-c 清理。")
     await p.call("input", s["id"], _tmux_key_text(prefix))
     await asyncio.sleep(0.05)
     await p.call("input", s["id"], ":")
@@ -8236,9 +8780,15 @@ async def _tmux_create_control(p: Page, s: dict, tm: dict) -> dict:
                 break
         delay = _tmux_next_poll(delay)
     if not pane:
+        # new-window 的副作用可能已经发生，但确认/标记没成功。删掉这个窗口再报错，
+        # 不要留下无人认领的 kcctl-*。此刻命令通道本身可能不可用，所以是 best-effort
+        # 并在错误里点名窗口。
+        with contextlib.suppress(Exception):
+            await _tmux_command_mode(
+                p, s, tm, f"kill-window -t {shlex.quote(name)}")
         raise RuntimeError(
-            f"无法确认新建的 tmux 控制窗（{name}）；降级通道需要它，"
-            "没有向任何 pane 键入命令。请用 read_terminal 查看 tab 当前界面。")
+            f"无法确认新建的 tmux 控制窗（{name}）；已尝试删除该窗口，若仍残留请人工 "
+            "kill-window。没有向任何 pane 键入命令。请用 read_terminal 查看 tab 当前界面。")
     # 新窗口只有一个 pane，刚才读到的活动 pane 就是它。标记同样走 command mode。
     # 窗口和 pane 都写 @agent_owner：共享会话里别的客户端据此避开它。
     await _tmux_command_mode(
@@ -8894,15 +9444,19 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
         tm["work_base"] = work_base
         state_dirty = True
     # dashboard：每个工作窗口的第 1 格。这里同时处理三种情况——首次进入、dashboard
-    # 被用户 kill 掉、Termius 重连换了 tab id（状态文件路径变了，旧循环读的文件没人
-    # 再写）。重建/重启都只走 tmux 命令和 send-keys，命令本身绝不落进任何任务 pane。
-    dash_expr = _tmux_dash_expr(s, tm, owner)
-    repairs = _tmux_dash_repairs(windows, panes, owner, dash_expr)
+    # 被用户 kill 掉、Termius 重连换了 tab id（新方案不再受影响：文件按 owner+窗口名
+    # 命名）。重建/重启都只走 tmux 命令和 send-keys，命令本身绝不落进任何任务 pane。
+    def dash_expr_for(name: str | None) -> str:
+        return _tmux_dash_expr(s, tm, owner, name)
+
+    repairs = _tmux_dash_repairs(windows, panes, owner, dash_expr_for)
     ops = list(stamps)
     if any(r["split"] for r in repairs):
         ops.append(_tmux_history_ensure(q))
     now = int(time.time())
     for repair in repairs:
+        win = next((w for w in windows if w["id"] == repair["window"]), None)
+        dash_expr = dash_expr_for(win["name"] if win else None)
         if repair["split"]:
             ops.append(
                 f"p=$(tmux split-window -b -h -t {shlex.quote(repair['split'])} "
@@ -9041,7 +9595,6 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
     launch = "; " + _tmux_send_cmd('"$p"', send) if send is not None else ""
     q = shlex.quote(tm["session"])
     qowner = shlex.quote(owner)
-    dash_expr = _tmux_dash_expr(s, tm, owner)
     pane = ""
     if plan["action"] == "reuse":
         pane = plan["pane"]
@@ -9071,6 +9624,7 @@ async def _tmux_alloc_locked(p: Page, s: dict, tm: dict,
     else:
         name = _tmux_next_work_name(
             windows, tm.get("work_base") or tm.get("work_name") or "work")
+        dash_expr = _tmux_dash_expr(s, tm, owner, name)
         out = await _tmux_control_locked(
             p, s, tm,
             _tmux_history_ensure(q) + "; " + _tmux_focus_probe(q) + "; "
@@ -9195,10 +9749,10 @@ def _tmux_batch_expr(pid: str) -> str:
 
 
 def _tmux_batch_script(plans: list[dict], session: str, now: int,
-                       owner: str = "", dash_expr: str | None = None) -> str:
+                       owner: str = "",
+                       dash_expr: "str | Callable[[str], str] | None" = None) -> str:
     q = shlex.quote(session)
     qowner = shlex.quote(owner)
-    dash_expr = dash_expr or "/tmp/termius-mcp-dash-unknown"
     parts = []
     for i, item in enumerate(plans):
         plan, task, req = item["plan"], item["task"], item["req"]
@@ -9224,12 +9778,15 @@ def _tmux_batch_script(plans: list[dict], session: str, now: int,
                 + f"; fi; printf 'KCPANE-{i}=%s\\n' \"$p{i}\"")
         else:
             name = shlex.quote(item.get("new_name") or "work")
+            expr_i = (dash_expr(item.get("new_name") or "work")
+                      if callable(dash_expr) else dash_expr) \
+                or "/tmp/termius-mcp-dash-unknown"
             parts.append(
                 f"wp{i}=$(tmux new-window -d -t {q}: -n {name} "
                 "-P -F '#{window_id}|#{pane_id}'); "
                 f"w{i}=${{wp{i}%%|*}}; d{i}=${{wp{i}#*|}}; p{i}=; "
                 f"if [ -n \"$w{i}\" ] && [ -n \"$d{i}\" ]; then "
-                + _tmux_dash_start(f'"$d{i}"', dash_expr, owner, now)
+                + _tmux_dash_start(f'"$d{i}"', expr_i, owner, now)
                 + f"; p{i}=$(tmux split-window -h -d -t \"$d{i}\" "
                 "-P -F '#{pane_id}'); fi; "
                 f"if [ -n \"$w{i}\" ] && [ -n \"$p{i}\" ]; then "
@@ -9315,7 +9872,8 @@ class _TmuxAllocBatch:
                             owner)
                         script = _tmux_batch_script(
                             plans, self.tm["session"], now, owner,
-                            _tmux_dash_expr(self.s, self.tm, owner))
+                            lambda name: _tmux_dash_expr(
+                                self.s, self.tm, owner, name))
                         out = await _tmux_control_locked(self.page, self.s,
                                                          self.tm, script)
                         body = out["body"]
@@ -10016,10 +10574,16 @@ async def _tmux_cleanup(p: Page, s: dict, tm: dict,
     session_killed = False
     if kill_session and not busy and not foreign:
         with contextlib.suppress(Exception):
-            await ctl(p, s, tm,
-                      f"tmux kill-session -t {shlex.quote(tm['session'])}")
-            session_killed = True
-            _clear_tmux(s["id"])
+            res = await ctl(p, s, tm,
+                            f"tmux kill-session -t {shlex.quote(tm['session'])}")
+            # Only a kill that really succeeded may forget the state. The tmux
+            # command can fail (a stale session name, a server this channel cannot
+            # reach) and still return normally; clearing the cache on that failure is
+            # how a live shared tab lost its .tmux while .shared and the session
+            # stayed alive.
+            if isinstance(res, dict) and res.get("rc") == 0:
+                session_killed = True
+                _clear_tmux(s["id"])
     return {"killed": killed, "busy": [p["id"] for p in busy],
             "foreign": [p["id"] for p in foreign],
             "closed": closed, "session_killed": session_killed}
@@ -10579,14 +11143,15 @@ async def tmux_reclaim(session: str | None = None,
 
 
 async def _tmux_dash_write(p: Page, s: dict, tm: dict, dash: dict,
-                           text: str, owner: str) -> tuple[bool, str]:
+                           text: str, owner: str,
+                           window_name: str | None = None) -> tuple[bool, str]:
     """Write the rendered panel to the dashboard's state file on the tmux host.
 
     A local tab (not WSL) shares this machine with the server, so the file is written
     directly and atomically. Everything else is written through the out-of-band
     channel, which executes on the same host the dashboard loop runs on. No pane is
     ever typed into here."""
-    expr = dash.get("dash") or _tmux_dash_expr(s, tm, owner)
+    expr = dash.get("dash") or _tmux_dash_expr(s, tm, owner, window_name)
     local = (s.get("protocol") or "").strip().lower() == "local" \
         and not tm.get("wsl")
     if local:
@@ -10742,7 +11307,7 @@ async def _tmux_work_window_ensure(p: Page, s: dict, tm: dict,
     base = tm.get("work_base") or tm.get("work_name") \
         or _tmux_work_name(tm.get("tag"), bool(tm.get("temp")))
     name = _tmux_next_work_name(windows, base)
-    dash_expr = _tmux_dash_expr(s, tm, owner)
+    dash_expr = _tmux_dash_expr(s, tm, owner, name)
     now = int(time.time())
     out = await _tmux_control(
         p, s, tm,
@@ -10760,6 +11325,56 @@ async def _tmux_work_window_ensure(p: Page, s: dict, tm: dict,
     tm["work_name"] = name
     _tmux_write_state(s, tm)
     return await _tmux_live(p, s, tm)
+
+
+async def _dash_target(p: Page, session: str | None,
+                       tag: str) -> tuple[dict | None, str]:
+    """The tab a panel tool writes to, chosen without guessing from "active".
+
+    A human's tab is never a dashboard target. With no `session`, this tag's own tabs
+    are the only candidates: exactly one tab in tmux mode is used (the single-host case
+    stays unchanged); with several, only a unique recorded dashboard is accepted, and
+    anything else is an error that lists every candidate with its dashboard state."""
+    sessions = await p.call("sessions")
+    if session is not None:
+        s = await _resolve(p, session, tag=tag)
+        if _is_user_tab(s):
+            return None, (f"[{s['name']}] 用户自己开的 tab 不能作为面板目标；"
+                          "请用本 session_tag 打开的 tab，或先 connect_host/open_local_tab。")
+        return s, ""
+    own = [x for x in sessions
+           if not _is_user_tab(x)
+           and (_owns_tab(x, tag) or _read_tmux(x["id"], tag) is not None)]
+    tmux = [x for x in own if _read_tmux(x["id"], tag) is not None]
+    if not own:
+        return None, (f"session_tag {tag!r} 下没有可用的 tab：没有 dashboard 可更新。")
+    if len(own) == 1:
+        # 单主机（含 plain tab）保持原语义：progress 自己报告 plain / off / 建面板。
+        return own[0], ""
+    if not tmux:
+        lines = [f"session_tag {tag!r} 下有多个 tab，且都没有 tmux dashboard；"
+                 "请用 session= 指定："]
+        lines += [f"  - {x['name']} ({x['id'][:8]})：无 dashboard（plain 模式）"
+                  for x in own]
+        return None, "\n".join(lines)
+    with_dash = [x for x in tmux
+                 if (_read_tmux(x["id"], tag) or {}).get("dashboard_pane")]
+    if len(with_dash) == 1:
+        return with_dash[0], ""
+    reason = ("有多个 tab 都有自己的 dashboard，无法确定要更新哪一个"
+              if with_dash else
+              "有多个 tmux tab，且都没有可用的 dashboard 记录，无法确定在哪台创建")
+    lines = [f"session_tag {tag!r} {reason}；请用 session= 指定："]
+    for x in own:
+        tm = _read_tmux(x["id"], tag)
+        if tm is None:
+            mark = "无 dashboard（plain 模式）"
+        elif tm.get("dashboard_pane"):
+            mark = "有 dashboard"
+        else:
+            mark = "无 dashboard"
+        lines.append(f"  - {x['name']} ({x['id'][:8]})：{mark}")
+    return None, "\n".join(lines)
 
 
 @mcp.tool(annotations=PANEL)
@@ -10817,7 +11432,15 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
     not. `focus=false` skips the focus attempt entirely.
 
     In a tab without tmux (plain mode, or TERMIUS_TMUX=off) there is no dashboard and
-    the call reports that; it is a no-op, never an error."""
+    the call reports that; it is a no-op, never an error.
+
+    Target selection: `session=` names the tab explicitly. Without it only this
+    identity's tabs are candidates (a tab a human opened is never used, even when it is
+    the active one): a single tab is used directly; with several, the one tab whose
+    dashboard is recorded is used, and any other combination is refused with a list of
+    every candidate — `name (id prefix)：有/无 dashboard` — so the caller can pass
+    `session=`. This deliberately does not follow the "active tab" fallback that the
+    input tools use."""
     tag = _require_tag(_sanitize_session_tag(session_tag), "progress")
     goal_text = _progress_text(goal, 300)
     stage_text = _progress_text(stage, 300)
@@ -10840,7 +11463,9 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
     prep_mode = not parsed and bool(stage_text or activity_lines)
     async with _tag_lock(tag):
         async with Page() as p:
-            s = await _resolve(p, session, tag=tag)
+            s, target_err = await _dash_target(p, session, tag)
+            if s is None:
+                return target_err
             tm = _read_tmux(s["id"], tag)
             if tm is None:
                 return f"[{s['name']}] plain 模式：没有 tmux dashboard 可更新。"
@@ -10852,8 +11477,8 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
                 tm = await _tmux_ensure_attached(p, s, tm)
                 windows, panes = await _tmux_work_window_ensure(p, s, tm, owner)
             except Exception as e:
-                return (f"[{s['name']}] 面板未更新：{e}。"
-                        "进度面板不是任务的一部分，任务可继续。")
+                return (f"[{s['name']}] 面板失效：{e}。任务不受影响，但这块 dashboard "
+                        "本次没有更新；请把这一行报告给用户。")
             primary = _tmux_primary_work(tm, windows, owner)
             dash = next((x for x in panes
                          if x["window"] == primary
@@ -10863,17 +11488,22 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
                                        or x.get("borrowed") == "1")))
                          and x.get("owner") in ("", owner)), None)
             if dash is None:
-                return (f"[{s['name']}] dashboard pane 不可用：工作窗口里没有可用的"
-                        " dashboard（创建可能失败）。任务不受影响。")
+                return (f"[{s['name']}] 面板失效：工作窗口里没有可用的 dashboard"
+                        "（创建可能失败）。任务不受影响；请把这一行报告给用户。")
             borrowed = dash["state"] == TMUX_CONTROL_STATE
             width = max(1, int(dash.get("width") or 80) - 1)
             text = _dashboard_render(goal_text, parsed, note, width=width,
                                      height=int(dash.get("height") or 24),
                                      who=owner, stage=stage_text,
                                      activity=activity_lines)
-            wrote, why = await _tmux_dash_write(p, s, tm, dash, text, owner)
+            dash_window = next((w for w in windows if w["id"] == dash["window"]), None)
+            wrote, why = await _tmux_dash_write(
+                p, s, tm, dash, text, owner,
+                dash_window["name"] if dash_window else None)
             if not wrote:
-                return f"[{s['name']}] 面板未更新：{why}。任务不受影响。"
+                return (f"[{s['name']}] 面板失效：{why}。任务不受影响，但这块 dashboard "
+                        "已经不会再更新了；请把这一行报告给用户。最可能的原因是带外通道"
+                        "不可用，或 dashboard 状态文件所在目录不可写。")
             resume_note = ""
             cmd = dash.get("cmd") or ""
             # 交还态 → 复活；paused 标记还在但前台是用户自己的程序 → 让 resume
@@ -10923,6 +11553,187 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
     mode_tag = "（预备期）" if prep_mode else ""
     return (f"[{s['name']}] 面板已更新{mode_tag}：pane {dash['id']}（窗口 {where}）；"
             f"{focus_note}{extra}{lent}。")
+
+
+# ---------- stopping every dashboard -----------------------------------------
+# The render loop stops itself when the job is done or when it has been idle for
+# TERMIUS_TMUX_DASH_IDLE, but a human or an agent may want every panel stopped *now*,
+# on every host, without visiting each tab. The stop marker reuses the loop's own
+# finish sequence: a v10 loop prints the panel once without the marker, sets
+# @agent_dash_paused and exits; the next `progress` overwrites the file and resumes it.
+# A live snapshot restarts any pre-v10 loop to the current version before the marker is
+# written; a targeted C-c is the fallback when the state file cannot be written (no
+# out-of-band channel). No pane is ever interrupted while a user program owns it.
+
+def _dash_tab_ids_for_tag(tag: str) -> list[str]:
+    """Tab ids whose persisted tmux state carries this identity's work section.
+
+    The state file name is the sanitized tab id; Termius tab ids are UUIDs, which the
+    sanitizer leaves untouched. Legacy flat records are accepted when they name this
+    exact owner/tag."""
+    owner = _tmux_owner(tag, False)
+    ids: list[str] = []
+    try:
+        files = list(LOCK_DIR.glob("*.tmux"))
+    except OSError:
+        return ids
+    for path in files:
+        try:
+            info = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        work = info.get("work")
+        if isinstance(work, dict):
+            if owner in work:
+                ids.append(path.stem)
+        elif info.get("owner") == owner and info.get("tag") == tag:
+            ids.append(path.stem)
+    return ids
+
+
+async def _tmux_dash_pause(p: Page, s: dict, tm: dict, pane: str) -> None:
+    """Make `_tmux_dash_handed_back` recognise the pane as stopped. Best effort: the
+    pane's foreground command is the fact, this marker only backs it up."""
+    qp = shlex.quote(pane)
+    with contextlib.suppress(Exception):
+        await _tmux_control(p, s, tm,
+                            f"tmux set-option -p -t {qp} @agent_dash_paused 1")
+
+
+async def _tmux_dash_wait_shell(p: Page, s: dict, tm: dict, pane: str,
+                                timeout: float) -> bool:
+    """Wait until the pane's foreground is a shell again (the loop really exited)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    qp = shlex.quote(pane)
+    while loop.time() < deadline:
+        try:
+            out = await _tmux_control(
+                p, s, tm,
+                f"tmux display-message -p -t {qp} '#{{pane_current_command}}'",
+                readonly=True)
+        except Exception:
+            return False
+        cmd = (out["body"][-1] if out["body"] else "").strip()
+        if cmd in TMUX_SHELLS:
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def _stop_one_dashboard(p: Page, s: dict, tag: str) -> str:
+    """Stop this tab's dashboard loop. Returns one result line; never raises."""
+    name = s.get("name") or s["id"][:8]
+    tm = _read_tmux(s["id"], tag)
+    if tm is None:
+        return f"[{name}] plain 模式无 dashboard"
+    if not s.get("connected"):
+        return f"[{name}] tab 未连接，无法停止"
+    try:
+        tm = await _tmux_ensure_attached(p, s, tm)
+        owner = tm.get("owner") or _tmux_owner(tm.get("tag"),
+                                                bool(tm.get("temp")))
+        windows, panes = await _tmux_live(p, s, tm)
+    except Exception as e:
+        return f"[{name}] 停止失败：{e}"
+    primary = _tmux_primary_work(tm, windows, owner)
+    dash = next((x for x in panes
+                 if x["window"] == primary
+                 and (x["state"] == TMUX_DASHBOARD_STATE
+                      or (x["state"] == TMUX_CONTROL_STATE
+                          and (x.get("dash") or x.get("borrowed") == "1")))
+                 and x.get("owner") in ("", owner)), None)
+    if dash is None:
+        return f"[{name}] 没有 dashboard（无需停止）"
+    dash_window = next((w for w in windows if w["id"] == dash["window"]), None)
+    window_name = dash_window["name"] if dash_window else None
+    width = max(1, int(dash.get("width") or 80) - 1)
+    height = int(dash.get("height") or 24)
+    text = (_dashboard_render(
+        None, [], "stop_dashboards：刷新循环已停止", width=width, height=height,
+        who=owner, stage="面板已交还给 shell；再次调用 progress 会重新接管")
+        + DASH_STOP_MARK + "\n")
+    if dash["state"] == TMUX_CONTROL_STATE:
+        # Lent out as the degraded control pane: the loop is already stopped, so a
+        # stop marker is all that is needed to keep the restore path from restarting
+        # it. Do not send C-c here: the pane may be executing a control command.
+        wrote, why = await _tmux_dash_write(p, s, tm, dash, text, owner,
+                                            window_name)
+        if not wrote:
+            return (f"[{name}] dashboard 正借作控制 pane，刷新循环已停；"
+                    f"停止标记未写入：{why}，控制窗回收后循环会重新接管")
+        return (f"[{name}] dashboard 正借作控制 pane，刷新循环已停；已写入停止标记，"
+                "恢复后不会自动重启")
+    cmd = dash.get("cmd") or ""
+    if cmd in TMUX_SHELLS:
+        await _tmux_dash_pause(p, s, tm, dash["id"])
+        return f"[{name}] 刷新循环已停止（pane 是 shell），已确保 paused 标记"
+    if cmd not in TMUX_LOOP_CMDS:
+        return f"[{name}] dashboard pane 正被 {cmd or '用户程序'} 占用，未停止"
+    qp = shlex.quote(dash["id"])
+    wrote, why = await _tmux_dash_write(p, s, tm, dash, text, owner, window_name)
+    if wrote and await _tmux_dash_wait_shell(p, s, tm, dash["id"], 5.0):
+        await _tmux_dash_pause(p, s, tm, dash["id"])
+        return f"[{name}] dashboard 已停止，pane 已交还 shell"
+    # Old loop (ignores @@STOP@@) or no out-of-band channel: interrupt our own loop.
+    try:
+        await _tmux_control(p, s, tm, f"tmux send-keys -t {qp} C-c")
+    except Exception as e:
+        return f"[{name}] 停止失败：{e if wrote else (why or e)}"
+    if await _tmux_dash_wait_shell(p, s, tm, dash["id"], 5.0):
+        await _tmux_dash_pause(p, s, tm, dash["id"])
+        return f"[{name}] dashboard 已停止，pane 已交还 shell"
+    return f"[{name}] 停止失败：刷新循环仍在运行"
+
+
+@mcp.tool(annotations=EXEC)
+async def stop_dashboards(session_tag: str | None = None) -> str:
+    """Stop every dashboard render loop this session_tag has, on every host it has a
+    tab on, and hand each dashboard pane back to its shell.
+
+    This is the explicit "stop them all now" switch. It looks at every tab whose tmux
+    state carries this identity's work section, plus plain tabs this identity still
+    owns, and stops the dashboard in each: a running loop gets a stop marker in its
+    state file, prints one final "stopped" panel, sets `@agent_dash_paused=1` and
+    exits, so the pane is an ordinary shell again. A pane whose foreground is a user's
+    program is never interrupted. When the state file cannot be written (no
+    out-of-band channel) the loop is interrupted with a targeted C-c instead and the
+    result says so.
+
+    It does NOT change what `progress` means: an ordinary update still only refreshes
+    the panel. A later `progress` writes the file without the marker and resumes a
+    stopped loop.
+
+    Failed hosts do not abort the sweep: every tab gets its own line -- stopped,
+    already stopped, nothing to stop, plain mode, tab closed, or the reason it failed.
+    `session_tag` is required so one identity cannot stop another's panels."""
+    tag = _require_tag(_sanitize_session_tag(session_tag), "stop_dashboards")
+    async with _tag_lock(tag):
+        async with Page() as p:
+            sessions = await p.call("sessions")
+            by_id = {x["id"]: x for x in sessions}
+            ids = set(_dash_tab_ids_for_tag(tag))
+            for x in sessions:
+                if _owns_tab(x, tag):
+                    ids.add(x["id"])
+            if not ids:
+                return "没有找到该 session_tag 涉及的主机或面板。"
+            lines: list[str] = []
+            for tab_id in sorted(ids):
+                s = by_id.get(tab_id)
+                if s is None:
+                    lines.append(f"[{tab_id[:8]}] tab 已关闭，无法停止（状态文件保留）")
+                    continue
+                if _is_user_tab(s) and _read_tmux(s["id"], tag) is None:
+                    lines.append(f"[{s.get('name') or tab_id[:8]}] 用户自己开的 tab，跳过")
+                    continue
+                try:
+                    lines.append(await _stop_one_dashboard(p, s, tag))
+                except Exception as e:
+                    lines.append(f"[{s.get('name') or tab_id[:8]}] 停止失败：{e}")
+    return "dashboard 全停：\n" + "\n".join(lines)
 
 
 @mcp.tool(annotations=EXEC)

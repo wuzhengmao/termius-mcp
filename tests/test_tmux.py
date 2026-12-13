@@ -5,6 +5,7 @@
 """
 import asyncio
 import inspect
+import os
 import re
 import shlex
 import shutil
@@ -233,6 +234,61 @@ def test_an_ssh_windows_script_is_uploaded_and_the_remote_copy_removed(
     assert list(tmp_path.iterdir()) == []
 
 
+# ---- 进入 tmux 模式时的读屏竞态 ----------------------------------------------
+
+def _screen_at_prompt() -> dict:
+    return {"lines": ["me@box % "], "prompt_row": 0,
+            "prompt_line": "me@box % ", "before_cursor": "me@box % ",
+            "cursor_row": 0}
+
+
+def _screen_redrawing() -> dict:
+    """上一条命令的结束标记已经回来、提示符还没重绘完的中间态。"""
+    return {"lines": ["KCTMUX v=tmux_3.6|in=0|w=1", "kcrc-abc=0", ""],
+            "prompt_row": 2, "prompt_line": "", "before_cursor": "",
+            "cursor_row": 2}
+
+
+class _ScriptedPage:
+    """read() 依次返回预设屏幕，用完后重复最后一张；input() 只记录。"""
+
+    def __init__(self, screens):
+        self.screens = list(screens)
+        self.inputs = []
+        self.reads = 0
+
+    async def call(self, fn, *args):
+        if fn == "read":
+            self.reads += 1
+            return self.screens[min(self.reads - 1, len(self.screens) - 1)]
+        if fn == "input":
+            self.inputs.append(args[1])
+            return True
+        raise AssertionError(f"unexpected bridge call: {fn}")
+
+
+def test_an_enter_mode_read_that_lands_mid_redraw_is_retried():
+    """探测的结束标记先于提示符重绘出现：紧接的 configure 第一次读屏可能不在提示符
+    上。短暂重试后必须照常发出命令，而不是把整个自动承载退回 plain。"""
+    page = _ScriptedPage([_screen_redrawing(), _screen_at_prompt(),
+                          _screen_at_prompt()])
+    out = run(server._tmux_run_marked(page, {"id": TAB}, "echo hi", 0))
+    assert out["status"] == "timeout"      # timeout=0：只验证命令已发出
+    assert page.reads >= 3
+    assert any("echo hi" in typed for typed in page.inputs)
+
+
+def test_a_tab_that_never_returns_to_a_prompt_is_never_typed_into(monkeypatch):
+    """重试只针对瞬时状态，安全判据不放松：始终不在提示符上时一次 input 都不许发生。"""
+    monkeypatch.setattr(server, "TMUX_READY_WAIT", 0.1)
+    monkeypatch.setattr(server, "TMUX_POLL_FAST", 0.01)
+    page = _ScriptedPage([_screen_redrawing()])
+    with pytest.raises(RuntimeError, match="not at a shell prompt"):
+        run(server._tmux_run_marked(page, {"id": TAB}, "echo hi", 5))
+    assert page.inputs == []
+    assert page.reads >= 2
+
+
 def test_a_posix_shell_whose_tmux_lives_in_wsl_also_goes_through_wsl():
     """SSH 到 Windows 时 Termius 的默认 shell 常常是 GitHub Bash：它是 POSIX，能跑
     `sh -c`，但 tmux 不在里面。wsl=True 说的正是这件事，与 shell 种类无关。"""
@@ -244,6 +300,113 @@ def test_a_posix_shell_whose_tmux_lives_in_wsl_also_goes_through_wsl():
     assert shlex.split(wrapped) == ["wsl.exe", "-e", "sh", "-c", script]
     # 没有 wsl 时行为完全不变，避免影响 Linux 主机
     assert server._tmux_host_cmd("posix", script, wsl=False) == script
+
+
+# ---- Windows 本机 tab：执行端发现 tmux 只在 WSL 里 -------------------------
+
+def _reset_wsl_probe(monkeypatch):
+    monkeypatch.setattr(server, "_WSL_TMUX", {"at": 0.0, "ok": None})
+
+
+def test_a_windows_local_tab_falls_back_to_wsl_when_native_tmux_is_missing(
+        monkeypatch):
+    """shell 是 WSL bash 时探测报 Linux；执行端在 Windows 上只能经 wsl.exe 到达
+    同一个 tmux。能力探测说有，就必须给出 wsl.exe 命令，而不是返回 None。"""
+    _reset_wsl_probe(monkeypatch)
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    monkeypatch.setattr(server, "_wsl_tmux_available", lambda: True)
+    tm = {"wsl": False, "shell_kind": "posix"}
+    assert server._tmux_oob_argv(tm, "tmux -V") == [
+        "wsl.exe", "-e", "sh", "-c", "tmux -V"]
+    assert tm["wsl"] is True          # 后续 dash 路径 / 落盘坐标也跟着切到 WSL
+
+
+def test_a_windows_local_tab_with_no_tmux_anywhere_still_returns_none(
+        monkeypatch):
+    _reset_wsl_probe(monkeypatch)
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    monkeypatch.setattr(server, "_wsl_tmux_available", lambda: False)
+    tm = {"wsl": False, "shell_kind": "posix"}
+    assert server._tmux_oob_argv(tm, "tmux -V") is None
+    assert tm["wsl"] is False
+
+
+def test_native_tmux_is_preferred_over_the_wsl_fallback(monkeypatch):
+    _reset_wsl_probe(monkeypatch)
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.shutil, "which",
+                        lambda name: "/bin/tmux" if name == "tmux" else "/bin/sh")
+
+    def must_not_probe():
+        raise AssertionError("native tmux exists; wsl.exe must not be probed")
+
+    monkeypatch.setattr(server, "_wsl_tmux_available", must_not_probe)
+    assert server._tmux_oob_argv({"wsl": False}, "tmux -V") == [
+        "/bin/sh", "-c", "tmux -V"]
+
+
+def test_the_wsl_probe_caches_results_and_never_raises(monkeypatch):
+    calls = []
+
+    class R:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return R()
+
+    _reset_wsl_probe(monkeypatch)
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    assert server._wsl_tmux_available() is True
+    assert server._wsl_tmux_available() is True
+    assert len(calls) == 1            # 第二次走缓存，不再起子进程
+
+    _reset_wsl_probe(monkeypatch)
+
+    def boom(*args, **kwargs):
+        raise server.subprocess.TimeoutExpired("wsl.exe", 5)
+
+    monkeypatch.setattr(server.subprocess, "run", boom)
+    assert server._wsl_tmux_available() is False
+    assert server._wsl_tmux_available() is False
+
+
+def test_host_wsl_only_applies_to_local_windows_tabs(monkeypatch):
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    monkeypatch.setattr(server, "_wsl_tmux_available", lambda: True)
+    assert server._tmux_host_wsl({"protocol": "local"}, {"kind": "posix"},
+                                 {"wsl": False}) is True
+    assert server._tmux_host_wsl({"protocol": "ssh"}, {"kind": "posix"},
+                                 {"wsl": False}) is False
+    assert server._tmux_host_wsl({"protocol": "local"}, {"kind": "posix"},
+                                 {"wsl": True}) is True
+    # 本进程自己就能跑原生 tmux 时不能误判成 WSL
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/tmux")
+    assert server._tmux_host_wsl({"protocol": "local"}, {"kind": "posix"},
+                                 {"wsl": False}) is False
+    # 非 Windows 进程没有这个歧义
+    monkeypatch.setattr(server.sys, "platform", "linux")
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    assert server._tmux_host_wsl({"protocol": "local"}, {"kind": "posix"},
+                                 {"wsl": False}) is False
+
+
+def _posix_sh() -> str:
+    """测试用的 POSIX shell。
+
+    Windows 上 `shutil.which("sh")` 会先找到 Git 的 `bin/sh.exe` —— 那是个启动器，
+    启动时把 `/usr/bin` 插到 PATH 最前面，于是这里临时目录里的假 `uname` 被真身
+    盖掉。用它隔壁的 MSYS shell（`usr/bin/sh.exe`）才能让测试给的 PATH 顺序原样
+    生效。"""
+    sh = shutil.which("sh") or "sh"
+    if os.name == "nt":
+        real = Path(sh).parent.parent / "usr" / "bin" / "sh.exe"
+        if real.is_file():
+            return str(real)
+    return sh
 
 
 def _run_probe_script(uname: str, native: str | None,
@@ -268,13 +431,17 @@ def _run_probe_script(uname: str, native: str | None,
         fake("uname", uname)
         fake("tmux", native)
         fake("wsl.exe", wsl)
-        env = dict(os.environ, PATH=f"{td}:{os.environ.get('PATH', '')}")
+        # Windows 上子进程是 Git 的 sh.exe，PATH 得按 Windows 的 `;` 拼，MSYS 启动时
+        # 自己会转成内部路径表；用 `:` 会把 `C:\...` 里的盘符冒号当成列表分隔符，
+        # 临时目录里的假 uname 就永远找不到。
+        env = dict(os.environ,
+                   PATH=os.pathsep.join([td, os.environ.get("PATH", "")]))
         # 测试自身可能就跑在 tmux 里（Termius 的 tab 就是），那会让 ${TMUX:+1}
         # 变成真，和被测主机的处境不符。
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
-        r = subprocess.run(["sh"], input=server._tmux_probe_script(), text=True,
-                           capture_output=True, env=env)
+        r = subprocess.run([_posix_sh()], input=server._tmux_probe_script(),
+                           text=True, capture_output=True, env=env)
         assert r.returncode == 0, r.stderr
         return [ln for ln in r.stdout.splitlines() if ln.startswith("KCTMUX")]
 
@@ -1772,6 +1939,8 @@ def test_posix_local_oob_runs_the_script_with_sh():
 
 def test_local_oob_without_tmux_is_unavailable(monkeypatch):
     monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    # Windows 上还有 wsl.exe 的兜底；这里明确模拟"哪里都没有 tmux"。
+    monkeypatch.setattr(server, "_wsl_tmux_available", lambda: False)
     assert server._tmux_oob_argv({}, "tmux -V") is None
 
 

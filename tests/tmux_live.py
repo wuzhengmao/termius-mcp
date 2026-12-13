@@ -4,25 +4,29 @@
 会话。`LivePage` 把 server.py 需要的 input()/read() 翻译成对外层 pane 的
 `tmux send-keys` / `tmux capture-pane`，所以走的是真实的 tmux 命令与真实终端。
 
-    TMUX_TMPDIR=/tmp/... python3 -I tests/tmux_live.py
+    python3 -I tests/tmux_live.py
 
 验收点：
-  1. 4 个任务并发：首个工作窗 2×2（控制 pane + 3 个任务 pane），第 4 个任务开
-     第 2 个工作窗；
+  1. 4 个任务并发：首个工作窗 2×2（dashboard/控制锚点 + 3 个任务 pane），第 4 个
+     任务开第 2 个工作窗；
   2. 已有工作窗全部满格时，下一个任务开新窗口；
   3. client 把焦点切到任务 pane 后再下发命令，命令不会落进那个 pane；
   4. 任务完成后 pane 复用/回收，重复几十次数量收敛；回收会整窗关掉空的工作窗；
-  5. run_script 也走 pane；每个工作窗的第 0 格始终是控制 pane。
+  5. run_script 也走 pane。带外通道可用时没有控制 pane；降级时主工作窗的 dashboard
+     被借作控制 pane（借不到才建独立控制窗），断言按实际模式分支。
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,6 +36,227 @@ import server  # noqa: E402
 TAB = "aaaa1111-2222-3333-4444-555555555555"
 TAG = "itest"
 OUTER = "kctab"
+
+# 没有 pid 的历史目录（旧版脚本留下的）多久没人碰才认为可以回收。有 pid 的新目录
+# 不需要这个宽限：pid 不在就说明归属进程已死。
+_STALE_DIR_GRACE = 60.0
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # 本脚本依赖 POSIX 的 tmux / uid；Windows 上只做语法与导入检查，不猜 pid。
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class LiveCleanup:
+    """tmux_live.py 与 tmux_oob_live.py 共用的一份运行期资源与清理。
+
+    资源：两个 mkdtemp 目录（socket 根目录、状态目录）和本次运行创建的所有 tmux
+    server（外层展示端 + 内层被测端）。清理必须覆盖成功、异常、SIGTERM / SIGHUP /
+    SIGINT；SIGKILL 捕获不到，由下一次启动的 heal() 兜底。
+
+    杀 server 一律 `tmux -S <本次目录里的精确 socket> kill-server`：不带 -S / -L 的
+    裸 kill-server 会跟随环境里的 TMUX_TMPDIR，在 mkdtemp 之前崩溃时退化成连宿主
+    默认 socket，可能误伤别人的 tmux server。"""
+
+    def __init__(self, prefix: str):
+        self.prefix = prefix
+        self.sock: Path | None = None
+        self.state: Path | None = None
+        self._signals: list[int] = []
+        self._cleaning = False
+
+    # ---- 信号 ---------------------------------------------------------------
+    def install_signals(self) -> None:
+        """SIGTERM / SIGHUP / SIGINT 都转成 SystemExit，走 run_live() 的 finally。
+
+        SIGINT 默认是 KeyboardInterrupt，同样会经过 finally；这里统一成一种路径，
+        退出码按 128+signum。SIGKILL 无法捕获，交给 heal()。"""
+        def _terminate(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+            sig = getattr(signal, name, None)
+            if sig is None:                 # Windows 没有 SIGHUP
+                continue
+            try:
+                signal.signal(sig, _terminate)
+            except (ValueError, OSError):
+                continue
+            self._signals.append(sig)
+
+    # ---- 目录 ---------------------------------------------------------------
+    def make_dirs(self) -> None:
+        """目录名带自己的 pid：SIGKILL 之后下一次运行能立刻判断归属进程已不在。"""
+        self.sock = Path(tempfile.mkdtemp(
+            prefix=f"{self.prefix}-sock-{os.getpid()}-"))
+        self.state = Path(tempfile.mkdtemp(
+            prefix=f"{self.prefix}-state-{os.getpid()}-"))
+        os.environ["TMUX_TMPDIR"] = str(self.sock)
+
+    # ---- 清理 ---------------------------------------------------------------
+    def cleanup(self) -> None:
+        """成功与失败都走这里：先按精确 socket 杀 server，再删两个临时目录。"""
+        if self._cleaning:                  # 清理过程中再来一个信号不能打断它
+            return
+        self._cleaning = True
+        for sig in self._signals:
+            with contextlib.suppress(Exception):
+                signal.signal(sig, signal.SIG_IGN)
+        for path in (self.sock, self.state):
+            if path is not None:
+                self._kill_servers_under(path)
+        for path in (self.sock, self.state):
+            if path is not None:
+                shutil.rmtree(path, ignore_errors=True)
+
+    @staticmethod
+    def _sock_files(root: Path) -> list[Path]:
+        """目录里所有 tmux socket。Unix socket 不是普通文件：`is_file()` 对它返回
+        False，只用 is_file 会把真正要杀的 server 全部漏掉，然后 rmtree 只删掉
+        socket 名字、server 继续活着。"""
+        try:
+            return sorted(p for p in root.glob("tmux-*/*")
+                          if p.is_socket() or p.is_file())
+        except OSError:
+            return []
+
+    def _kill_servers_under(self, root: Path) -> None:
+        for sock in self._sock_files(root):
+            try:
+                subprocess.run(["tmux", "-S", str(sock), "kill-server"],
+                               capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+
+    # ---- 自愈（SIGKILL 兜底） ------------------------------------------------
+    def heal(self) -> None:
+        """启动时清理本脚本前缀下、归属进程已经不在的遗留目录与其 server。
+
+        判据：
+          - 名字以 `<prefix>-` 开头、且目录属于当前 uid（/tmp 是共享的）；
+          - 新命名 `<prefix>-sock-<pid>-...` / `<prefix>-state-<pid>-...`：pid 就是
+            判据，活着就跳过，死了就精确杀 socket 再删目录；
+          - 历史命名 `<prefix>-sock-...` / `-state-...` / 裸 `<prefix>-<随机串>` 没有
+            pid：有活着的 live 脚本进程把该目录当作自己的 TMUX_TMPDIR（读 /proc/
+            <pid>/environ，且 cmdline 必须是 tmux_live.py / tmux_oob_live.py ——
+            tmux server 和它拉起的 bash 也继承这个变量，它们不是归属进程）就跳过；
+            没有归属进程就精确杀掉目录里的 server 再删目录。唯一的例外是刚建好、
+            还没有任何 socket、且 60 秒内刚创建的目录：那可能是并发运行正在启动，
+            先放过。
+        """
+        base = Path(tempfile.gettempdir())
+        try:
+            entries = sorted(base.iterdir())
+        except OSError:
+            return
+        proc_available = Path("/proc").is_dir()
+        for entry in entries:
+            try:
+                if not entry.is_dir() or not self._is_ours(entry.name):
+                    continue
+                if os.name != "nt" and entry.stat().st_uid != os.getuid():
+                    continue            # /tmp 是共享的：别的用户的同名目录不碰
+                if entry in (self.sock, self.state):
+                    continue
+                pid = self._owner_pid(entry.name)
+                if pid is not None:
+                    if pid == os.getpid() or _pid_alive(pid):
+                        continue
+                    self._kill_servers_under(entry)
+                    shutil.rmtree(entry, ignore_errors=True)
+                    continue
+                sockets = self._sock_files(entry)
+                if proc_available:
+                    if self._owner_alive(entry):
+                        continue
+                    if not sockets \
+                            and time.time() - entry.stat().st_mtime < _STALE_DIR_GRACE:
+                        continue        # 并发运行刚建好目录、还没起 server 的瞬间
+                else:
+                    # 没有 /proc 的平台只能保守：活 server 就不碰。
+                    if any(self._server_alive(s) for s in sockets):
+                        continue
+                    if time.time() - entry.stat().st_mtime < _STALE_DIR_GRACE:
+                        continue
+                self._kill_servers_under(entry)
+                shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                continue
+
+    def _is_ours(self, name: str) -> bool:
+        return bool(re.fullmatch(
+            rf"{re.escape(self.prefix)}-[A-Za-z0-9_.-]+", name))
+
+    def _owner_pid(self, name: str) -> int | None:
+        m = re.fullmatch(
+            rf"{re.escape(self.prefix)}-(?:sock|state)-(\d+)-[A-Za-z0-9_.-]+",
+            name)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _owner_alive(root: Path) -> bool:
+        """Linux：有没有活着的 live 脚本进程把这个目录当作自己的 TMUX_TMPDIR。
+
+        目录里活着的 tmux server 及其 bash 子进程也继承 TMUX_TMPDIR，但它们不是
+        归属进程：脚本被强杀后 server 会活下来，正是要清理的残留。所以只认 cmdline
+        里带 tmux_live.py / tmux_oob_live.py 的进程。"""
+        needle = f"TMUX_TMPDIR={root}".encode()
+        scripts = (b"tmux_live.py", b"tmux_oob_live.py")
+        try:
+            entries = list(Path("/proc").iterdir())
+        except OSError:
+            return False
+        for p in entries:
+            if not p.name.isdigit():
+                continue
+            try:
+                cmdline = (p / "cmdline").read_bytes()
+            except OSError:
+                continue
+            argv = [a for a in cmdline.split(b"\0") if a]
+            if not any(any(a.endswith(name) for name in scripts) for a in argv):
+                continue
+            try:
+                env = (p / "environ").read_bytes()
+            except OSError:
+                continue
+            if needle in env.split(b"\0"):
+                return True
+        return False
+
+    @staticmethod
+    def _server_alive(sock: Path) -> bool:
+        try:
+            r = subprocess.run(
+                ["tmux", "-S", str(sock), "display-message", "-p", "#{pid}"],
+                capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0 and r.stdout.strip().isdigit()
+
+
+def run_live(prefix: str, main) -> None:
+    """两个 live 脚本共用的入口：信号 → 自愈 → 建目录 → main → 清理。"""
+    life = LiveCleanup(prefix)
+    life.install_signals()
+    status = 0
+    try:
+        life.heal()
+        life.make_dirs()
+        status = asyncio.run(main(life))
+    finally:
+        life.cleanup()
+    raise SystemExit(status)
 
 
 def tmux(*args: str, check: bool = True, env: dict | None = None) -> str:
@@ -174,17 +399,19 @@ async def wait_for(pred, timeout=10.0, what="condition"):
 
 def pane_list() -> list[dict]:
     fmt = ("#{window_id}|#{window_name}|#{pane_id}|#{pane_index}|#{pane_left}|"
-           "#{pane_top}|#{pane_width}|#{pane_height}|#{@agent_state}")
+           "#{pane_top}|#{pane_width}|#{pane_height}|#{@agent_state}|"
+           "#{@agent_dash}|#{@agent_ctrl_borrowed}")
     out = inner("list-panes", "-a", "-F", fmt)
     rows = []
     for ln in out.splitlines():
         parts = ln.split("|")
-        if len(parts) < 9:
+        if len(parts) < 11:
             continue
         rows.append({"window": parts[0], "name": parts[1], "pane": parts[2],
                      "index": int(parts[3]), "left": int(parts[4]),
                      "top": int(parts[5]), "width": int(parts[6]),
-                     "height": int(parts[7]), "state": parts[8]})
+                     "height": int(parts[7]), "state": parts[8],
+                     "dash": parts[9], "borrowed": parts[10]})
     return rows
 
 
@@ -209,25 +436,69 @@ def panes_of(wid: str) -> list[dict]:
 
 
 def task_panes() -> list[dict]:
-    return [p for p in pane_list() if p["state"] != "control"]
+    """可执行任务的 pane：dashboard 与降级路径借出去的 control 都不算。"""
+    return [p for p in pane_list()
+            if p["state"] not in ("control", server.TMUX_DASHBOARD_STATE)]
 
 
-def assert_one_control_pane_per_window() -> None:
-    for w in work_windows():
-        rows = panes_of(w["id"])
-        controls = [p for p in rows if p["state"] == "control"]
-        assert len(controls) == 1, (w, rows)
-        # 用户配置可能把 pane-base-index 设成 1：断言控制 pane 是编号最小的
-        # 那一格（“第 0 格”），而不是硬编码 0。
-        assert controls[0]["index"] == min(p["index"] for p in rows), (w, rows)
-        assert controls[0]["left"] == min(p["left"] for p in rows), (w, rows)
-        assert controls[0]["top"] == min(p["top"] for p in rows), (w, rows)
+async def orchestration_mode(page, s, state) -> str:
+    """实际编排模式：oob / borrowed-dashboard / independent-window / none。
+
+    判定不靠猜：先问服务器带外通道是否可用；不可用时用当前状态文件里的
+    control_pane 与窗口/pane 标记算出降级形态。"""
+    kind, _why = await server._tmux_oob_ready(page, s, state)
+    if kind:
+        return "oob"
+    tm = server._read_tmux(TAB, TAG) or state
+    panes = [{"id": p["pane"], "window": p["window"], "state": p["state"],
+              "dash": p["dash"], "borrowed": p["borrowed"]}
+             for p in pane_list()]
+    return server._tmux_control_mode(tm, window_list(), panes)
 
 
-async def main() -> int:
-    sock = Path(tempfile.mkdtemp(prefix="kctmux-sock-"))
-    os.environ["TMUX_TMPDIR"] = str(sock)
-    state = Path(tempfile.mkdtemp(prefix="kctmux-state-"))
+def assert_control_layout(mode: str) -> None:
+    """按实际模式断言控制 pane 的形态（不是删掉断言）。
+
+    - oob：正常路径不建控制 pane，出现任何 state=control 的 pane 都是回归；
+    - borrowed-dashboard：只有主工作窗的 dashboard 被借出，全库恰好一个控制 pane，
+      且它在主工作窗左上角（最小 index / left / top）；
+    - independent-window：借不到 dashboard 的独立控制窗，工作窗里不得有控制 pane，
+      控制 pane 恰好一个且在 @agent_window=control 的窗口里。
+    """
+    windows = window_list()
+    panes = pane_list()
+    work = sorted((w for w in windows if w["kind"] == "work"),
+                  key=lambda w: w["index"])
+    controls = [p for p in panes if p["state"] == "control"]
+    if mode == "oob":
+        assert controls == [], controls
+        return
+    if mode == "borrowed-dashboard":
+        assert len(controls) == 1, controls
+        primary = work[0]
+        rows = [p for p in panes if p["window"] == primary["id"]]
+        local = [p for p in rows if p["state"] == "control"]
+        assert len(local) == 1, rows
+        assert controls[0]["pane"] == local[0]["pane"], controls
+        assert controls[0]["window"] == primary["id"], controls
+        assert local[0]["index"] == min(p["index"] for p in rows), rows
+        assert local[0]["left"] == min(p["left"] for p in rows), rows
+        assert local[0]["top"] == min(p["top"] for p in rows), rows
+        return
+    if mode == "independent-window":
+        control_windows = {w["id"] for w in windows if w["kind"] == "control"}
+        for w in work:
+            assert not any(p["state"] == "control"
+                           for p in panes if p["window"] == w["id"]), w
+        assert len(controls) == 1, controls
+        assert controls[0]["window"] in control_windows, controls
+        return
+    raise AssertionError(f"degraded orchestration but no control pane: mode={mode!r}")
+
+
+async def main(life: LiveCleanup) -> int:
+    assert life.state is not None
+    state = life.state
     server.LOCK_DIR = state / "locks"
     server.LOCK_DIR.mkdir(mode=0o700)
     server._DEFAULT_LOCK_DIR = server.LOCK_DIR
@@ -258,23 +529,28 @@ async def main() -> int:
     ctl = info["state"]
     print("session:", ctl["session"], "control pane:", ctl["control_pane"],
           "control window:", ctl["control_name"], "index:", ctl["control_index"])
-    assert ctl["control_pane"].startswith("%")
+    mode = await orchestration_mode(page, s, ctl)
+    print("orchestration mode at attach:", mode)
+    # 控制 pane 是降级路径的懒建资源：带外模式根本没有；降级模式也要等第一次编排
+    # 命令（借用 dashboard）之后才出现。这里只断言“模式和已有记录不矛盾”，真正的
+    # 形态断言放在每条命令之后（assert_control_layout）。
+    if mode == "oob":
+        assert_control_layout("oob")       # 真实 pane 里不得有任何控制 pane
+    elif ctl.get("control_pane"):
+        assert str(ctl["control_pane"]).startswith("%"), ctl
     assert work_windows()[0]["name"] == f"dsh-{TAG}", work_windows()
 
-    # 2) 四个任务并发：首窗 2×2（控制 + 3 任务），第 4 个开第 2 个工作窗
+    # 2) 四个任务并发：首窗 2×2（dashboard/控制锚点 + 3 任务），第 4 个开第 2 个工作窗
     tasks = [asyncio.create_task(server.run_command(
         f"sleep 15; echo TASK{i}_DONE", session=TAB[:8], timeout=40, session_tag=TAG))
         for i in range(1, 5)]
 
     def sleeping_panes() -> int:
-        n = 0
-        for p in pane_list():
-            if p["state"] == "control":
-                continue
-            cmd = inner("display-message", "-p", "-t", p["pane"],
-                        "#{pane_current_command}").strip()
-            n += cmd == "sleep"
-        return n
+        # dashboard 的渲染循环前台也是 sleep，必须只数任务 pane。
+        return sum(
+            1 for p in task_panes()
+            if inner("display-message", "-p", "-t", p["pane"],
+                     "#{pane_current_command}").strip() == "sleep")
 
     await wait_for(lambda: sleeping_panes() == 4, timeout=25,
                    what="four task panes running at the same time")
@@ -291,11 +567,11 @@ async def main() -> int:
     assert len(wins) == 2, wins
     assert [w["name"] for w in wins] == [f"dsh-{TAG}", f"dsh-{TAG}-2"], wins
     first = panes_of(wins[0]["id"])
-    assert len(first) == 4, first                       # 控制 + 3 任务
+    assert len(first) == 4, first                       # dashboard/控制锚点 + 3 任务
     left = sorted(p["left"] for p in first)
     top = sorted(p["top"] for p in first)
     assert len(set(left)) == 2 and len(set(top)) == 2, first   # 2×2
-    assert_one_control_pane_per_window()
+    assert_control_layout(await orchestration_mode(page, s, ctl))
 
     # 2b) 所有工作窗满格后，再来的任务开新窗口
     async def seventh():
@@ -314,7 +590,7 @@ async def main() -> int:
     assert [w["name"] for w in wins] == [
         f"dsh-{TAG}", f"dsh-{TAG}-2", f"dsh-{TAG}-3"], wins
     assert len(task_panes()) == 7, task_panes()
-    assert_one_control_pane_per_window()
+    assert_control_layout(await orchestration_mode(page, s, ctl))
 
     # 3) client 切到任务窗，再下发命令：不能落进该 pane
     busy_task = asyncio.create_task(server.run_command(
@@ -322,10 +598,10 @@ async def main() -> int:
     await wait_for(
         lambda: any(inner("display-message", "-p", "-t", p["pane"],
                           "#{pane_current_command}").strip() == "sleep"
-                    for p in pane_list()),
+                    for p in task_panes()),
         timeout=10, what="a busy sleep pane")
     busy_pane = None
-    for p in pane_list():
+    for p in task_panes():
         cmd = inner("display-message", "-p", "-t", p["pane"],
                     "#{pane_current_command}").strip()
         if cmd == "sleep":
@@ -359,10 +635,10 @@ async def main() -> int:
         assert f"REPEAT{i}" in out, out
     after = pane_list()
     print("pane count before/after 30 repeats:", before, len(after))
-    # 复用后不再增长：每个工作窗最多 3 个任务 pane，控制 pane 永远在第 0 格。
+    # 复用后不再增长：每个工作窗最多 3 个任务 pane，第 1 格是 dashboard/控制锚点。
     assert len(after) == before, (before, after)
     assert len(task_panes()) <= 9, after
-    assert_one_control_pane_per_window()
+    assert_control_layout(await orchestration_mode(page, s, ctl))
 
     # 显式回收：空闲超过 TTL 的 pane 清掉；空的工作窗整窗关闭
     server.TMUX_IDLE_TTL = 1.0
@@ -374,11 +650,32 @@ async def main() -> int:
     print("reclaim:", rec.splitlines()[0])
     await asyncio.sleep(0.3)
     after = pane_list()
-    print("pane count after reclaim:", len(after))
-    assert len(after) == 1 and after[0]["state"] == "control", after
-    # 只剩第 1 工作窗的控制 pane：第 2+ 工作窗连控制 pane 一起释放了
+    mode = await orchestration_mode(page, s, ctl)
+    tm_now = server._read_tmux(TAB, TAG) or {}
+    print("pane count after reclaim:", len(after), "mode:", mode)
+    # 第 2+ 工作窗连任务 pane 一起释放，只剩主工作窗的锚点：
+    #   oob                 → dashboard
+    #   borrowed-dashboard  → 借出去的 dashboard（state=control）
+    #   independent-window  → 主工作窗 dashboard + 独立控制窗的控制 pane
     assert len(work_windows()) == 1, work_windows()
-    assert after[0]["pane"] == ctl["control_pane"], after
+    if mode == "oob":
+        assert len(after) == 1, after
+        assert after[0]["state"] == server.TMUX_DASHBOARD_STATE, after
+        assert after[0]["pane"] == tm_now.get("dashboard_pane"), after
+    elif mode == "borrowed-dashboard":
+        assert len(after) == 1, after
+        assert after[0]["state"] == "control", after
+        assert after[0]["pane"] == tm_now.get("control_pane"), after
+    else:                                   # independent-window
+        work_ids = {w["id"] for w in work_windows()}
+        work_side = [p for p in after if p["window"] in work_ids]
+        ctl_side = [p for p in after if p["state"] == "control"]
+        assert len(work_side) == 1, after
+        assert work_side[0]["state"] == server.TMUX_DASHBOARD_STATE, after
+        assert work_side[0]["pane"] == tm_now.get("dashboard_pane"), after
+        assert len(ctl_side) == 1, after
+        assert ctl_side[0]["pane"] == tm_now.get("control_pane"), after
+        assert len(after) == 2, after       # 工作窗锚点 + 独立控制窗
 
     # 5) run_script 走 pane
     script = "echo SCRIPT_HELLO\nprintf 'rc=%s\\n' \"$1\"\n"
@@ -386,15 +683,11 @@ async def main() -> int:
                                   args="ARGS", timeout=20, session_tag=TAG)
     print("script:", out.splitlines()[0])
     assert "SCRIPT_HELLO" in out and "rc=ARGS" in out and "exit=0" in out, out
-    assert_one_control_pane_per_window()
+    assert_control_layout(await orchestration_mode(page, s, ctl))
 
     print("LIVE OK")
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(asyncio.run(main()))
-    finally:
-        subprocess.run(["tmux", "-L", OUTER, "kill-server"], capture_output=True)
-        subprocess.run(["tmux", "kill-server"], capture_output=True)
+    run_live("kctmux", main)

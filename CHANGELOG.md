@@ -1,5 +1,139 @@
 # Changelog
 
+## 0.5.9 - 2026-12-14
+
+### Fixed
+- **`-N` shared-tab convergence now actually runs.** The previous gate called
+  `_tmux_live` and refused to converge while any pane was `busy`. `tmux list-panes`
+  describes the whole shared session, so every tab attached to that session reports
+  the identical pane list -- including the caller's own running command -- and the
+  gate could not distinguish tabs at all. In practice convergence was skipped on
+  every real call. Closing a duplicate only sends `closeTab` (it never runs
+  `_tmux_cleanup`), so the session, its windows and every task keep running; the
+  session-wide busy test was therefore both unsafe and useless. It is removed. The
+  remaining gates are tab/identity-level: only rank >= 2 `tmux <host>-N` tabs are
+  eligible, the canonical `tmux <host>` tab is never closed, and a duplicate is left
+  alone when another identity holds an active claim on it, when it is dirty/blocked,
+  disconnected, a user tab without `.shared`, or a same-named tab of another scope.
+  The `.tmux` cache-recovery path from 0.5.8 is unchanged.
+
+## 0.5.8 - 2026-12-14
+
+### Fixed
+- **One host keeps one shared tmux tab even when its `.tmux` cache is gone.** The
+  `.shared` membership record is the authority; `.tmux` is a rebuildable cache. Joining
+  a shared tab used to return "no shared tab" as soon as `_read_tmux_any` was None, so
+  `_connect_tab` opened a fresh tab on every call: each one attached to the same `agent`
+  session and was named `tmux <host>-2`, `-3`, ... without bound. A shared tab whose
+  record still exists is now recovered (`has-session` via the out-of-band channel, then
+  state reconstruction or re-attach) and joined instead. Termius reconnects, cleanup and
+  the failed-kill path below can all leave this cache missing, so recovery treats it as
+  a normal state rather than an unusable tab.
+- **A failed `tmux kill-session` no longer deletes `.tmux`.** `_tmux_cleanup` used to
+  mark `session_killed=True` and clear the state whenever the control call returned,
+  without checking tmux's exit code. A stale session name or an unreachable server made
+  the cache disappear while the tab, `.shared` and the tmux session stayed alive; the
+  clear now happens only on `rc == 0`.
+
+### Added
+- **Existing `-N` shared tabs are tried and then converged.** Before a new tab may be
+  opened, every record-backed candidate is tried in suffix order (the base first, then
+  `-2`, `-3`, ...), and title-only orphans keep the old "must not outrank the best
+  record" rule so a user-renamed tab is not taken. After a successful join onto the
+  canonical `tmux <host>` title, redundant scope-matched `-N` tabs are closed by
+  disconnecting their Termius view only -- not through `_tmux_cleanup`, so the shared
+  session and its task panes keep running. The pass is best effort and leaves alone a
+  tab another identity is claiming, a blocked tab, a user tab, a tab of another scope,
+  and every tab while a task pane is busy.
+
+## 0.5.7 - 2026-12-13
+
+### Added
+- **A dashboard stops itself after an idle period.** The render loop used to run until
+  every subtask was `done`, which never happens for the seed panel created when a tab
+  enters tmux, so a `sleep` loop kept spinning on every connected host forever. The
+  loop now stops when the state file has not been rewritten for
+  `TERMIUS_TMUX_DASH_IDLE` seconds (default 30 minutes; `0`/`off`/`disabled` turns the
+  self-stop off, and `30m`/`1h` are accepted). A state file that never appears counts as
+  idle from the loop's own start, so it cannot spin forever either. The stop sequence is
+  the same as the all-done path — set `@agent_dash_paused=1`, print a notice and exit —
+  but the notice says how long there was no `progress` update and that the next
+  `progress` takes the panel back. A `progress` call rewrites the state file atomically,
+  which renews the clock. The idle check adds no per-round fork: a shell counter is
+  bumped every poll and `date` runs once per check window (60 s by default).
+- **`stop_dashboards(session_tag)` stops every panel of an identity in one call.** It
+  finds every tab whose tmux state carries this identity's work window plus plain tabs
+  the identity still owns, and stops each dashboard. A running loop gets a `@@STOP@@`
+  marker in its state file; the loop prints one final "stopped" panel, sets
+  `@agent_dash_paused=1` and exits, handing the pane back to the shell. If the state
+  file cannot be written (no out-of-band channel) a targeted `C-c` is used instead. A
+  pane whose foreground is a user's program is never interrupted, and a borrowed
+  dashboard (degraded control pane) is marked so the restore path does not restart it.
+  Each tab gets its own result line (stopped / already stopped / nothing to stop /
+  plain mode / tab closed / failure); one failure does not abort the rest. Ordinary
+  `progress` calls never stop anything, and the next `progress` resumes a stopped loop.
+- **Expired dashboard state files are cleaned when a tab enters tmux.** State files are
+  named after the tab id, so every Termius reconnect left another
+  `/tmp/termius-mcp-dash-*` file behind. Entering tmux mode now removes files with that
+  exact prefix that belong to the current uid and have not been touched for 24 hours.
+  Active dashboards rewrite their file on every `progress`, so a live client's file is
+  never in the window; unreadable files are skipped silently and a failure is only a
+  note on the connect result, never a connect failure. Only the out-of-band channel is
+  used, because the screen path types into a pane.
+
+### Changed
+- **Dashboard render loop v11.** `TMUX_DASH_VER` is now `"11"`. State files are keyed by
+  the owner and the **work window name** instead of the tab id and carry a `-v2-` format
+  marker, so a Termius reconnect (which mints a new tab id) continues the same panel
+  instead of resetting it; each work window gets its own file. A v10 loop is stale and is
+  restarted by the next live snapshot through the existing repair path
+  (`_tmux_dash_repairs` → `_tmux_dash_start(restart=True)`).
+- **Expired dashboard files are cleaned by format.** Old tab-id-keyed files (no `-v2-`)
+  are never read by a v11 loop and are removed after one hour; current files keep the
+  24-hour rule. Both still require the current uid and the `termius-mcp-dash-` prefix.
+
+### Fixed
+- **A Local Terminal whose shell is itself WSL bash now gets the out-of-band channel.**
+  The tmux probe runs *inside* the tab, so it sees Linux and a working tmux and reports
+  `wsl: false`; the MCP server is a Windows process whose PATH has no tmux, so
+  `_tmux_oob_argv` returned None. Everything that depends on the channel then failed:
+  the tab was never renamed to `tmux`, no `.shared` was written, a second identity could
+  not find it, and the degraded screen path kept creating `kcctl-*` windows it could not
+  confirm. `_tmux_oob_argv` now asks `wsl.exe` whether it has tmux when no native tmux
+  is on this machine (one short probe, cached; missing wsl.exe, a failure or a timeout
+  is a clean None, never an exception), and `_tmux_enter_mode` records `wsl` on the tab
+  so every later path agrees. The dashboard state file for such a tab is
+  `/tmp/termius-mcp-dash-*` instead of a Windows `C:\...` path that the WSL loop cannot
+  stat.
+- **A dashboard now survives a Termius reconnect.** Its state file was named after the
+  tab id, so every reconnect (a new id) started an empty panel and orphaned the old file.
+  The key is now `owner + work window name`, which the tmux session keeps across
+  reconnects; each work window (`<prefix>-<tag>`, `-2`, ...) has its own file, and the
+  file name carries a `-v2-` marker so the GC can tell it from the old format.
+- **`progress` no longer writes to whichever tab the human last clicked.** It used the
+  `active` fallback of `_resolve`. Panel tools now have their own target selection: an
+  explicit `session=`, otherwise this identity's single tab, otherwise the only tab with
+  a recorded dashboard; anything ambiguous is refused with every candidate listed as
+  `name (id prefix)：有/无 dashboard`. A tab the human opened is never a target.
+- **`run_on_host` and `run_script` can drive the target host's dashboard.** Both accept
+  `goal` / `stage` (as in `progress`) and write them to **each host's own** panel,
+  creating one when the tmux tab has none. Without them an existing panel gets a
+  redacted, 80-character command summary as its latest action (no dashboard is created).
+  Updates only use the out-of-band channel — without it they are skipped with one note,
+  never routed through the screen/kcctl path — and a dashboard failure never changes the
+  command's output or exit status. `password` / `token` / `secret` / `apikey` / `key=`
+  values are masked as `***`.
+- **A failed `progress` now says the panel is dead.** The old "面板未更新" line was easy
+  to ignore; it now says the dashboard has stopped updating, asks for the line to be
+  reported to the user, and names the likely causes (no out-of-band channel, or an
+  unwritable state-file directory). It is still a return value, not an exception.
+- **`kcctl-*` creation no longer strands unmarked windows.** `_tmux_command_mode` checks
+  the client's current screen first: a tmux `:` command prompt left open by an earlier
+  command is cancelled with Esc before anything is typed, and if it cannot be cleared the
+  call refuses to type at all. If a newly created control window cannot be confirmed,
+  `_tmux_create_control` now kills it before raising, so no unclaimed `kcctl-*` window is
+  left behind.
+
 ## 0.5.6 - 2026-12-13
 
 ### Fixed

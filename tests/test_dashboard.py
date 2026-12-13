@@ -1,6 +1,7 @@
 """Work-window dashboard: allocation excludes it, the renderer is display-width
 correct, the focus rules are the user's two conditions, and a killed dashboard is
 rebuilt by the next live snapshot."""
+import os
 import shutil
 import subprocess
 import time
@@ -426,6 +427,18 @@ def test_an_old_render_loop_is_restarted_for_the_heartbeat_version():
         {"window": "@0", "pane": "%1", "split": None, "restart": True}]
 
 
+def test_a_version_10_loop_is_restarted_for_the_window_keyed_version():
+    """v10 的文件名按 tab id 命名；v11 改成 owner+工作窗口后，旧循环必须被重启。"""
+    assert server.TMUX_DASH_VER == "11"
+    panes = [pane("@0", "%1", state=DASH, cmd="sleep", dash="/tmp/dash",
+                  dash_ver="10")]
+    assert server._tmux_dash_repairs([WORK], panes, OWNER, "/tmp/dash") == [
+        {"window": "@0", "pane": "%1", "split": None, "restart": True}]
+    current = [pane("@0", "%1", state=DASH, cmd="sleep", dash="/tmp/dash",
+                    dash_ver=server.TMUX_DASH_VER)]
+    assert server._tmux_dash_repairs([WORK], current, OWNER, "/tmp/dash") == []
+
+
 def test_a_dashboard_running_a_user_program_is_not_restarted():
     panes = [pane("@0", "%1", state=DASH, cmd="vim", dash="/tmp/old",
                   dash_ver="")]
@@ -451,6 +464,8 @@ def _tmux_for_progress():
 def _progress_env(monkeypatch, lockdir, focus_result=(False, "测试原因"),
                   lent=False, paused="", dash_cmd="sh", seen=None):
     bridge = FakeBridge([FakeTerm(TAB)])
+    # progress 的目标选择只认本 tag 自己的 tab；用户的空 tab 不算。
+    server._mark_opened(TAB, tag=TAG)
     tm = _tmux_for_progress()
     expr = server._tmux_dash_expr({"id": TAB, "protocol": "local"}, tm, OWNER)
     dash = pane("@0", "%1",
@@ -751,6 +766,7 @@ def test_progress_reports_plain_mode_without_tmux(monkeypatch, lockdir):
     async def resolve(p, session, strict=False, tag=None):
         return {"id": TAB, "name": "itest", "protocol": "local"}
 
+    server._mark_opened(TAB, tag=TAG)
     monkeypatch.setenv("TERMIUS_TMUX", "auto")
     monkeypatch.setattr(server, "Page", lambda: FakeBridge([FakeTerm(TAB)]))
     monkeypatch.setattr(server, "_resolve", resolve)
@@ -1359,3 +1375,647 @@ def test_retire_restores_a_borrowed_dashboard_without_killing_it(
     time.sleep(1.5)
     screen = real_tmux("capture-pane", "-p", "-t", pid).stdout
     assert "刷新:" in screen and "任务总览" in screen
+
+
+# ---- 闲置自停（A）：真实 shell 跑生成的循环 --------------------------------
+
+def _loop_env(tmp_path, monkeypatch, idle):
+    monkeypatch.setenv("TERMIUS_TMUX_DASH_IDLE", str(idle))
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    fake = bindir / "tmux"
+    fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$KCTMUX_LOG\"\nexit 0\n")
+    fake.chmod(0o755)
+    log = tmp_path / "tmux.log"
+    log.write_text("")
+    env = dict(os.environ,
+               PATH=os.pathsep.join([bindir.as_posix(),
+                                     os.environ.get("PATH", "")]),
+               TMUX_PANE="%0", KCTMUX_LOG=str(log))
+    return env, log
+
+
+def _write_loop(tmp_path, state):
+    path = tmp_path / "loop.sh"
+    path.write_text(server._tmux_dash_loop(state.as_posix()), encoding="utf-8")
+    return path
+
+
+def _sh():
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no POSIX shell (Git for Windows) found")
+    return sh
+
+
+def test_the_render_loop_stops_after_the_idle_timeout(tmp_path, monkeypatch):
+    env, log = _loop_env(tmp_path, monkeypatch, 1)
+    state = tmp_path / "dash"
+    state.write_text("PANEL\n")
+    old = time.time() - 3600
+    os.utime(state, (old, old))
+    loop = _write_loop(tmp_path, state)
+    r = subprocess.run([_sh(), str(loop)], env=env, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=15)
+    assert r.returncode == 0, r.stderr
+    assert "超过 1 秒没有 progress 更新" in r.stdout
+    assert "全部子任务完成" not in r.stdout
+    assert "@agent_dash_paused 1" in log.read_text()
+
+
+def test_the_render_loop_keeps_running_while_the_file_is_fresh(tmp_path, monkeypatch):
+    env, log = _loop_env(tmp_path, monkeypatch, 5)
+    state = tmp_path / "dash"
+    state.write_text("PANEL\n")
+    loop = _write_loop(tmp_path, state)
+    proc = subprocess.Popen([_sh(), str(loop)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        time.sleep(1.5)
+        assert proc.poll() is None, "the loop stopped while the file was fresh"
+        assert "@agent_dash_paused" not in log.read_text()
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_a_progress_write_renews_the_idle_clock(tmp_path, monkeypatch):
+    env, log = _loop_env(tmp_path, monkeypatch, 3)
+    state = tmp_path / "dash"
+    state.write_text("PANEL\n")
+    loop = _write_loop(tmp_path, state)
+    proc = subprocess.Popen([_sh(), str(loop)], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        time.sleep(1.2)
+        os.utime(state)                    # simulate an atomic rewrite by progress
+        time.sleep(2.1)                    # 3.3 s after start: would be idle without it
+        assert proc.poll() is None, "the loop ignored the renewed mtime"
+        assert "@agent_dash_paused" not in log.read_text()
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_the_render_loop_stops_when_the_state_file_never_appears(tmp_path,
+                                                                 monkeypatch):
+    env, log = _loop_env(tmp_path, monkeypatch, 1)
+    state = tmp_path / "never-written"
+    loop = _write_loop(tmp_path, state)
+    r = subprocess.run([_sh(), str(loop)], env=env, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=15)
+    assert r.returncode == 0, r.stderr
+    assert "超过 1 秒没有 progress 更新" in r.stdout
+    assert "@agent_dash_paused 1" in log.read_text()
+
+
+def test_the_stop_marker_and_the_end_marker_stop_the_loop_differently(
+        tmp_path, monkeypatch):
+    env, log = _loop_env(tmp_path, monkeypatch, "off")
+    state = tmp_path / "dash"
+
+    state.write_text("PANEL\n" + server.DASH_STOP_MARK + "\n")
+    r = subprocess.run([_sh(), str(_write_loop(tmp_path, state))], env=env,
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=15)
+    assert "收到 stop_dashboards 指令" in r.stdout
+    assert "全部子任务完成" not in r.stdout
+    assert "@agent_dash_paused 1" in log.read_text()
+
+    log.write_text("")
+    state.write_text("PANEL\n" + server.DASH_END_MARK + "\n")
+    r = subprocess.run([_sh(), str(_write_loop(tmp_path, state))], env=env,
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=15)
+    assert "全部子任务完成" in r.stdout
+    assert "stop_dashboards" not in r.stdout
+    assert "@agent_dash_paused 1" in log.read_text()
+
+
+def test_the_idle_timeout_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("TERMIUS_TMUX_DASH_IDLE", "off")
+    assert server._tmux_dash_idle_seconds() is None
+    loop = server._tmux_dash_loop("/tmp/dash")
+    assert "kccheck" not in loop
+    assert "没有 progress 更新" not in loop
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("1800", 1800.0),
+    ("30m", 1800.0),
+    ("1h", 3600.0),
+    ("45", 45.0),
+    ("off", None),
+    ("0", None),
+    ("disabled", None),
+    ("bogus", 1800.0),                     # unparsable keeps the safety default
+])
+def test_the_idle_setting_is_parsed_like_the_other_tmux_switches(monkeypatch,
+                                                                raw, expected):
+    monkeypatch.setenv("TERMIUS_TMUX_DASH_IDLE", raw)
+    assert server._tmux_dash_idle_seconds() == expected
+
+
+def test_the_idle_notice_uses_minutes_for_the_default():
+    assert server._tmux_dash_idle_text(1800) == "30 分钟"
+    assert server._tmux_dash_idle_text(45) == "45 秒"
+
+
+def test_the_idle_check_is_counter_gated_not_a_per_round_fork(monkeypatch):
+    monkeypatch.setenv("TERMIUS_TMUX_DASH_IDLE", "1800")
+    loop = server._tmux_dash_loop("/tmp/dash")
+    assert "kcround=$((kcround + 1))" in loop
+    assert 'kcround" -ge "$kccheck"' in loop
+    # `date` runs once at startup and once inside the gated block; never per round.
+    assert loop.count("date +%s") == 2
+    assert loop.index('kcround" -ge') < loop.index("kcnowsec=$(date +%s")
+
+
+# ---- 一键全停（C） ----------------------------------------------------------
+
+def _stop_env(monkeypatch, cmd="sleep", state=DASH, write_ok=True):
+    tm = {"session": "agent", "owner": OWNER, "tag": TAG, "temp": False,
+          "work_name": "dsh-dash-unit", "prefix": "C-b", "dash": "/tmp/x"}
+    dash = pane("@0", "%1", state=state, cmd=cmd, owner=OWNER, dash="/tmp/x",
+                borrowed="1" if state == server.TMUX_CONTROL_STATE else "")
+    seen = {}
+
+    async def attached(p, s, t):
+        return t
+
+    async def live(p, s, t):
+        return [WORK], [dash]
+
+    async def write(p, s, t, d, text, owner, window_name=None):
+        seen["text"] = text
+        seen["window_name"] = window_name
+        return (True, "") if write_ok else (False, "带外通道不可用")
+
+    async def wait(p, s, t, pid, timeout):
+        seen["waited"] = pid
+        return True
+
+    async def pause(p, s, t, pid):
+        seen["paused"] = pid
+
+    async def control(p, s, t, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                      readonly=False):
+        seen.setdefault("cmds", []).append(script)
+        return {"status": "done", "rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_read_tmux", lambda tab_id, tag=None: tm)
+    monkeypatch.setattr(server, "_tmux_ensure_attached", attached)
+    monkeypatch.setattr(server, "_tmux_live", live)
+    monkeypatch.setattr(server, "_tmux_dash_write", write)
+    monkeypatch.setattr(server, "_tmux_dash_wait_shell", wait)
+    monkeypatch.setattr(server, "_tmux_dash_pause", pause)
+    monkeypatch.setattr(server, "_tmux_control", control)
+    s = {"id": TAB, "name": "itest", "protocol": "local", "connected": True}
+    return s, seen
+
+
+def test_stop_dashboards_marks_a_running_loop_and_hands_the_pane_back(monkeypatch,
+                                                                      lockdir):
+    s, seen = _stop_env(monkeypatch)
+    out = run(server._stop_one_dashboard(None, s, TAG))
+    assert "dashboard 已停止" in out and "交还 shell" in out
+    assert seen["text"].splitlines()[-1] == server.DASH_STOP_MARK
+    assert seen["waited"] == "%1" and seen["paused"] == "%1"
+    assert not any("C-c" in c for c in seen.get("cmds", []))
+
+
+def test_stop_dashboards_uses_a_targeted_c_c_when_the_file_cannot_be_written(
+        monkeypatch, lockdir):
+    s, seen = _stop_env(monkeypatch, write_ok=False)
+    out = run(server._stop_one_dashboard(None, s, TAG))
+    assert "dashboard 已停止" in out
+    assert any("C-c" in c for c in seen.get("cmds", []))
+    assert seen["paused"] == "%1"
+
+
+def test_stop_dashboards_never_interrupts_a_user_program(monkeypatch, lockdir):
+    s, seen = _stop_env(monkeypatch, cmd="vim")
+    out = run(server._stop_one_dashboard(None, s, TAG))
+    assert "占用，未停止" in out
+    assert "text" not in seen and not seen.get("cmds")
+
+
+def test_stop_dashboards_treats_a_borrowed_dashboard_as_already_stopped(
+        monkeypatch, lockdir):
+    s, seen = _stop_env(monkeypatch, cmd="sh",
+                        state=server.TMUX_CONTROL_STATE)
+    out = run(server._stop_one_dashboard(None, s, TAG))
+    assert "借作控制 pane" in out and "恢复后不会自动重启" in out
+    assert seen["text"].splitlines()[-1] == server.DASH_STOP_MARK
+    assert not any("C-c" in c for c in seen.get("cmds", []))
+
+
+def test_stop_dashboards_reports_every_tab_and_keeps_going_after_a_failure(
+        monkeypatch, lockdir):
+    tag = "sweep-tag"
+    owner = "dsh/" + tag
+    ok_id = "11111111-0000-0000-0000-000000000001"
+    bad_id = "22222222-0000-0000-0000-000000000002"
+    plain_id = "33333333-0000-0000-0000-000000000003"
+    for tab_id in (ok_id, bad_id):
+        server._write_tmux(tab_id, {"session": "agent", "owner": owner,
+                                    "work": {owner: {"work_name": "w"}}})
+    server._mark_opened(plain_id, tag=tag)
+    sessions = [
+        {"id": ok_id, "name": "ok-host", "protocol": "ssh", "connected": True},
+        {"id": bad_id, "name": "bad-host", "protocol": "ssh", "connected": True},
+        {"id": plain_id, "name": "plain-host", "protocol": "ssh",
+         "connected": True},
+    ]
+
+    class P:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def call(self, fn, *args):
+            assert fn == "sessions"
+            return sessions
+
+    async def stop_one(p, s, t):
+        if s["id"] == ok_id:
+            return f"[{s['name']}] dashboard 已停止"
+        if s["id"] == bad_id:
+            raise RuntimeError("host unreachable")
+        return f"[{s['name']}] plain 模式无 dashboard"
+
+    monkeypatch.setattr(server, "Page", lambda: P())
+    monkeypatch.setattr(server, "_stop_one_dashboard", stop_one)
+    out = run(server.stop_dashboards(session_tag=tag))
+    assert out.splitlines()[0] == "dashboard 全停："
+    assert "ok-host" in out and "dashboard 已停止" in out
+    assert "bad-host" in out and "host unreachable" in out
+    assert "plain-host" in out and "plain 模式无 dashboard" in out
+
+
+def test_stop_dashboards_reports_nothing_when_nothing_matches(monkeypatch, lockdir):
+    class P:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def call(self, fn, *args):
+            return []
+
+    monkeypatch.setattr(server, "Page", lambda: P())
+    out = run(server.stop_dashboards(session_tag="nobody"))
+    assert "没有找到" in out
+
+
+# ---- 状态文件累积清理（E） --------------------------------------------------
+
+def test_the_dash_gc_removes_only_expired_files_with_its_prefix(tmp_path):
+    sh = _sh()
+    old = tmp_path / (server.DASH_FILE_PREFIX + "old")
+    fresh = tmp_path / (server.DASH_FILE_PREFIX + "fresh")
+    other = tmp_path / "other-project-file"
+    subdir = tmp_path / (server.DASH_FILE_PREFIX + "dir")
+    for f in (old, fresh, other):
+        f.write_text("x")
+    subdir.mkdir()
+    past = time.time() - 2 * server.DASH_GC_AGE_SECONDS
+    os.utime(old, (past, past))
+    os.utime(other, (past, past))
+    script = server._tmux_dash_gc_script(tmp_path.as_posix())
+    r = subprocess.run([sh, "-c", script], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=20)
+    assert r.returncode == 0, r.stderr
+    assert not old.exists()
+    assert fresh.exists() and other.exists() and subdir.exists()
+    assert "KCGONE|" in r.stdout and old.name in r.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs chown to test another uid")
+def test_the_dash_gc_skips_files_owned_by_another_uid(tmp_path):
+    sh = _sh()
+    foreign = tmp_path / (server.DASH_FILE_PREFIX + "foreign")
+    foreign.write_text("x")
+    past = time.time() - 2 * server.DASH_GC_AGE_SECONDS
+    os.utime(foreign, (past, past))
+    try:
+        os.chown(foreign, 12345, 12345)
+    except (OSError, PermissionError):
+        pytest.skip("cannot chown here")
+    script = server._tmux_dash_gc_script(tmp_path.as_posix())
+    subprocess.run([sh, "-c", script], capture_output=True, text=True,
+                   encoding="utf-8", errors="replace", timeout=20)
+    assert foreign.exists()
+
+
+def test_the_dash_gc_is_a_silent_noop_without_the_out_of_band_channel():
+    assert run(server._tmux_dash_gc(None, {}, {}, None)) == ""
+
+
+def test_the_dash_gc_failure_is_a_note_not_an_error(monkeypatch):
+    async def boom(*args, **kwargs):
+        raise RuntimeError("exec unavailable")
+
+    monkeypatch.setattr(server, "_tmux_oob_run", boom)
+    out = run(server._tmux_dash_gc(None, {}, {}, "ssh"))
+    assert "清理跳过" in out
+
+
+def test_the_connect_note_carries_the_gc_result():
+    info = {"enabled": True, "version": "tmux 3.3",
+            "state": {"session": "agent", "work_name": "w"},
+            "gc": "已清理 2 个过期 dashboard 状态文件"}
+    assert "已清理 2 个过期 dashboard 状态文件" in server._tmux_note(info)
+
+
+# ---- 闲置自停：真实 tmux（Linux/CI 上运行，Windows 跳过） -------------------
+
+def test_the_render_loop_stops_itself_on_idle_in_a_real_tmux(real_tmux, tmp_path,
+                                                             monkeypatch):
+    wid = real_tmux("list-windows", "-t", "dash",
+                    "-F", "#{window_id}").stdout.split()[0]
+    pane_id = real_tmux("list-panes", "-t", wid,
+                        "-F", "#{pane_id}").stdout.split()[0]
+    state = tmp_path / "idle-dash"
+    state.write_text("PANEL\n")
+    old = time.time() - 3600
+    os.utime(state, (old, old))
+    monkeypatch.setenv("TERMIUS_TMUX_DASH_IDLE", "1")
+    loop = server._tmux_dash_loop(state.as_posix())
+    real_tmux("send-keys", "-t", pane_id, "-l", "--", loop)
+    real_tmux("send-keys", "-t", pane_id, "Enter")
+    time.sleep(3.0)
+    screen = real_tmux("capture-pane", "-p", "-t", pane_id,
+                       "-S", "-200").stdout
+    assert "超过 1 秒没有 progress 更新" in screen
+    paused = real_tmux("show-options", "-p", "-t", pane_id,
+                       "@agent_dash_paused").stdout.strip()
+    assert paused == "@agent_dash_paused 1"
+    cmd = real_tmux("display-message", "-p", "-t", pane_id,
+                    "#{pane_current_command}").stdout.strip()
+    assert cmd in server.TMUX_SHELLS
+
+
+def test_a_wsl_hosted_local_tab_uses_the_wsl_dashboard_path():
+    """shell 是 WSL bash 的 local tab 上，刷新循环跑在 WSL 里：状态文件必须是
+    /tmp/...，而不是 Windows 的 LOCK_DIR 路径（后者在 WSL 里不是同一个坐标）。"""
+    expr = server._tmux_dash_expr({"id": TAB, "protocol": "local"},
+                                  {"wsl": True}, OWNER)
+    assert expr.startswith("/tmp/termius-mcp-dash-")
+    assert ":" not in expr
+
+
+# ---- 面板身份：owner + 工作窗口，与 tab id 无关 -----------------------------
+
+def test_the_dashboard_file_is_stable_across_a_tab_reconnect():
+    a = server._tmux_dash_expr({"id": "aaaaaaaa-0000", "protocol": "local"},
+                               {"work_name": "cc-demo"}, OWNER)
+    b = server._tmux_dash_expr({"id": "bbbbbbbb-0000", "protocol": "local"},
+                               {"work_name": "cc-demo"}, OWNER)
+    assert a == b                       # Termius 重连换 tab id，内容不归零
+    assert "dash-v2-" in a
+
+
+def test_each_work_window_gets_its_own_dashboard_file():
+    first = server._tmux_dash_expr({"id": TAB, "protocol": "ssh"},
+                                   {"work_name": "cc-demo"}, OWNER)
+    second = server._tmux_dash_expr({"id": TAB, "protocol": "ssh"},
+                                    {"work_name": "cc-demo-2"}, OWNER)
+    assert first != second
+    assert first.startswith("/tmp/termius-mcp-dash-v2-")
+
+
+def test_repairs_compare_each_window_against_its_own_dashboard_file():
+    second = win("@2", 2, "dsh-dash-unit-2")
+    panes = [pane("@0", "%0", state=DASH, cmd="sleep", dash="/tmp/w0",
+                  dash_ver=server.TMUX_DASH_VER),
+             pane("@2", "%2", state=DASH, cmd="sleep", dash="/tmp/w2",
+                  dash_ver=server.TMUX_DASH_VER)]
+
+    def expr_for(name):
+        return "/tmp/w0" if name == "dsh-dash-unit" else "/tmp/w2"
+
+    assert server._tmux_dash_repairs([WORK, second], panes, OWNER,
+                                     expr_for) == []
+
+
+# ---- progress 的目标选择：不猜 active ---------------------------------------
+
+def _dash_state(tab_id, dash_pane="%1"):
+    server._write_tmux(tab_id, {"session": "agent", "owner": OWNER,
+                                "work": {OWNER: {"work_name": "w"}},
+                                "dashboard_pane": dash_pane})
+    server._mark_opened(tab_id, tag=TAG)
+
+
+class _SessionsPage:
+    def __init__(self, sessions):
+        self.sessions = sessions
+
+    async def call(self, fn, *args):
+        assert fn == "sessions"
+        return self.sessions
+
+
+def _session(tab_id, name, active=False):
+    return {"id": tab_id, "name": name, "title": name, "protocol": "ssh",
+            "active": active}
+
+
+def test_dashboard_target_errors_and_lists_every_candidate_when_ambiguous(lockdir):
+    a = "11111111-0000-0000-0000-000000000001"
+    b = "22222222-0000-0000-0000-000000000002"
+    c = "33333333-0000-0000-0000-000000000003"
+    _dash_state(a, "%1")
+    _dash_state(b, "%2")
+    _dash_state(c, "")
+    page = _SessionsPage([_session(a, "host-a", active=True),
+                          _session(b, "host-b"), _session(c, "host-c")])
+    s, err = run(server._dash_target(page, None, TAG))
+    assert s is None
+    assert "host-a" in err and "host-b" in err and "host-c" in err
+    assert "有 dashboard" in err and "无 dashboard" in err
+    assert "session=" in err
+
+
+def test_dashboard_target_selects_the_only_tab_that_has_a_dashboard(lockdir):
+    a = "11111111-0000-0000-0000-000000000001"
+    b = "22222222-0000-0000-0000-000000000002"
+    _dash_state(a, "%1")
+    _dash_state(b, "")
+    page = _SessionsPage([_session(a, "host-a"), _session(b, "host-b")])
+    s, err = run(server._dash_target(page, None, TAG))
+    assert err == "" and s["id"] == a
+
+
+def test_dashboard_target_never_picks_a_user_tab_even_if_it_is_active(lockdir):
+    own = "11111111-0000-0000-0000-000000000001"
+    user = "99999999-0000-0000-0000-000000000009"
+    _dash_state(own, "%1")
+    page = _SessionsPage([_session(own, "own-host"),
+                          _session(user, "user-tab", active=True)])
+    s, err = run(server._dash_target(page, None, TAG))
+    assert err == "" and s["id"] == own
+
+
+def test_progress_with_several_panels_returns_the_candidate_list(monkeypatch,
+                                                                lockdir):
+    a = "11111111-0000-0000-0000-000000000001"
+    b = "22222222-0000-0000-0000-000000000002"
+    _dash_state(a, "%1")
+    _dash_state(b, "%2")
+    t1 = FakeTerm(a, name="host-a", protocol="ssh")
+    t2 = FakeTerm(b, name="host-b", protocol="ssh")
+    monkeypatch.setattr(server, "Page", lambda: FakeBridge([t1, t2]))
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    out = run(server.progress(stage="正在做事", session_tag=TAG))
+    assert "host-a" in out and "host-b" in out
+    assert "有 dashboard" in out and "session=" in out
+
+
+# ---- run_on_host / run_script：远程主机的面板 -------------------------------
+
+def test_the_command_summary_masks_secret_values_and_truncates():
+    text = server._dash_command_summary(
+        "mysql --password=hunter2 --token abcdef TOKEN=xyz secret: s3cr3t "
+        "api_key=k1 key=v1 --apikey 'q q'")
+    for secret in ("hunter2", "abcdef", "xyz", "s3cr3t", "k1", "v1", "q q"):
+        assert secret not in text, (secret, text)
+    assert "***" in text
+    long = server._dash_command_summary("x" * 200)
+    assert len(long) <= 81 and long.endswith("…")
+
+
+def test_a_host_dashboard_update_is_skipped_without_the_out_of_band_channel(
+        monkeypatch, lockdir):
+    server._write_tmux(TAB, {"session": "agent", "owner": OWNER,
+                             "work_name": "dsh-dash-unit"})
+
+    async def no_oob(p, s, tm):
+        return None, "exec unavailable"
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", no_oob)
+    out = run(server._dash_action_for_tab(
+        None, {"id": TAB, "name": "h1"}, TAG, note="echo hi"))
+    assert "带外通道不可用" in out and "跳过" in out
+
+
+def test_a_host_dashboard_update_writes_the_summary_through_oob(monkeypatch,
+                                                                lockdir):
+    server._write_tmux(TAB, {"session": "agent", "owner": OWNER,
+                             "work_name": "dsh-dash-unit"})
+    dash = pane("@0", "%1", state=DASH, cmd="sleep", owner=OWNER)
+    seen = {}
+
+    async def ready(p, s, tm):
+        return "local", ""
+
+    async def live(p, s, tm):
+        return [WORK], [dash]
+
+    async def write(p, s, tm, d, text, owner, window_name=None):
+        seen["text"] = text
+        seen["window_name"] = window_name
+        return True, ""
+
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+    monkeypatch.setattr(server, "_tmux_live", live)
+    monkeypatch.setattr(server, "_tmux_dash_write", write)
+    out = run(server._dash_action_for_tab(
+        None, {"id": TAB, "name": "h1"}, TAG, note="echo hi"))
+    assert out == ""
+    assert "echo hi" in seen["text"]
+    assert seen["window_name"] == "dsh-dash-unit"
+
+
+def test_run_on_host_carries_goal_and_stage_and_appends_the_panel_note(
+        monkeypatch, lockdir):
+    seen = {}
+
+    async def one(name, command, timeout, sudo, claimed, opened, tag,
+                  goal=None, stage=None):
+        seen.update(goal=goal, stage=stage, tag=tag)
+        s = {"id": "ffffffff-0000-0000-0000-0000000000ff", "name": name}
+        return ({"status": "done", "rc": 0, "body": ["ok"]}, s,
+                f"[{name}] 面板：带外通道不可用，已跳过 dashboard 更新")
+
+    monkeypatch.setattr(server, "_run_one_host", one)
+    out = run(server.run_on_host("h1", "echo hi", goal="目标", stage="阶段",
+                                 session_tag="dash-unit"))
+    assert seen["goal"] == "目标" and seen["stage"] == "阶段"
+    assert "面板：带外通道不可用" in out
+    assert "ok" in out
+
+
+# ---- GC：老格式短宽限，新格式 24h --------------------------------------------
+
+def test_the_dash_gc_gives_old_format_files_a_short_grace(tmp_path):
+    sh = _sh()
+    legacy_recent = tmp_path / "termius-mcp-dash-dsh-x-111111111111"
+    legacy_old = tmp_path / "termius-mcp-dash-dsh-x-222222222222"
+    v2_old = tmp_path / "termius-mcp-dash-v2-dsh-x-333333333333"
+    v2_fresh = tmp_path / "termius-mcp-dash-v2-dsh-x-444444444444"
+    for f in (legacy_recent, legacy_old, v2_old, v2_fresh):
+        f.write_text("x")
+    now = time.time()
+    os.utime(legacy_recent, (now - 1800, now - 1800))       # 30 min
+    os.utime(legacy_old, (now - 2 * 3600, now - 2 * 3600))  # 2 h
+    os.utime(v2_old, (now - 2 * 86400, now - 2 * 86400))    # 2 days
+    script = server._tmux_dash_gc_script(tmp_path.as_posix())
+    subprocess.run([sh, "-c", script], capture_output=True, text=True,
+                   encoding="utf-8", errors="replace", timeout=20)
+    assert legacy_recent.exists()       # 部署/重启宽限期内不删
+    assert not legacy_old.exists()      # 老格式一小时后就清
+    assert not v2_old.exists()          # 新格式仍按 24h
+    assert v2_fresh.exists()
+
+
+# ---- kcctl：命令提示符前置检查 + 失败回滚 -----------------------------------
+
+class _CmdPage:
+    """read() returns the scripted prompt lines (last one repeats); input() records."""
+
+    def __init__(self, prompts):
+        self.prompts = list(prompts)
+        self.inputs = []
+        self.reads = 0
+
+    async def call(self, fn, *args):
+        if fn == "read":
+            line = self.prompts[min(self.reads, len(self.prompts) - 1)]
+            self.reads += 1
+            return {"lines": [line, "[[KCTMUX]]>>KC:work<<>>KCP:%0<<"],
+                    "prompt_line": line, "before_cursor": line, "cursor_row": 0}
+        if fn == "input":
+            self.inputs.append(args[1])
+            return True
+        raise AssertionError(fn)
+
+
+def test_command_mode_clears_a_stuck_tmux_prompt_before_typing():
+    page = _CmdPage([":select-window -t @1", "me@box % "])
+    run(server._tmux_command_mode(page, {"id": TAB}, {"prefix": "C-b"},
+                                  "select-pane -t %1"))
+    assert page.inputs[0] == "\x1b"                 # 先取消残留的命令提示符
+    assert "select-pane -t %1" in page.inputs
+    assert page.inputs[-1] == "\r"
+
+
+def test_command_mode_refuses_to_type_when_the_prompt_cannot_be_cleared():
+    page = _CmdPage([":stuck-prompt"])
+    with pytest.raises(RuntimeError, match="命令提示符"):
+        run(server._tmux_command_mode(page, {"id": TAB}, {"prefix": "C-b"},
+                                      "select-pane -t %1"))
+    assert page.inputs == ["\x1b"]                  # 只发了 Esc，没有叠字符
+
+
+def test_create_control_rolls_back_a_window_it_could_not_confirm(monkeypatch):
+    monkeypatch.setattr(server, "TMUX_SWITCH_WAIT", 0.1)
+    page = _CmdPage(["me@box % "])
+    tm = {"prefix": "C-b", "owner": OWNER}
+    with pytest.raises(RuntimeError, match="已尝试删除该窗口"):
+        run(server._tmux_create_control(page, {"id": TAB}, tm))
+    assert any("kill-window -t kcctl-" in x for x in page.inputs)

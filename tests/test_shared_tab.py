@@ -883,3 +883,321 @@ def test_a_manual_user_tab_is_never_touched_beside_a_shared_tab(monkeypatch,
     assert server._read_opened(USER_TAB) is None
     assert server._read_shared(USER_TAB) is None
     assert server._read_claim(USER_TAB) is None
+
+
+# ---- L. 状态文件丢失后的恢复、候选兜底与 -N 收敛 ---------------------------
+# `.tmux` 只是缓存，`.shared` 才是成员凭据。缓存丢了（一次失败的 kill-session
+# 也会把它清掉）不能让调用方改开一个新 tab；否则同一主机每次调用都会多一个
+# `tmux <host>-N`，全都 attach 在同一个 session 上。
+
+HOST_ID = 7
+HELD_TAB = "ffff7777-0000-0000-0000-0000000000ff"
+DIRTY_TAB = "11118888-0000-0000-0000-000000000011"
+
+
+def attached(term):
+    """把 tab 画成已经 attach 在 tmux 里的样子；恢复路径不能往这块屏里键入。"""
+    term.lines = [f"{server.TMUX_STATUS_SENTINEL}>>KC:tmux<<>>KCP:%0<<"]
+
+
+def recover_oob(monkeypatch, live=True):
+    """带外通道：has-session 的答案可控，show-options 返回可用的会话字段。"""
+    async def oob_raw(p, s, tm, script, timeout, host_side=False):
+        if "has-session" in script:
+            return {"rc": 0 if live else 1,
+                    "lines": ["%0"] if live else ["can't find session"]}
+        if "show-options" in script:
+            return {"rc": 0, "lines": ["prefix C-b", "tmux 3.3a"]}
+        return {"rc": 0, "lines": ["%0"]}
+    monkeypatch.setattr(server, "_tmux_oob_run_raw", oob_raw)
+
+
+def join_ready(monkeypatch, kind="ssh"):
+    async def ready(p, s, tm):
+        return kind, ""
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+
+def no_real_connect(bridge, monkeypatch):
+    def connectHost(ref, dry_run):
+        if not dry_run:
+            raise AssertionError("connectHost must not open a tab: a shared tab exists")
+        return {"label": bridge.HOST["label"], "address": bridge.HOST["address"],
+                "dry_run": True}
+    monkeypatch.setattr(bridge, "_connectHost", connectHost)
+
+
+def host_term(tab_id, title, address="10.0.0.1", local_id=HOST_ID):
+    term = FakeTerm(tab_id, name=title, protocol="ssh", prompt="u@h $")
+    term.host_local_id = local_id
+    return term
+
+
+def add_host_shared(tab_id, title, scope, tag="other", client="dsh"):
+    server._shared_join(tab_id, tag, scope, title, client=client)
+
+
+def test_a_host_shared_tab_without_tmux_state_is_joined_not_replaced(monkeypatch,
+                                                                     lockdir):
+    """真实故障：`.shared` 在、`.tmux` 不在。必须重建缓存并加入，不能每次新开。"""
+    base = host_term(TAB, "tmux 10.0.0.1")
+    attached(base)
+    bridge = HostBridge([base])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux 10.0.0.1", host_scope())
+    assert server._read_tmux_any(TAB) is None
+
+    recover_oob(monkeypatch)
+    join_ready(monkeypatch)
+    no_real_connect(bridge, monkeypatch)
+
+    out = run(server.connect_host("web-1", probe=False, session_tag="mine"))
+    out2 = run(server.connect_host("web-1", probe=False, session_tag="mine"))
+
+    assert len(bridge.terms) == 1 and TAB in bridge.terms
+    assert base.sent == []                       # attached: recovery did not type
+    assert server._read_tmux(TAB, "mine")["session"] == "agent"
+    assert server._read_tmux(TAB, "mine")["oob"]["ok"] is True
+    rec = server._read_shared(TAB)
+    assert ("cc", "mine") in {(m["client"], m["tag"]) for m in rec["members"]}
+    assert "reused existing tab" in out and "reused existing tab" in out2
+
+
+def test_a_local_shared_tab_without_tmux_state_is_joined_not_replaced(monkeypatch,
+                                                                      lockdir):
+    base = FakeTerm(TAB, name="tmux", protocol="local", prompt="me@box %")
+    attached(base)
+    bridge = FakeBridge([base])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux", local_scope())
+
+    recover_oob(monkeypatch)
+    join_ready(monkeypatch, "local")
+
+    def no_open():
+        raise AssertionError("openLocalTab must not be called")
+    monkeypatch.setattr(bridge, "_openLocalTab", no_open)
+
+    out = run(server.open_local_tab(session_tag="mine"))
+
+    assert len(bridge.terms) == 1 and TAB in bridge.terms
+    assert base.sent == []
+    assert server._read_tmux(TAB, "mine")["session"] == "agent"
+    assert "reused existing tab" in out
+
+
+def test_a_detached_shared_tab_without_tmux_state_is_reattached_and_joined(
+        monkeypatch, lockdir):
+    """缓存没了、tab 也已 detach（停在干净提示符）时，重新 attach 并加入。"""
+    base = FakeTerm(TAB, name="tmux", protocol="local", prompt="me@box %")
+    bridge = FakeBridge([base])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux", local_scope())
+    assert server._read_tmux_any(TAB) is None
+
+    recover_oob(monkeypatch)
+    tmux_stack(monkeypatch, bridge, oob=("local", ""))
+    join_ready(monkeypatch, "local")
+
+    def no_open():
+        raise AssertionError("openLocalTab must not be called")
+    monkeypatch.setattr(bridge, "_openLocalTab", no_open)
+
+    out = run(server.open_local_tab(session_tag="mine"))
+
+    assert len(bridge.terms) == 1 and TAB in bridge.terms
+    assert server._read_tmux(TAB, "mine")["session"] == "agent"
+    assert server._read_shared(TAB)["title"] == "tmux"
+    assert "reused existing tab" in out
+
+
+def test_existing_suffix_tabs_are_converged_after_the_join(monkeypatch, lockdir):
+    """基准 tab 恢复成功后，同 scope 的 `-2`/`-3` 冗余 tab 被关掉，而不是留着。"""
+    base = host_term(TAB, "tmux 10.0.0.1")
+    attached(base)
+    dup2 = host_term(TAB2, "tmux 10.0.0.1-2")
+    dup3 = host_term(PLAIN_TAB, "tmux 10.0.0.1-3")
+    bridge = HostBridge([base, dup2, dup3])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux 10.0.0.1", host_scope())
+    add_host_shared(TAB2, "tmux 10.0.0.1-2", host_scope())
+    add_host_shared(PLAIN_TAB, "tmux 10.0.0.1-3", host_scope())
+
+    recover_oob(monkeypatch)
+    join_ready(monkeypatch)
+    no_real_connect(bridge, monkeypatch)
+
+    out = run(server.connect_host("web-1", probe=False, session_tag="mine"))
+
+    assert TAB in bridge.terms
+    assert TAB2 not in bridge.terms and PLAIN_TAB not in bridge.terms
+    assert sorted(bridge.closed) == sorted([TAB2, PLAIN_TAB])
+    assert not server._shared_path(TAB2).exists()
+    assert "reused existing tab" in out
+
+
+def test_convergence_leaves_user_other_scope_held_and_blocked_tabs(monkeypatch,
+                                                                    lockdir):
+    """四条安全边界：用户 tab、别的 scope、别的身份 claim、blocked，一律不动。"""
+    base = host_term(TAB, "tmux 10.0.0.1")
+    attached(base)
+    user = host_term(USER_TAB, "tmux 10.0.0.1-4")
+    other = host_term(OTHER_TAB, "tmux 10.0.0.1-5")
+    held = host_term(HELD_TAB, "tmux 10.0.0.1-6")
+    dirty = host_term(DIRTY_TAB, "tmux 10.0.0.1-7")
+    bridge = HostBridge([base, user, other, held, dirty])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux 10.0.0.1", host_scope())
+    add_host_shared(OTHER_TAB, "tmux 10.0.0.1-5",
+                    host_scope(address="10.0.0.2", local_id=8))
+    add_host_shared(HELD_TAB, "tmux 10.0.0.1-6", host_scope())
+    add_host_shared(DIRTY_TAB, "tmux 10.0.0.1-7", host_scope())
+    server._write_claim(HELD_TAB, tag="other", client="dsh")
+    server._mark_dirty(DIRTY_TAB, "still running")
+
+    recover_oob(monkeypatch)
+    join_ready(monkeypatch)
+    no_real_connect(bridge, monkeypatch)
+
+    run(server.connect_host("web-1", probe=False, session_tag="mine"))
+
+    for tab in (user, other, held, dirty):
+        assert tab.id in bridge.terms
+    assert bridge.closed == []
+
+
+def test_convergence_happens_while_the_session_has_busy_panes(monkeypatch, lockdir):
+    """Session 级 pane 列表在 tab 维度上没有信息量，不能当收敛闸门。
+
+    `tmux list-panes` 返回整个共享 session 的 pane；每个 attach 的 tab 看到的完全
+    相同，包括调用方自己正在跑的命令。关掉一个冗余 view 只是 detach，不会碰任何
+    pane，所以这里故意把 `_tmux_live` / `_tmux_cleanup` 换成炸弹：两者都不该被调用。
+    """
+    base = host_term(TAB, "tmux 10.0.0.1")
+    attached(base)
+    dup2 = host_term(TAB2, "tmux 10.0.0.1-2")
+    bridge = HostBridge([base, dup2])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux 10.0.0.1", host_scope())
+    add_host_shared(TAB2, "tmux 10.0.0.1-2", host_scope())
+
+    recover_oob(monkeypatch)
+    join_ready(monkeypatch)
+    no_real_connect(bridge, monkeypatch)
+
+    async def no_session_panes(*a, **kw):
+        raise AssertionError("session-wide panes must not gate convergence")
+    async def no_tmux_cleanup(*a, **kw):
+        raise AssertionError("a duplicate is detached, never tmux-cleaned")
+    monkeypatch.setattr(server, "_tmux_live", no_session_panes)
+    monkeypatch.setattr(server, "_tmux_cleanup", no_tmux_cleanup)
+
+    run(server.connect_host("web-1", probe=False, session_tag="mine"))
+
+    assert TAB in bridge.terms
+    assert TAB2 not in bridge.terms
+    assert bridge.closed == [TAB2]
+
+
+def test_two_canonical_titled_shared_tabs_are_both_kept(monkeypatch, lockdir):
+    """只关 rank >= 2 的 `-N`；另一个基准标题的共享 tab 也保留。"""
+    base = host_term(TAB, "tmux 10.0.0.1")
+    attached(base)
+    other_base = host_term(TAB2, "tmux 10.0.0.1")
+    bridge = HostBridge([base, other_base])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux 10.0.0.1", host_scope())
+    add_host_shared(TAB2, "tmux 10.0.0.1", host_scope())
+
+    recover_oob(monkeypatch)
+    join_ready(monkeypatch)
+    no_real_connect(bridge, monkeypatch)
+
+    run(server.connect_host("web-1", probe=False, session_tag="mine"))
+
+    assert TAB in bridge.terms and TAB2 in bridge.terms
+    assert bridge.closed == []
+
+
+def test_a_dead_base_falls_back_to_an_existing_suffix_tab(monkeypatch, lockdir):
+    """基准 tab 的会话确实不可用时，先尝试已有的 `-2`，不直接开新 tab。"""
+    base = host_term(TAB, "tmux 10.0.0.1")
+    attached(base)
+    suffix = host_term(TAB2, "tmux 10.0.0.1-2")
+    bridge = HostBridge([base, suffix])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    add_host_shared(TAB, "tmux 10.0.0.1", host_scope())
+    add_host_shared(TAB2, "tmux 10.0.0.1-2", host_scope())
+    server._write_tmux(TAB2, tm_state(owner=server._tmux_owner("other", False),
+                                      tag="other", work_name="cc-other",
+                                      work_base="cc-other"))
+
+    recover_oob(monkeypatch, live=False)
+    join_ready(monkeypatch)
+    no_real_connect(bridge, monkeypatch)
+
+    out = run(server.connect_host("web-1", probe=False, session_tag="mine"))
+
+    assert TAB2 in bridge.terms
+    assert "reused existing tab" in out
+    assert ("cc", "mine") in {(m["client"], m["tag"])
+                              for m in server._read_shared(TAB2)["members"]}
+
+
+def test_a_failed_kill_session_does_not_clear_the_tmux_cache(monkeypatch, lockdir):
+    """kill-session 失败（rc!=0）时不能清 `.tmux`：这正是缓存凭空消失的一个来源。"""
+    owner = server._tmux_owner("mine", False)
+    server._write_tmux(TAB, tm_state(owner=owner, tag="mine", work_name="cc-mine"))
+
+    async def live(p, s, tm):
+        return [], []
+
+    async def control(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                      readonly=False):
+        return {"status": "done", "rc": 1, "body": ["can't find session"]}
+
+    async def ready(p, s, tm):
+        return None, "no channel"
+    monkeypatch.setattr(server, "_tmux_live", live)
+    monkeypatch.setattr(server, "_tmux_control", control)
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+    rec = run(server._tmux_cleanup(None, {"id": TAB},
+                                   server._read_tmux(TAB, "mine"),
+                                   kill_session=True))
+
+    assert rec["session_killed"] is False
+    assert server._read_tmux(TAB, "mine") is not None
+
+
+def test_a_successful_kill_session_still_clears_the_tmux_cache(monkeypatch, lockdir):
+    owner = server._tmux_owner("mine", False)
+    server._write_tmux(TAB, tm_state(owner=owner, tag="mine", work_name="cc-mine"))
+
+    async def live(p, s, tm):
+        return [], []
+
+    async def control(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                      readonly=False):
+        return {"status": "done", "rc": 0, "body": []}
+
+    async def ready(p, s, tm):
+        return None, "no channel"
+    monkeypatch.setattr(server, "_tmux_live", live)
+    monkeypatch.setattr(server, "_tmux_control", control)
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+    rec = run(server._tmux_cleanup(None, {"id": TAB},
+                                   server._read_tmux(TAB, "mine"),
+                                   kill_session=True))
+
+    assert rec["session_killed"] is True
+    assert server._read_tmux(TAB, "mine") is None

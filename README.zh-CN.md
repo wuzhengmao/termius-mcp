@@ -100,12 +100,13 @@
 | `send_key(key, session, pane?, session_tag?)` | 输入 | 发送一个固定清单里的控制键。该 tag 必须持有 claim。tmux 模式下先切回并确认控制 pane；ctrl-c / q / esc 投给正在跑的任务 pane（或显式 `pane='%N'`），其余键投给控制 pane。tmux tab 不会因为认不出提示符而被关闭 |
 | `run_command(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 一条命令（不含换行），`timeout` 1–600 秒。返回输出与 `exit=N`；命令文本不会回显。PowerShell、cmd、POSIX 与 fish 都可用（标签的 shell 在第一次使用时识别一次）；`sudo=true` 以 root 执行，密码由 Termius 自己输入，且仅限 POSIX shell。tmux 模式下在任务 pane 里执行，多个调用可并行；超时返回已有输出并标记 `status=running`，保留 pane。带 tag 时：复用本身份的空闲标签，或开一个带 tag 的。不带 tag 时：开一个临时本地终端，跑完总是关掉（所以 `session=` 需要 tag） |
 | `run_bash(command, session?, timeout=30, sudo=false, session_tag?)` | **执行** | 用 **bash 语义**执行一条命令（不含换行），`timeout` 1–600 秒。命令里含 `&&`、`\|\|`、管道、`$(...)`、重定向或 bash 引号，而目标标签不一定是 POSIX shell 时，用它代替 `run_command`。POSIX 标签与 `run_command` 完全一致；本机 PowerShell、cmd 或 fish 标签则通过一个私有文件把命令交给 Git Bash，标签自己的 shell 从不解析命令文本（引号、`$VAR`、反斜杠、`!`、中文都原样到达 bash）。经 Git Bash 执行后，标签的当前目录会同步为 bash 结束时的目录，下一条 `run_bash` / `run_command` 从这里开始。`exit N` 返回 `exit=N`，命令不存在则返回 bash 的 127。`sudo=true` 仅支持 POSIX。标签选择与临时标签规则和 `run_command` 相同（`session=` 需要 tag）。tmux 模式下同样在任务 pane 里执行 |
-| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false, session_tag?)` | **执行** | 一次调用在一台或最多 20 台主机上跑一条命令：连接（或复用）、claim、执行、释放。逐主机输出与 `exit=N`；某台失败会被报告，其余照跑。`repeat`/`interval` 采样 N 次，第 1 轮跑遍所有主机，然后等 `interval` 秒再进第 2 轮。`keep=true` 让带 tag 的标签保持 claim，需要 tag。`close_after=true` 在所有轮次结束后关掉本次调用新开的带 tag 标签；复用的标签永不关闭，始终连不上的标签保持打开以便诊断。标签处于 tmux 模式时，命令在任务 pane 里执行。不带 tag 时每台主机用一个临时连接，跑完立即关闭 |
+| `run_on_host(hosts, command, timeout=60, sudo=false, repeat=1, interval=0, keep=false, close_after=false, goal?, stage?, session_tag?)` | **执行** | 一次调用在一台或最多 20 台主机上跑一条命令：连接（或复用）、claim、执行、释放。逐主机输出与 `exit=N`；某台失败会被报告，其余照跑。`repeat`/`interval` 采样 N 次，第 1 轮跑遍所有主机，然后等 `interval` 秒再进第 2 轮。`keep=true` 让带 tag 的标签保持 claim，需要 tag。`close_after=true` 在所有轮次结束后关掉本次调用新开的带 tag 标签；复用的标签永不关闭，始终连不上的标签保持打开以便诊断。标签处于 tmux 模式时，命令在任务 pane 里执行。不带 tag 时每台主机用一个临时连接，跑完立即关闭。`goal` / `stage`（语义同 `progress`）会在命令执行前写入**每台主机自己的** dashboard，tmux 标签没有面板时创建一个；都不传时只更新已有面板，把截断 80 字符并脱敏后的命令摘要写成最近动作，绝不新建。面板更新只走带外通道（不可用则跳过并附一行说明），绝不影响命令结果 |
 | `run_script(script \| local_path, host \| session, args, interpreter, timeout=120, sudo=false, keep=false, session_tag?)` | **执行** | 运行多行脚本并返回输出与 `exit=N`。在 POSIX 主机上，脚本被上传成临时文件、就地执行、随后删除（有 `#!` 行就按它走，否则用 `sh`，或用 `interpreter` 指定）。tmux 模式下脚本先上传成临时文件（SSH 走 SFTP，本机直接落盘），再在任务 pane 里执行，多行脚本不会拼进 `send-keys` 字符串。在**本地 PowerShell 标签**上，脚本被写到本机文件再由一个小包装器执行，所以脚本文本永远不经过 PowerShell 的解析器（内联时 PowerShell 会重新加引号，脚本失败也可能报 exit 0）；用 `interpreter=`（"powershell"、"bash"、"python3"）指定解释器，或给脚本一个 `#!` 行，两者都没有就直接拒绝——不会拿一个没人指定的语言去跑。带 tag 时复用本身份的空闲标签或开一个带 tag 的；不带 tag 时用临时远程/本地标签并在脚本结束后关闭。`session=` 与 `keep=true` 需要 tag |
 | `put_file(remote_path, content \| local_path, host \| session, mode?, timeout=60, keep=false, session_tag?)` | **执行** | 通过标签已有的 SSH/SFTP 连接把文件流式写入主机。终端不打任何字，也没有 256KB 键盘上限；只有密码的主机也能用，因为 Termius 已持有凭据。远端大小总会校验，64MB 以内的文件还会读回 md5 比对。`mode` 写完 chmod。不带 tag 时，`host=` 用一个传完就关的临时连接；`session=` 需要 tag |
 | `get_file(remote_path, host \| session, max_bytes=256*1024*1024, timeout=60, inline=false, keep=false, session_tag?)` | **执行** | 通过 SFTP 把文件流到本机（`TERMIUS_FILE_DIR`，0600），返回路径、大小与 md5；`inline=true` 时小文本也会一并返回。下载前先拿远端大小和 `max_bytes` 比；256MB 的默认值是防误下载的护栏，不是 SFTP 上限，真要拿大文件可以调高。不带 tag 时，`host=` 用一个读完就关的临时连接；`session=` 需要 tag |
 | `tmux_status(session?, session_tag?)` | 读取 | 当前标签的 tmux 状态：会话、`control-mode`（`borrowed-dashboard` / `independent-window` / `none`）、活动窗口，以及每个 pane 的 control/dashboard/idle/busy、前台命令、copy-mode、空闲时长与任务 id。用于确认超时任务是否还在跑、pane 池是否收敛。plain 标签会明确报告没有 tmux 状态 |
-| `progress(title, steps?, note?, session?, session_tag?, focus=true)` | 面板 | 更新本客户端工作窗口第 1 格的 dashboard：一句话标题、`steps=[{text, status: done\|doing\|todo, note}]`、以及一条可选的最近信息。服务端渲染步骤序号 + ✅/▶/⬜ + 备注 + 更新时间，按中文显示宽度换行，并原子写入状态文件；**不往任何 pane 里键入**，跑着的任务不受影响。更新后可能把 client 焦点切到 dashboard，但仅当每个 attached client 都停在带 `@agent_owner` 的 pane 上、且最近约 3 秒内没有键盘输入；否则只刷新文件、不动焦点。`session_tag` 必传。plain 模式 / `TERMIUS_TMUX=off` 返回 no-op |
+| `progress(title, steps?, note?, session?, session_tag?, focus=true)` | 面板 | 更新本客户端工作窗口第 1 格的 dashboard：一句话标题、`steps=[{text, status: done\|doing\|todo, note}]`、以及一条可选的最近信息。服务端渲染步骤序号 + ✅/▶/⬜ + 备注 + 更新时间，按中文显示宽度换行，并原子写入状态文件；**不往任何 pane 里键入**，跑着的任务不受影响。更新后可能把 client 焦点切到 dashboard，但仅当每个 attached client 都停在带 `@agent_owner` 的 pane 上、且最近约 3 秒内没有键盘输入；否则只刷新文件、不动焦点。`session_tag` 必传。plain 模式 / `TERMIUS_TMUX=off` 返回 no-op。不传 `session=` 时**不跟随 active tab**：只用本 tag 唯一的 tab，或多个 tab 里唯一一个记录了 dashboard 的；其余情况会按「名称 (id 前 8 位)：有无 dashboard」列出候选并要求传 `session=`。用户自己开的 tab 永远不是目标 |
+| `stop_dashboards(session_tag?)` | **执行** | 一次停掉该身份所有主机上的 dashboard 刷新循环，并把每个 dashboard pane 交还给 shell。运行中的循环通过状态文件里的 `@@STOP@@` 标记停止：打印最后一帧"已停止"面板、写入 `@agent_dash_paused=1` 后退出；状态文件写不了（带外通道不可用）时改用定向 C-c。前台跑着用户程序的 pane 绝不被中断。每台主机各占一行结果（已停止 / 本来已停 / 无需停止 / plain 模式 / 标签已关 / 失败），单台失败不影响其余。普通 `progress` 永远不会顺手停止任何东西；停止后下一次 `progress` 会重新接管。`session_tag` 必传 |
 | `tmux_reclaim(session?, close_session=false, session_tag?)` | **执行** | 立即销毁空闲任务 pane（busy、copy-mode、dashboard、用户手开的 pane 一律不碰）。`close_session=true` 时，若没有任务在跑且没有外来 pane，连会话一起关 |
 | `install_tmux(host? \| session? \| session_tag?, package_path?, package_url?, timeout=300)` | **执行** | **先征得用户同意**再安装 tmux。默认用非交互的 awslabs 脚本（`bash <(curl -s .../tmux-install.sh)`），需要 sudo；有保存的 Termius 密码就由它输入，失败会说明原因而不是假装成功。离线可传 `package_path`（本机 .deb/.rpm/.tar.gz）或 `package_url`（在主机上下载）。Windows 只装进 WSL，不装原生。装完重新探测并直接进入 tmux 模式，不需要重连 |
 
@@ -162,7 +163,8 @@ tmux。Windows 上探测的是 **WSL 里的 tmux**（`wsl.exe -e sh -c ...`）�
 ### 任务总览面板（dashboard）
 
 每个工作窗口的第 1 个 pane 固定保留为 **dashboard**（`@agent_state=dashboard`）：里面跑一个
-常驻循环，每秒清屏并重新读取按 tab + 客户端身份区分状态文件。因此单窗任务槽变成
+常驻循环，每 0.25 秒（宿主 `sleep` 不支持小数时退回整秒）清屏并重新读取按 tab + 客户端
+身份区分状态文件。因此单窗任务槽变成
 **dashboard + 最多 3 个任务 pane**；第 4 个并发任务照旧开下一个工作窗口。dashboard
 不会被派任务，`send_text` / `send_key` 会拒绝它，`tmux_reclaim` 也不统计、不回收它。
 它随新工作窗口一起创建；用户手动 `kill-pane` 后由下一次派发/快照重建；Termius 重连换了
@@ -177,6 +179,16 @@ agent 用 `progress(title, steps, note, session_tag, focus=true)` 维护面板�
 `steps` 是 `{text, status: done|doing|todo, note}` 的列表。服务端渲染步骤序号、✅/▶/⬜、
 备注、最近一条重要信息和更新时间，按**中文显示宽度**（不是 `len()`）对齐与换行，并原子地
 写状态文件。更新只写文件、不往任何 pane 里键入，所以跑着的任务不受影响。
+
+循环会在任务全部完成（`@@END@@`）时自停，也会在**闲置**时自停：状态文件超过
+`TERMIUS_TMUX_DASH_IDLE` 秒（默认 30 分钟；`0`/`off` 关闭自停）没有被重写，就打印停止原因、
+写入 `@agent_dash_paused=1` 后退出，把 pane 交还给 shell。状态文件**从未出现**同样算闲置，
+所以没人更新的种子面板不会永远空转。`progress` 会重写文件，从而续期并让已停止的循环重新
+接管。`stop_dashboards(session_tag)` 是显式的"现在全停"入口，覆盖该身份连接的所有主机。
+
+tab 进入 tmux 模式时会顺手清理该主机上过期的 dashboard 状态文件（仅限同一 uid 所有、
+24 小时未改动的 `/tmp/termius-mcp-dash-*`，绝不碰活跃客户端正在写的文件）。读不了的文件
+静默跳过，清理失败只在连接结果里留一句 note。
 
 更新后服务端**尝试**把焦点切到 dashboard，但必须同时满足：该会话的每个 attached client
 都停在带 `@agent_owner` 的 pane 上（没有该标记的 pane 属于用户），且最近约 3 秒内没有
@@ -430,14 +442,14 @@ MCP 服务器、注册 `termius-remote-ops` 技能、首次启动时自动准备
 `mcp` + `websockets`）——不用手写 `mcpServers` 条目，不用复制 `SKILL.md`，也不用自己建 venv。
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.3.8
+dsh plugin add dsh-termius-mcp@0.3.9
 ```
 
 > 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像）且尚未同步到该版本，
 > 可对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.3.8 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.3.9 --registry=https://registry.npmjs.org
 > ```
 
 发布包里已包含 `runtime/server.py` 与 `runtime/bridge.js`（打包时从仓库根生成）；
@@ -467,6 +479,9 @@ dsh plugin add dsh-termius-mcp@0.3.8
 | `TERMIUS_HOSTKEY` | `add` | `connect_host` 与首次 host-key 提示：`add` 按「Add and continue」，`once` 按「Continue」，`ask` 什么都不按。变更过的密钥永不接受 |
 | `TERMIUS_CONNECT_ALLOW` | 未设 | 逗号分隔的主机名清单，限定 `connect_host` 能打开哪些；不设即允许所有已保存主机 |
 | `TERMIUS_CLIENT` | 未设 | 覆盖自动推导的前缀，用作本服务器所开标签的标记（见 [标签标题](#标签标题)） |
+| `TERMIUS_TMUX` | `auto` | 自动探测并承载 tmux。`off`（以及 `0`/`no`/`false`/`disable`/`disabled`）让所有标签保持 plain 模式 |
+| `TERMIUS_TMUX_EARLY_DASH` | `1` | 标签进入 tmux 时立即创建工作窗口与 dashboard。`off` 恢复旧行为：由第一次 `progress` 按需创建 |
+| `TERMIUS_TMUX_DASH_IDLE` | `1800` | 状态文件多少秒没有因 `progress` 重写就停止刷新循环并交还 pane；`0`/`off` 关闭自停，也接受 `30m` / `1h` |
 
 #### 标签标题
 

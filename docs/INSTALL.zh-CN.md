@@ -136,7 +136,7 @@ DSH 不通过全局配置注册 MCP，而是走**插件包**（bundle）。推�
 ### 4a. npm 安装（推荐）
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.3.8
+dsh plugin add dsh-termius-mcp@0.3.9
 ```
 
 包内自带 `runtime/server.py`、`runtime/bridge.js` 与技能。首次启动会自动建 venv、装依赖，
@@ -146,7 +146,7 @@ dsh plugin add dsh-termius-mcp@0.3.8
 > 包发布在公网 npmjs。若本机 npm 指向国内镜像且尚未同步到该版本，可对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.3.8 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.3.9 --registry=https://registry.npmjs.org
 > ```
 
 引导日志在 `<DSH_HOME>/logs/termius-mcp.log`（Windows 一般是 `C:\Users\<你>\.dsh\logs\termius-mcp.log`）。
@@ -483,3 +483,6 @@ Termius 那边不用管：quit 之后照常启动，调试端口就没了。
 | `TERMIUS_FILE_DIR` | Windows `%LOCALAPPDATA%\termius-mcp\files`，其他 `/tmp/termius-mcp-files-<uid>` | `get_file` 的落盘目录 |
 | `TERMIUS_CLAIM_IDLE` | `900` | claim 空闲多少秒后过期 |
 | `TERMIUS_HOSTKEY` | `add` | 首次连接主机时的 host key 策略 |
+| `TERMIUS_TMUX` | `auto` | 自动探测并承载 tmux；`off`（或 `0`/`no`/`false`/`disable`/`disabled`）让所有标签保持 plain 模式 |
+| `TERMIUS_TMUX_EARLY_DASH` | `1` | 标签进入 tmux 时立即创建工作窗口与 dashboard；`off` 恢复由第一次 `progress` 按需创建 |
+| `TERMIUS_TMUX_DASH_IDLE` | `1800` | 面板状态文件多少秒没有因 `progress` 更新就自停并交还 shell；`0`/`off` 关闭，支持 `30m` / `1h` |

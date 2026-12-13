@@ -4,7 +4,7 @@
 “人类看得见的展示端”。server 走本机 subprocess 驱动内层 tmux，FakePage 的
 read()/input() 一旦被调用就断言失败——证明编排没有碰终端画面。
 
-    TMUX_TMPDIR=/tmp/... python3 -I tests/tmux_oob_live.py
+    python3 -I tests/tmux_oob_live.py
 """
 from __future__ import annotations
 
@@ -12,12 +12,14 @@ import asyncio
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+# python -I 不会把脚本所在目录放进 sys.path；共用实现就在隔壁 tmux_live.py。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
+from tmux_live import run_live  # noqa: E402
 
 TAB = "bbbb2222-3333-4444-5555-666666666666"
 TAG = "oob-live"
@@ -60,10 +62,9 @@ class NoScreenPage:
         raise AssertionError(f"unexpected bridge call {fn}")
 
 
-async def main() -> int:
-    sock = Path(tempfile.mkdtemp(prefix="kcoob-sock-"))
-    os.environ["TMUX_TMPDIR"] = str(sock)
-    state = Path(tempfile.mkdtemp(prefix="kcoob-state-"))
+async def main(life) -> int:
+    assert life.state is not None
+    state = life.state
     server.LOCK_DIR = state / "locks"
     server.LOCK_DIR.mkdir(mode=0o700)
     server._DEFAULT_LOCK_DIR = server.LOCK_DIR
@@ -155,8 +156,4 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(asyncio.run(main()))
-    finally:
-        subprocess.run(["tmux", "-L", OUTER, "kill-server"], capture_output=True)
-        subprocess.run(["tmux", "kill-server"], capture_output=True)
+    run_live("kcoob", main)
