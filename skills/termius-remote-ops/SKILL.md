@@ -69,15 +69,20 @@ netstat -ano | grep 9222          # 有监听就正常
   pane。旧版本留下的 `work` 窗口在重连或下一次 tmux 查询时会自动改名到新格式（只动自己
   owner 的 work 窗口）。命令在任务 pane 里跑：每窗口最多 4 个（左右 → 右侧上下 → 左侧上下），第 5 个
   并发任务开新窗口。控制 pane 只在带外通道不可用时才临时建立（独立窗口）。
-- **共享 tab**：attach 成功后 tab 会改名为 `tmux`（本机）或 `tmux-<地址>`（远程主机），
-  `<客户端前缀>-<session_tag>` 转而作为 tmux 里的**窗口名**。这条 tab 因此可以被别的身份
-  复用——不同的 `session_tag`、不同的客户端（`dsh-` 与 `cc-`）、甚至另一个 MCP 进程，
-  都会加入同一个 tab 而不是各开一个，所以一台主机真正只有一个 tab，DSH 与 Claude Code
-  能一起看着同一块屏工作。加入不键入、不读屏：会话级字段从状态文件里取，自己的
-  `<前缀>-<tag>` 工作窗口由第一条命令自动建出来。已有自己的空闲 tab 仍然优先；`new_tab=true`
+- **共享 tab**：attach 成功后 tab 会改名为 `tmux`（本机）或 `tmux <地址>`（远程主机，
+  例如 `tmux 10.168.4.160`），`<客户端前缀>-<session_tag>` 转而作为 tmux 里的**窗口名**。
+  这条 tab 因此可以被别的身份复用——不同的 `session_tag`、不同的客户端（`dsh-` 与 `cc-`）、
+  甚至另一个 MCP 进程，都会加入同一个 tab 而不是各开一个，所以一台主机真正只有一个 tab，
+  DSH 与 Claude Code 能一起看着同一块屏工作。加入不键入、不读屏：会话级字段从状态文件里
+  取，自己的 `<前缀>-<tag>` 工作窗口由第一条命令自动建出来。**共享 tab 优先**：只要目标
+  主机存在可加入的共享 tab，`run_command` / `run_bash` / `run_script` / `put_file` /
+  `get_file` / `connect_host` / `run_on_host` 就直接进那一个，哪怕本身份自己有别的空闲
+  tab；`open_local_tab` 在复用不到自己的空闲 tab 时同样先加入。`new_tab=true` 是显式例外：
   永不加入，它新开的 tab attach 后自己也会变成共享 tab（`tmux-2`、`tmux-3`…）。
-  直接执行类工具同样走这条路：`run_command` / `run_bash` / `run_script` / `put_file` /
-  `get_file` 在别处没有自己可用的 tab 时也先加入共享 tab，不会在旁边再开一个同名 tab。
+  两个 agent 同时冷启动时，新 tab 在改名之前会再查一次：已有同名共享 tab 就加入它、关掉
+  自己刚建的那个，命令落在已有的那个上。极端情况下两者几乎同时改名，仍可能各留一个 tab
+  （`tmux` 与 `tmux-2`）——这是这条竞态窗口的残余，靠成员记录与 `@agent_owner` 仍然不会
+  互相踩到对方的窗口。
   `list_terminal_sessions` 会标 `[shared <标题> members=N]`。共享 tab 还有几条硬规矩：
   `close_tab` 在别的身份还在用时会拒绝；自动收敛绝不关它；带外通道不可用时它**拒绝**
   走屏幕通道（直接报错让你用 `new_tab=true` 单独开），因为往一块多人共用的屏里键入没法
@@ -150,8 +155,9 @@ MCP 协议层拿不到调用方的会话身份，而 DSH 是**单进程多会话
   同一台机器上不同项目各自成 tag，tab 也各自分开。
 - 完整身份是这一对。同一对的 tab 会持久复用（跨调用保持 cwd 与变量）；跨前缀或跨 tag
   完全隔离——看不见、关不掉、抢不走、不复用。
-- 因此 DSH 和 Claude Code 即使传同一个 tag，也各开各的 tab：`dsh-default-workspace` 与
-  `cc-default-workspace`。
+- **有没有 tmux 决定 tab 的形状。** 目标主机有 tmux 时，两个前缀进的是同一块屏：tab 叫
+  `tmux`（本机）或 `tmux <地址>`（远程），`dsh-` / `cc-` 只是 tmux 里的**窗口名**；只有
+  **没有** tmux 的主机才各开各的 tab，叫 `dsh-default-workspace` 与 `cc-default-workspace`。
 
 ## 派子代理：让 Claude Code 也走 Termius
 
@@ -201,6 +207,30 @@ claude_code({
 `connect_host` / `run_on_host`（远程），加上它实际要用的执行工具与 `close_extra_tabs`。
 远程主机还要按需加 `put_file` / `get_file` / `list_hosts`。
 
+### 第三层：告诉它 tab 已经在哪
+
+权限和工具名解决的是「能不能用」，还差一件「该进哪个」。主 agent 通常早就连过那台机器，
+共享 tab 已经在跑，而 Claude Code **完全不知道**：它要么把「加入」说成「新开」，要么在
+没有共享 tab 的主机上误以为漏了什么、跑去装 tmux。
+
+所以任务书里要把**已知现状**点名写进去，有 tmux 的报出标题，没 tmux 的也要明说：
+
+````markdown
+## 环境提示（已探测过，不要重复探测）
+- 本机有 tmux，Termius 里那个 tab 的标题是 `tmux`；直接用 `run_command`，会落进去，不要新开。
+- 10.168.4.160 有 tmux，tab 标题是 `tmux 10.168.4.160`；用 `run_on_host` 直接进。
+- 172.22.160.103 上没有 tmux，会看到 `cc-<session_tag>` 这样的 tab，正常用，不要装 tmux。
+- 上面没点到的机器，你连上去时工具会自动探测：有 tmux 就复用 `tmux <地址>` 那个 tab，
+  没有 tmux 才会出现 `cc-<session_tag>`。
+````
+
+三条要点：
+
+- **有 tmux 就报出标题**（`tmux` / `tmux <地址>`），它一眼就能认出该进哪个，不必再猜。
+- **没有 tmux 也要明说**，并且写清「不要装 tmux」——否则它会把这当成环境缺陷去补。
+- **没点到的机器明确写「自行检测」**，并告诉它检测结果长什么样（有 tmux → `tmux <地址>`，
+  没有 → `cc-<tag>`），这样它看返回值里的 tmux 汇报就知道自己落在哪一种。
+
 ### 任务书里要抄的硬约束
 
 ````markdown
@@ -210,6 +240,8 @@ claude_code({
 - 每次调用都传 `session_tag="<当前工作目录名>"`。不传会跑进看不见的一次性临时 tab，跑完即关。
 - 本机用 `open_local_tab(session_tag=...)` 拿 tab，再 `run_command` / `run_script`；
   远程用 `connect_host` / `run_on_host`（同样带 `session_tag`）。
+- 目标主机有没有 tmux、tab 叫什么，见任务书开头的「环境提示」。没点到的自己看工具
+  返回值里的 tmux 汇报；无论哪种情况都不要另开 tab、不要装 tmux。
 - 不要用内置 `Bash` 跑命令。只有 Termius 本身不可用（CDP 连不上）才退回，
   并在报告里写明退回原因。
 - 命令可能超过 30 秒（构建、测试、装包）就显式传 `timeout`：`run_command` / `run_on_host`

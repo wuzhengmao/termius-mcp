@@ -1,0 +1,107 @@
+name: Deprecate npm versions
+
+# npm 不允许删除已发布的版本号，也不允许把 dist-tag 指回比最新更低的版本号之后
+# 再让 npm install 无视那些高版本。唯一能收回影响的手段就是 npm deprecate：
+# 装了这些版本的人会看到警告，已经 lock 的项目不会被打断。
+#
+# 用法：workflow_dispatch，选中包、填版本列表和说明。
+# 步骤：
+#   1. 先把正确的版本号重新发布一次 —— npm publish 会把 latest dist-tag 指向
+#      刚发布的版本，所以重发低版本就会让 latest 自动回指，不必手动 npm dist-tag。
+#   2. 再用本工作流把误发的高版本逐个标记废弃。
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: '要标记废弃的 npm 包'
+        required: true
+        default: both
+        type: choice
+        options:
+          - claude-code
+          - deepseek-harness
+          - both
+      versions:
+        description: '版本列表，逗号分隔（如 0.4.0,0.4.1,0.4.2）'
+        required: true
+      message:
+        description: '废弃说明'
+        required: true
+        default: '版本号违反小版本递增约定，请改用最新的小版本'
+
+permissions:
+  contents: read
+
+jobs:
+  deprecate:
+    name: Deprecate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # 账号开了 2FA 时，CI 里必须用 Automation 类型的 token，
+      # 或勾选了 Bypass 2FA 的 Granular token；普通 token 会 403。
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      INPUT_PACKAGE: ${{ inputs.package }}
+      INPUT_VERSIONS: ${{ inputs.versions }}
+      INPUT_MESSAGE: ${{ inputs.message }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Resolve package names
+        id: pkgs
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$INPUT_PACKAGE" in
+            claude-code)       names="cc-termius-mcp" ;;
+            deepseek-harness)  names="dsh-termius-mcp" ;;
+            both)              names="cc-termius-mcp dsh-termius-mcp" ;;
+            *)
+              echo "::error::未知的包输入：${INPUT_PACKAGE:-<空>}"
+              exit 1
+              ;;
+          esac
+          echo "names=${names}" >> "$GITHUB_OUTPUT"
+          echo "将处理：${names}"
+
+      - name: Deprecate each version
+        env:
+          PKG_NAMES: ${{ steps.pkgs.outputs.names }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 输入形如 "0.4.0,0.4.1"，转成空格分隔交给内层 for 循环
+          versions="$(printf '%s' "$INPUT_VERSIONS" | tr ',' ' ')"
+          if [ -z "${versions// /}" ]; then
+            echo "::error::版本列表为空"
+            exit 1
+          fi
+          for name in $PKG_NAMES; do
+            for v in $versions; do
+              v="$(printf '%s' "$v" | tr -d '[:space:]')"
+              [ -z "$v" ] && continue
+              echo "== ${name}@${v}"
+              # 不存在的版本直接跳过，重复运行本工作流不会失败
+              if ! npm view "${name}@${v}" version >/dev/null 2>&1; then
+                echo "   跳过：registry 上没有 ${name}@${v}"
+                continue
+              fi
+              npm deprecate "${name}@${v}" "$INPUT_MESSAGE"
+              echo "   已标记废弃"
+            done
+          done
+
+      - name: Report dist-tags
+        env:
+          PKG_NAMES: ${{ steps.pkgs.outputs.names }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in $PKG_NAMES; do
+            echo "== ${name} 的 dist-tags"
+            npm view "$name" dist-tags --json || true
+          done

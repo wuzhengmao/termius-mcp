@@ -1,51 +1,29 @@
 # Changelog
 
-## 0.6.2 - 2026-12-13
-
-### Fixed
-- **`run_command` / `run_bash` / `run_script` / `put_file` still opened a second tab.**
-  0.6.0 taught `open_local_tab`, `connect_host` and `run_on_host` to join the shared tab,
-  but the direct-execution tools resolved their tab on their own: with no idle tab of
-  their own they called `openLocalTab` straight away, so a fresh Claude Code session ran
-  next to the shared `tmux` tab in a second tab of its own and 0.6.1's `run_script` fix
-  landed in that duplicate. They now share one resolver (`_tab_for_run`): own idle tab →
-  join the local shared tmux tab → open a new one. A joined tab keeps this identity's
-  claim only for the duration of the call, exactly like `open_local_tab`.
-- `_target` (the common entry for `put_file`, `get_file` and `run_script`) releases the
-  claim it created only when it really opened a tab, so joining a shared tab no longer
-  looks like an opened tab in its cleanup path.
-
-## 0.6.1 - 2026-12-13
-
-### Fixed
-- **`run_script` failed on every tagged tab in tmux mode.** `_tmux_run_script` called
-  `_tmux_exec` without its `tag`, so the exec read the state file for this process's
-  temporary section instead of the caller's, found nothing, and reported `tab 不在 tmux
-  模式` — the script was never run. The tag is now forwarded, and a regression test pins
-  it.
-- **A shared tab could never be closed again.** `members` records who *may* reuse a tab,
-  and an identity is only ever added, so using it as the close gate made the tab
-  permanently unclosable once any second client had joined — one leftover member per
-  delegated task. `close_tab` now gates on the live claim instead (which expires by pid and
-  idle timeout, and is what actually means "someone is typing right now"), and drops this
-  identity's membership after a successful close.
-
-## 0.6.0 - 2026-12-13
+## 0.5.2 - 2026-12-13
 
 ### Added
 - **Shared tmux tab.** A tab that attaches to tmux is renamed to `tmux` on this machine and
-  to `tmux-<address>` on a remote host, and its membership is recorded, so *any* client
+  to `tmux <address>` on a remote host, and its membership is recorded, so *any* client
   identity can reuse it: a different `session_tag`, a different client prefix (`dsh-` vs
   `cc-`) or another MCP process joins that tab instead of opening one of its own. One host
   therefore stays one tab across clients, which is what makes a DSH session and a Claude
-  Code session work on the same screen. `open_local_tab`, `connect_host` and `run_on_host`
-  all take part: an own idle tab is still preferred, then a shared tab is joined, and only
-  then is a new tab opened. Joining types nothing and reads no screen — the session-level
-  fields come from the state file and the joiner's own `<prefix>-<session_tag>` work window
-  is created by its first command through the existing pane pool. `new_tab=true` never
-  joins; the tab it opens becomes shared in turn (`tmux-2`, `tmux-3`, ...).
+  Code session work on the same screen. `open_local_tab`, `connect_host`, `run_on_host` and
+  the direct-execution tools (`run_command` / `run_bash` / `run_script` / `put_file`) all
+  take part through one resolver: an own idle tab is still preferred, then a shared tab is
+  joined, and only then is a new tab opened. Joining types nothing and reads no screen — the
+  session-level fields come from the state file and the joiner's own
+  `<prefix>-<session_tag>` work window is created by its first command through the existing
+  pane pool. `new_tab=true` never joins; the tab it opens becomes shared in turn (`tmux-2`,
+  `tmux-3`, ...).
+- **Atomic join at attach time.** The tab is renamed to its shared title only after tmux has
+  attached, and the session list is re-read immediately before that rename: if another
+  identity opened the shared tab in the meantime, this one closes the tab it just created and
+  joins that one instead. The race window shrinks from the whole probe-and-attach sequence
+  (seconds) to a sessions read plus one rename (tens of milliseconds), which is what keeps
+  two clients starting at once on the same tab instead of leaving one of them a duplicate.
 - **Orphan recovery after a Termius reconnect.** A reconnect gives a tab a new id and drops
-  its per-tab files while the tmux session lives on. A tab titled `tmux` / `tmux-<host>`
+  its per-tab files while the tmux session lives on. A tab titled `tmux` / `tmux <host>`
   with no record is re-adopted, but only once an out-of-band `tmux has-session -t agent`
   succeeds; a status bar means join as-is, a clean prompt means the tab was detached and is
   re-attached before joining. A tab a human merely renamed to `tmux` is still refused when
@@ -64,6 +42,33 @@
   degraded screen channel outright: with the out-of-band channel down it fails loudly and
   points at `new_tab=true`, because typing into a screen other identities share cannot be
   made safe by taking turns.
+- **Delegating to Claude Code.** `POLICY.md` and the `termius-remote-ops` skill now spell out
+  three things: pass `allowedTools` (`mcp__plugin_termius-mcp_termius__open_local_tab` /
+  `connect_host` / `run_on_host` plus the exec and `close_extra_tabs` tools), tell it in the
+  task text to run every command through Termius with its own `session_tag`, and open the
+  task with an environment hint naming the tab already in use — `tmux` locally,
+  `tmux <address>` remotely — or stating that a host has no tmux, so it neither opens a
+  second tab nor installs tmux.
+
+### Fixed
+- **`run_script` failed on every tagged tab in tmux mode.** `_tmux_run_script` called
+  `_tmux_exec` without its `tag`, so the exec read the state file for this process's
+  temporary section instead of the caller's, found nothing, and reported `tab 不在 tmux
+  模式` — the script was never run. The tag is now forwarded, and a regression test pins
+  it.
+- **A shared tab could never be closed again.** `members` records who *may* reuse a tab,
+  and an identity is only ever added, so using it as the close gate made the tab
+  permanently unclosable once any second client had joined — one leftover member per
+  delegated task. `close_tab` now gates on the live claim instead (which expires by pid and
+  idle timeout, and is what actually means "someone is typing right now"), and drops this
+  identity's membership after a successful close.
+- **Direct-execution tools opened a second tab.** With no idle tab of their own they called
+  `openLocalTab` straight away, so a fresh Claude Code session ran next to the shared `tmux`
+  tab in a second tab of its own. They now go through the resolver above, and a joined tab
+  keeps this identity's claim only for the duration of the call.
+- `_target` (the common entry for `put_file`, `get_file` and `run_script`) releases the
+  claim it created only when it really opened a tab, so joining a shared tab no longer
+  looks like an opened tab in its cleanup path.
 
 ## 0.5.1 - 2026-12-13
 

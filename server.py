@@ -45,7 +45,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.6.2"
+__version__ = "0.5.2"
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -231,6 +231,11 @@ tmux hosting
   / run_bash / run_script / run_on_host fill a window in the order left/right, then right
   top/bottom, then left top/bottom; a task that arrives when every window is full opens
   another work window.
+- Once a tab is hosted in tmux it is a SHARED tab, not an owned one: it is renamed `tmux`
+  on this machine or `tmux <address>` on a host, and every identity (dsh / cc, any
+  session_tag, any MCP process) joins that same tab instead of keeping a tab of its own.
+  A shared tab is found by title before a new tab is ever opened; only a host without tmux
+  keeps per-identity `<client-prefix>-<session_tag>` tabs.
 - Once a tab is hosted in tmux, orchestration does not read or type the terminal screen:
   a LOCAL tab drives tmux through a subprocess on this machine (wsl.exe inside WSL on
   Windows), and an SSH tab runs the same tmux primitives over Termius' own SSH
@@ -1177,10 +1182,11 @@ def _scope_is_local(scope) -> bool:
 
 
 def _shared_scope_title(scope) -> str:
-    """`tmux` for the local machine, `tmux-<slug>` for a host.
+    """`tmux` for the local machine, `tmux <地址>` for a host.
 
     The slug rule is the one `_base_tab_title` uses for host titles, address first:
     a label can be renamed or shared by two hosts, an address identifies the machine.
+    标题里用空格而不是连字符：`tmux 10.168.4.160` 一眼就能和用户自己起的名字区分开。
     """
     if _scope_is_local(scope):
         return "tmux"
@@ -1189,8 +1195,8 @@ def _shared_scope_title(scope) -> str:
     else:
         host = str(scope)
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", host).strip("-")
-    slug = slug[:SHARED_TITLE_MAX - len("tmux-")].rstrip("-")
-    return f"tmux-{slug}"[:SHARED_TITLE_MAX] if slug else "tmux"
+    slug = slug[:SHARED_TITLE_MAX - len("tmux ")].rstrip("-")
+    return f"tmux {slug}"[:SHARED_TITLE_MAX] if slug else "tmux"
 
 
 def _shared_title_matches(title: str, base: str) -> bool:
@@ -1984,6 +1990,21 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             res = await p.call("connectHost", host, True)
             want = (res["label"] or "").lower()
             if not new_tab and not temp:
+                # 共享 tab 优先：同一主机最终只留一个 tab。本身份即使有自己的空闲
+                # tab，只要存在可加入的共享 tab 也必须进那一个，不能留在自己命名的
+                # tab 上——否则 DSH 与 CC 各占一个 tab，「共享」名存实亡。
+                if tag and not dry_run:
+                    scope = _host_scope(target, res["label"])
+                    joined, new_claim = await _join_shared_tab(
+                        p, existing, scope, target, res["label"], tag)
+                    if joined is not None:
+                        tm_state = _read_tmux(joined["id"], tag)
+                        return {"kind": "reused", "s": joined,
+                                "label": res["label"], "new_claim": new_claim,
+                                "tmux": {"enabled": True,
+                                         "version": (tm_state or {}).get("version"),
+                                         "state": tm_state,
+                                         "note": "已加入共享 tmux tab"}}
                 reuse, new_claim = None, False
                 if ready:
                     reuse, new_claim = await _pick_own_tab(
@@ -2002,21 +2023,6 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
                                      {"enabled": _tmux_enabled(), "version": None,
                                       "state": None,
                                       "note": "复用的 tab 不重复探测 tmux"})}
-                # 没有本 tag 的普通 tab 可复用时，才轮到共享 tab：加入它同样不打开
-                # 新 tab、不重新 connectHost。dry_run 不加入，因为它承诺没有任何
-                # 状态写入。
-                if tag and not dry_run:
-                    scope = _host_scope(target, res["label"])
-                    joined, new_claim = await _join_shared_tab(
-                        p, existing, scope, target, res["label"], tag)
-                    if joined is not None:
-                        tm_state = _read_tmux(joined["id"], tag)
-                        return {"kind": "reused", "s": joined,
-                                "label": res["label"], "new_claim": new_claim,
-                                "tmux": {"enabled": True,
-                                         "version": (tm_state or {}).get("version"),
-                                         "state": tm_state,
-                                         "note": "已加入共享 tmux tab"}}
             if dry_run:
                 return {"kind": "dry-open", "label": res["label"], "address": res["address"]}
             res = await p.call("connectHost", host, False)
@@ -2100,10 +2106,15 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
             # probe=false 的 connect_host 明确要求不键入任何东西，此时不自动探测。
             if tmux:
                 tmux_info = await _tmux_after_connect(
-                    p, s, tag, temp=temp, scope=_host_scope(target, res["label"]))
+                    p, s, tag, temp=temp, scope=_host_scope(target, res["label"]),
+                    allow_join=not new_tab)
         else:
             trouble = await _connect_trouble(p, s)
-    return {"kind": "opened", "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
+    # 竞态接管（`_tmux_enter_mode` 的改名前二次判定）已经把 s 换成另一个 agent 先建好的
+    # 共享 tab：这个 tab 不是本次调用开出来的，close_after 绝不能把它关掉，所以对外
+    # 报成 reused。
+    kind = "reused" if (tmux_info or {}).get("joined") else "opened"
+    return {"kind": kind, "s": s, "wait": wait, "hostkey": hostkey, "new_claim": True,
             "hostkey_err": hostkey_err, "facts": facts, "facts_err": facts_err,
             "trouble": trouble, "temp": temp, "prompt_error": prompt_error,
             "tmux": tmux_info}
@@ -2260,9 +2271,14 @@ async def _wait_connected(p: Page, s: dict) -> dict:
     return s
 
 
-async def _open_tagged_local(p: Page, tag: str) -> dict:
-    """Open a new Local Terminal owned by `tag`, claim it, name it, and wait for a prompt.
-    A tab that never reaches a prompt is left open and owned so it can be diagnosed."""
+async def _open_tagged_local(p: Page, tag: str,
+                             allow_join: bool = True) -> tuple[dict, str]:
+    """(the tab, the id Termius actually opened). A tab that never reaches a prompt is
+    left open and owned so it can be diagnosed.
+
+    `allow_join=False`（`new_tab=true`）表示调用方明确要一个独立 tab：探测到 tmux 后
+    不接管已存在的共享 tab，而是改名成下一个共享后缀。返回的 id 与 tab 的 id 不同时，
+    说明发生了竞态接管——命令落在了另一个 agent 先建好的那个 tab 上。"""
     res = await p.call("openLocalTab")
     new_id = res.get("id") if isinstance(res, dict) else None
     if not new_id:
@@ -2301,28 +2317,29 @@ async def _open_tagged_local(p: Page, tag: str) -> dict:
         await _ensure_shell(p, s)
     # 新 tab 已到干净提示符：有 tmux 就自动承载。失败只记录在状态文件之外，不影响返回。
     with contextlib.suppress(Exception):
-        await _tmux_after_connect(p, s, tag)
-    return s
+        await _tmux_after_connect(p, s, tag, allow_join=allow_join)
+    return s, new_id
 
 
 async def _tab_for_run(p: Page, sessions: list[dict],
                        tag: str) -> tuple[dict, bool]:
     """(the tab a tagged one-shot call should use, whether this call opened it).
 
-    Order: an idle tab of this identity, then the local shared tmux tab this identity may
-    join, and only then a new tab. Without the shared step a client that owns no tab of
-    its own -- a fresh CC session next to a running DSH one -- would open a second,
-    similarly named tab and the shared tab would be shared in name only.
+    Order: the local shared tmux tab this identity may join, then an idle tab of this
+    identity, and only then a new tab. 共享 tab 排在前面是硬要求：一个主机最终只能有
+    一个 tab，哪怕本身份自己有别的空闲 tab，也要进共享的那一个——否则 DSH 与 CC 各
+    自留在自己命名的 tab 上，「共享」就只是名义上的。
     """
-    s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
-    if s is not None:
-        return s, False
     joined, _new_claim = await _join_shared_tab(
         p, sessions, {"scope": "local", "host_local_id": None,
                       "address": None, "label": None}, None, None, tag)
     if joined is not None:
         return joined, False
-    return await _open_tagged_local(p, tag), True
+    s = await _idle_own_tab(p, sessions, REUSED_PROMPT_WAIT, tag)
+    if s is not None:
+        return s, False
+    tab, _opened_id = await _open_tagged_local(p, tag)
+    return tab, True
 
 
 async def _open_temp_local(p: Page) -> dict:
@@ -2477,11 +2494,19 @@ async def open_local_tab(new_tab: bool = False,
                         f"connected. Claimed by session_tag {tag!r}; use "
                         f"session='{s['id'][:8]}'.")
             else:
-                s = await _open_tagged_local(p, tag)
-                tmux_info = await _tmux_after_connect(p, s, tag)
-                head = (f"[{s['name']}] opened as tab {s['id'][:8]} — tab #{ordinal} "
-                        f"for session_tag {tag!r}, connected. Claimed by this session; "
-                        f"use session='{s['id'][:8]}'.")
+                s, opened_id = await _open_tagged_local(p, tag, allow_join=not new_tab)
+                tmux_info = await _tmux_after_connect(
+                    p, s, tag, allow_join=not new_tab)
+                if s["id"] != opened_id:
+                    # 竞态接管：另一个 agent 抢先建成了共享 tab，本调用刚开的那个已经
+                    # 被关掉，命令落在已有的那个上。
+                    head = (f"[{s['name']}] reused existing shared tab "
+                            f"{s['id'][:8]} — connected. Claimed by session_tag "
+                            f"{tag!r}; use session='{s['id'][:8]}'.")
+                else:
+                    head = (f"[{s['name']}] opened as tab {s['id'][:8]} — tab #{ordinal} "
+                            f"for session_tag {tag!r}, connected. Claimed by this session; "
+                            f"use session='{s['id'][:8]}'.")
             sessions = await p.call("sessions")
             primary = _sync_primary(sessions, tag)
             keep = {s["id"]}
@@ -6697,11 +6722,14 @@ def _scope_for_session(s: dict) -> dict:
 
 
 async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
-                           temp: bool, scope: dict | None = None) -> dict:
+                           temp: bool, scope: dict | None = None,
+                           allow_join: bool = True) -> dict:
     """探测 tmux → 建/复用会话 → attach。失败时不静默：返回 error 供上层说明。
 
     attach 成功、带外通道可用、且不是临时 tab 时，tab 在这里成为共享 tab：改名为
-    tmux / tmux-<slug> 并写 .shared。改名失败只放弃共享（没有共享标题就无法被别的
+    tmux / tmux <地址> 并写 .shared。改名之前会再看一眼同名共享 tab 是否已被另一个
+    agent 抢先建成；有就加入它并关掉自己刚建的这个（`allow_join=False` 时跳过这一步，
+    那是 new_tab=true 的显式例外）。改名失败只放弃共享（没有共享标题就无法被别的
     身份按标题发现），不影响已经成功的 attach。临时 tab 永远不共享。"""
     shell = await _ensure_shell(p, s)
     out = await _tmux_plain_run(p, s, shell, _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
@@ -6756,6 +6784,17 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
         # 共享这一步整体 best-effort：attach 已经成功，不能因为写记录失败而报错。
         with contextlib.suppress(Exception):
             scope = scope or _scope_for_session(s)
+            if allow_join:
+                other = await _shared_take_over_existing(p, s, tag, scope)
+                if other is not None:
+                    # 改名前的二次判定：另一个 agent 抢先建成了同名共享 tab。加入它，
+                    # 关掉自己刚建的这个，把 s 换成那个 tab，后续命令落在它上面。
+                    s.clear()
+                    s.update(other)
+                    state = _read_tmux(other["id"], tag) or tm
+                    return {"version": info["version"], "state": state,
+                            "joined": True,
+                            "note": "已加入另一个 agent 抢先建成的共享 tmux tab"}
             base = _shared_scope_title(scope)
             current = _tab_title(s)
             title = current if _shared_title_matches(current, base) \
@@ -6776,11 +6815,13 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
 
 async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
                               temp: bool = False,
-                              scope: dict | None = None) -> dict:
+                              scope: dict | None = None,
+                              allow_join: bool = True) -> dict:
     """连接/打开 tab 后的自动承载。任何失败都只报告，不让连接本身失败。
 
     `scope` 决定 attach 成功后 tab 是否有资格成为共享 tab：本地是 local，远程是
-    _connect_tab 解析出的保存主机。未传时按 tab 自己的协议推断。"""
+    _connect_tab 解析出的保存主机。未传时按 tab 自己的协议推断。`allow_join=False`
+    表示调用方明确要一个独立 tab（new_tab=true），改名时不接管已有的共享 tab。"""
     if not _tmux_enabled():
         return {"enabled": False, "note": "TERMIUS_TMUX=off：tmux 自动承载已关闭"}
     # Any section proves the TAB is in tmux mode; the session-level fields are common.
@@ -6810,7 +6851,8 @@ async def _tmux_after_connect(p: Page, s: dict, tag: str | None,
             return {"enabled": True, "version": None, "state": None,
                     "error": "tab 已经在一个不由本服务器管理的 tmux client 里；没有接管。"}
         info = await _tmux_enter_mode(p, s, tag, temp,
-                                      scope=scope or _scope_for_session(s))
+                                      scope=scope or _scope_for_session(s),
+                                      allow_join=allow_join)
         info["enabled"] = True
         return info
     except Exception as e:                  # 连接成功不能因为 tmux 失败而变成失败
@@ -6873,8 +6915,9 @@ async def _shared_orphan_recover(p: Page, s: dict, tag: str,
         return False
     try:
         # 干净提示符：tab 已经 detach。_tmux_enter_mode 会重新 attach，并按 C2
-        # 补写共享标题和 .shared。
-        await _tmux_enter_mode(p, s, tag, False, scope=scope)
+        # 补写共享标题和 .shared。这个 tab 是外层已经选定的候选，不能再触发一次
+        # “改名前的二次判定”，否则会绕回候选选择、形成递归。
+        await _tmux_enter_mode(p, s, tag, False, scope=scope, allow_join=False)
     except Exception:
         return False
     return _read_shared(s["id"]) is not None
@@ -7003,6 +7046,37 @@ async def _join_shared_tab(p: Page, sessions: list[dict], scope: dict,
         return None, False
     created = await _join_shared_now(p, s, tag, scope)
     return (s, bool(created)) if created is not None else (None, False)
+
+
+async def _shared_take_over_existing(p: Page, s: dict, tag: str,
+                                     scope: dict) -> dict | None:
+    """改名前的二次判定：同名共享 tab 是否已被另一个 agent 抢先建成。
+
+    返回那个已存在的 tab；None 表示没有可加入的，正常改名即可。候选只认两类：
+    带 .shared 记录的，以及标题相符且 has-session 验证过的孤儿（`_shared_candidate`
+    的判断）；用户手开的同名 tab 不会被当成共享 tab 接管。
+    """
+    try:
+        sessions = await p.call("sessions")
+    except Exception:
+        return None
+    candidates = [x for x in sessions if x["id"] != s["id"]]
+    local = _scope_is_local(scope)
+    target = None if local else {
+        "local_id": scope.get("host_local_id") if isinstance(scope, dict) else None,
+        "address": scope.get("address") if isinstance(scope, dict) else str(scope),
+        "label": scope.get("label") if isinstance(scope, dict) else None}
+    label = scope.get("label") if isinstance(scope, dict) else None
+    other = await _shared_candidate(p, candidates, scope, target, label, tag)
+    if other is None:
+        return None
+    if await _join_shared_now(p, other, tag, scope) is None:
+        return None
+    # 加入成功后才关自己刚建的这个。关不掉也照样切换：共享优先，残留 tab 留给
+    # open_local_tab 的收敛或 close_extra_tabs 处理，绝不让它反过来拖住命令。
+    with contextlib.suppress(Exception):
+        await _close_tab_now(p, s, tag)
+    return other
 
 
 def _tmux_note(info: dict | None) -> str:

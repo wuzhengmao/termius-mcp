@@ -159,23 +159,30 @@ tmux。Windows 上探测的是 **WSL 里的 tmux**（`wsl.exe -e sh -c ...`）�
 ### 一个 tab 被多个客户端共用
 
 一旦 tab 成功进入 tmux 模式，它的**标题**就不再编码身份：本机改名为 `tmux`，远程主机改名为
-`tmux-<地址>`，`<客户端前缀>-<session_tag>` 转而成为 tmux 里那个工作窗口的名字，成员关系写进
+`tmux <地址>`（例如 `tmux 10.168.4.160`），`<客户端前缀>-<session_tag>` 转而成为 tmux 里那个
+工作窗口的名字，成员关系写进
 `<tab_id>.shared`。这样第二个身份才能复用同一块屏——不同的 `session_tag`、不同的客户端前缀
 （`dsh-` 与 `cc-`）、另一个 MCP 进程都会**加入**它，而不是各开一个 tab；于是一台主机真的只有
 一个 tab，DSH 与 Claude Code 可以互相看着对方干活。
 
-`open_local_tab`、`connect_host`、`run_on_host` 都参与，顺序是：自己的空闲 tab → 同 scope 的
-共享 tab → 新开 tab。加入过程不键入、不读屏：会话级字段从状态文件里取，自己的
-`<前缀>-<session_tag>` 窗口由第一条命令通过既有的 pane 池自动建出来，claim 仍按原规则取得。
-`new_tab=true` 永不加入；它新开的 tab 进入 tmux 后自己也会变成共享 tab（`tmux-2`、`tmux-3`…）。
+`open_local_tab`、`connect_host`、`run_on_host` 以及直接执行类工具都参与，顺序是：同 scope 的
+共享 tab → 自己的空闲 tab → 新开 tab。只要目标主机存在可加入的共享 tab 就进那一个，哪怕本身份
+自己有别的空闲 tab——否则两个客户端各留一个 tab，「共享」就只是名义上的。加入过程不键入、不读屏：
+会话级字段从状态文件里取，自己的 `<前缀>-<session_tag>` 窗口由第一条命令通过既有的 pane 池自动
+建出来，claim 仍按原规则取得。`new_tab=true` 永不加入；它新开的 tab 进入 tmux 后自己也会变成共享
+tab（`tmux-2`、`tmux-3`…）。
 `list_terminal_sessions` 会标 `[shared <标题> members=N]`。
+
+两个 agent 同时冷启动时，新 tab 在改名前会再查一次同名共享 tab：已有就加入它、关掉自己刚建的
+那个，命令落在已有的那个上。极端情况下两者几乎同时改名，仍可能各留一个 tab（`tmux` 与
+`tmux-2`）——这是这条竞态窗口的残余；成员记录与 `@agent_owner` 仍保证两边不会踩到对方的窗口。
 
 共享 tab 因此有对应的保护：别的身份还在用时 `close_tab` 拒绝关闭（最后一个成员离开后记录才消失），
 自动收敛绝不关它，卡死自救把它标成 blocked 而不是关掉，任何成员都可以接管别人的 claim（后写者
 持有）。它还**拒绝**降级到屏幕通道：带外通道不可用时直接报错并指向 `new_tab=true`，因为往一块多人
 共用的屏里键入，靠轮流是换不出安全的。
 
-Termius 重连会给 tab 新 id 并丢掉它的分文件，而 tmux 会话还活着。标题是 `tmux` / `tmux-<主机>`
+Termius 重连会给 tab 新 id 并丢掉它的分文件，而 tmux 会话还活着。标题是 `tmux` / `tmux <主机>`
 却没有记录的 tab 会被重新收编，但前提是带外 `tmux has-session -t agent` 成功：状态栏在就直接加入，
 停在干净提示符说明 tab 被 detach 了，先重新 attach 再加入。纯粹被人改名叫 `tmux`、而会话并不存在
 的 tab，仍然不会被接管。
@@ -395,14 +402,14 @@ MCP 服务器、注册 `termius-remote-ops` 技能、首次启动时自动准备
 `mcp` + `websockets`）——不用手写 `mcpServers` 条目，不用复制 `SKILL.md`，也不用自己建 venv。
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.4.2
+dsh plugin add dsh-termius-mcp@0.3.6
 ```
 
 > 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像）且尚未同步到该版本，
 > 可对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.4.2 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp@0.3.6 --registry=https://registry.npmjs.org
 > ```
 
 发布包里已包含 `runtime/server.py` 与 `runtime/bridge.js`（打包时从仓库根生成）；
@@ -452,7 +459,7 @@ MCP 进程的环境：
 `session-`——或者在没有可见会话 id 时取本进程自己的 token。同一身份的更多标签加 `-2`/`-3`，远程
 标签再追加主机名：`dsh-a8e82b1e-192.0.2.10`。复用的标签永不改名。
 
-唯一的例外：成功 attach 到 tmux 的 tab 会被改名一次，本机叫 `tmux`、远程叫 `tmux-<地址>`。
+唯一的例外：成功 attach 到 tmux 的 tab 会被改名一次，本机叫 `tmux`、远程叫 `tmux <地址>`。
 原因是此时它属于一个 scope 而不是某个身份，必须能被别的身份按标题发现（见
 [一个 tab 被多个客户端共用](#一个-tab-被多个客户端共用)）；`<前缀>-<session_tag>` 这个名字移到
 tmux 里的工作窗口上。

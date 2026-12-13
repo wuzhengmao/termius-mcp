@@ -162,16 +162,16 @@ def test_legacy_flat_state_is_still_readable(lockdir):
 def test_shared_title_for_local_and_host_scope():
     assert server._shared_scope_title(local_scope()) == "tmux"
     assert server._shared_scope_title("local") == "tmux"
-    assert server._shared_scope_title(host_scope()) == "tmux-10.0.0.1"
+    assert server._shared_scope_title(host_scope()) == "tmux 10.0.0.1"
     # _resolve_ref 的 target 形状（没有 scope 键）也按主机处理。
     assert server._shared_scope_title({"local_id": 7, "address": "10.0.0.1",
-                                       "label": "web-1"}) == "tmux-10.0.0.1"
+                                       "label": "web-1"}) == "tmux 10.0.0.1"
     # 没有地址时用 label，slug 规则与 _base_tab_title 一致。
     assert server._shared_scope_title(host_scope(address=None, label="web 1")) \
-        == "tmux-web-1"
+        == "tmux web-1"
     long = server._shared_scope_title(
         host_scope(address="a" * 100, label="ignored"))
-    assert long.startswith("tmux-") and len(long) <= 40
+    assert long.startswith("tmux ") and len(long) <= 40
 
 
 def test_shared_title_accepts_numeric_suffix():
@@ -180,7 +180,9 @@ def test_shared_title_accepts_numeric_suffix():
     assert server._shared_title_matches("tmux-12", "tmux")
     assert not server._shared_title_matches("tmux-1", "tmux")
     assert not server._shared_title_matches("tmux-other", "tmux")
-    assert server._shared_title_matches("tmux-10.0.0.1", "tmux-10.0.0.1")
+    assert server._shared_title_matches("tmux 10.0.0.1", "tmux 10.0.0.1")
+    assert server._shared_title_matches("tmux 10.0.0.1-2", "tmux 10.0.0.1")
+    assert not server._shared_title_matches("tmux-10.0.0.1", "tmux 10.0.0.1")
 
     assert run(server._next_shared_title(SessionPage([]), "tmux")) == "tmux"
     assert run(server._next_shared_title(SessionPage(["tmux"]), "tmux")) == "tmux-2"
@@ -302,7 +304,7 @@ def test_second_identity_joins_shared_local_tab_without_opening(monkeypatch,
 
 
 def test_second_identity_joins_shared_host_tab(monkeypatch, lockdir):
-    term = FakeTerm(TAB, name="tmux-10.0.0.1", protocol="ssh",
+    term = FakeTerm(TAB, name="tmux 10.0.0.1", protocol="ssh",
                     prompt="u@h $")
     term.host_local_id = 7
     bridge = HostBridge([term])
@@ -311,7 +313,7 @@ def test_second_identity_joins_shared_host_tab(monkeypatch, lockdir):
     scope = host_scope()
     server._write_tmux(TAB, tm_state(owner=server._tmux_owner("other", False),
                                      tag="other", work_name="cc-other"))
-    server._shared_join(TAB, "other", scope, "tmux-10.0.0.1", client="cc")
+    server._shared_join(TAB, "other", scope, "tmux 10.0.0.1", client="cc")
 
     async def ready(p, s, tm):
         return "ssh", ""
@@ -667,3 +669,217 @@ def test_put_file_joins_the_shared_tab_too(monkeypatch, lockdir):
 
     assert got["id"] == TAB
     assert got["tm"]["work_base"] == "cc-mine"
+
+
+# ---- K. 一个主机只留一个 tab：共享优先 + 改名前的二次判定 -------------------
+USER_TAB = "dddd4444-0000-0000-0000-0000000000dd"
+OTHER_TAB = "eeee5555-0000-0000-0000-0000000000ee"
+
+
+def local_shared(term_id, tab_title="tmux", tag="other", client="dsh"):
+    """把一个 tab 写成「另一个身份已经建好的本地共享 tab」。"""
+    server._write_tmux(term_id, tm_state(owner=server._tmux_owner(tag, False),
+                                         tag=tag, work_name=f"cc-{tag}",
+                                         work_base=f"cc-{tag}"))
+    server._shared_join(term_id, tag, local_scope(), tab_title, client=client)
+
+
+def test_shared_tab_beats_this_identitys_own_idle_tab(monkeypatch, lockdir):
+    """A 的核心：只要目标主机有可加入的共享 tab，就必须进它。
+
+    本身份还有一个空闲的 `cc-mine`，但共享 tab 排在前面——留在自己命名的 tab 上
+    会让「一个主机一个 tab」名存实亡。
+    """
+    shared = FakeTerm(TAB, name="tmux", protocol="local", prompt="me@box %")
+    own = FakeTerm(PLAIN_TAB, name="cc-mine", protocol="local", prompt="me@box %")
+    bridge = FakeBridge([shared, own])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    local_shared(TAB)
+    server._mark_opened(PLAIN_TAB, title="cc-mine", tag="mine")
+
+    def no_open():
+        raise AssertionError("openLocalTab must not be called: a shared tab exists")
+    monkeypatch.setattr(bridge, "_openLocalTab", no_open)
+
+    async def ready(p, s, tm):
+        return "local", ""
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+    seen = {}
+
+    async def fake_exec(p, s, command, timeout, sudo=False, tag=None):
+        seen["id"] = s["id"]
+        return {"status": "done", "rc": 0, "body": ["ok"]}
+    monkeypatch.setattr(server, "_tmux_exec", fake_exec)
+
+    out = run(server.run_command("echo hi", session_tag="mine"))
+
+    assert seen["id"] == TAB                  # 命令落在共享 tab 上
+    assert own.sent == []                     # 自己的空闲 tab 一个字符都没动
+    assert bridge.closed == []                # 也没有被顺手关掉
+    assert out.startswith("[tmux] exit=0")
+
+
+def test_new_tab_is_closed_when_another_agent_won_the_rename_race(monkeypatch,
+                                                                 lockdir):
+    """B 的核心：新 tab 探测到 tmux 后、改名之前，发现另一个 agent 已建成同名
+    共享 tab。加入它、关掉自己刚建的这个，命令落在已有的那个上。"""
+    user = FakeTerm(USER_TAB, name="Local Terminal", protocol="local")
+    bridge = FakeBridge([user])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    tmux_stack(monkeypatch, bridge)
+
+    async def attach_racing(p, s, shell, tm):
+        # 探测/attach 期间，另一个 agent 抢先建成并改名了共享 tab。
+        other = FakeTerm(OTHER_TAB, name="tmux", protocol="local", prompt="me@box %")
+        bridge.terms[OTHER_TAB] = other
+        local_shared(OTHER_TAB)
+        return True
+    monkeypatch.setattr(server, "_tmux_attach", attach_racing)
+
+    async def no_cleanup(p, s, tm, kill_session=False, locked=False):
+        return {"killed": [], "busy": [], "foreign": [], "closed": [],
+                "session_killed": False}
+    monkeypatch.setattr(server, "_tmux_cleanup", no_cleanup)
+
+    seen = {}
+
+    async def fake_exec(p, s, command, timeout, sudo=False, tag=None):
+        seen["id"] = s["id"]
+        return {"status": "done", "rc": 0, "body": ["ok"]}
+    monkeypatch.setattr(server, "_tmux_exec", fake_exec)
+
+    out = run(server.run_command("echo hi", session_tag="mine"))
+
+    assert seen["id"] == OTHER_TAB
+    assert len(bridge.closed) == 1
+    new_tab = bridge.closed[0]
+    assert new_tab not in (USER_TAB, OTHER_TAB)
+    assert new_tab not in bridge.terms
+    assert OTHER_TAB in bridge.terms
+    rec = server._read_shared(OTHER_TAB)
+    assert ("cc", "mine") in {(m["client"], m["tag"]) for m in rec["members"]}
+    assert out.startswith("[tmux] exit=0")
+
+
+def test_run_on_host_joins_the_shared_host_tab(monkeypatch, lockdir):
+    """远程：已有 `tmux 10.0.0.1` 时 connect_host / run_on_host 都不新开 tab。"""
+    term = FakeTerm(TAB, name="tmux 10.0.0.1", protocol="ssh", prompt="u@h $")
+    term.host_local_id = 7
+    bridge = HostBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    server._write_tmux(TAB, tm_state(owner=server._tmux_owner("other", False),
+                                     tag="other", work_name="cc-other",
+                                     work_base="cc-other"))
+    server._shared_join(TAB, "other", host_scope(), "tmux 10.0.0.1", client="dsh")
+
+    async def ready(p, s, tm):
+        return "ssh", ""
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+    seen = {}
+
+    async def fake_exec(p, s, command, timeout, sudo=False, tag=None):
+        seen["id"] = s["id"]
+        return {"status": "done", "rc": 0, "body": ["ok"]}
+    monkeypatch.setattr(server, "_tmux_exec", fake_exec)
+
+    out = run(server.run_on_host("web-1", "echo hi", session_tag="mine"))
+
+    assert seen["id"] == TAB
+    assert bridge.connect_calls == []         # 没有真的 connectHost 开新 tab
+    assert len(bridge.terms) == 1
+    assert "exit=0" in out
+
+
+def test_race_takeover_is_reported_as_reuse_so_close_after_keeps_it(monkeypatch,
+                                                                   lockdir):
+    """接管别人的共享 tab 之后，`_connect_tab` 必须报 kind=reused。
+
+    报成 opened 的话，`run_on_host(close_after=true)` 会把一个它根本没开过的共享 tab
+    当成自己这次的产物关掉。"""
+    NEW = "ffff6666-0000-0000-0000-0000000000ff"
+    shared = FakeTerm(TAB, name="web-1", protocol="ssh", prompt="u@h $")
+    shared.host_local_id = 7
+    bridge = HostBridge([shared])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    real_connect = bridge._connectHost
+
+    def connectHost(ref, dry_run):
+        out = real_connect(ref, dry_run)
+        if not dry_run:
+            fresh = FakeTerm(NEW, name="web-1", protocol="ssh", prompt="u@h $")
+            fresh.host_local_id = 7
+            bridge.terms[NEW] = fresh
+        return out
+    monkeypatch.setattr(bridge, "_connectHost", connectHost)
+
+    async def fake_after(p, s, tag, temp=False, scope=None, allow_join=True):
+        # 竞态接管：刚建好的新 tab 被换成已存在的那个共享 tab。
+        s.clear()
+        s.update(next(x for x in bridge._sessions() if x["id"] == TAB))
+        return {"enabled": True, "version": "tmux 3.3a",
+                "state": {"session": "agent"}, "joined": True, "note": ""}
+    monkeypatch.setattr(server, "_tmux_after_connect", fake_after)
+
+    r = run(server._connect_tab("web-1", probe=False, ready=True, tag="mine", tmux=True))
+
+    assert r["kind"] == "reused"
+    assert r["s"]["id"] == TAB
+
+
+def test_no_tmux_keeps_identity_titles_and_isolates_identities(monkeypatch,
+                                                               lockdir):
+    """无 tmux 的主机：标题保持 `<prefix>-<tag>`，不同身份之间不互相复用。"""
+    user = FakeTerm(USER_TAB, name="Local Terminal", protocol="local")
+    bridge = FakeBridge([user])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+
+    async def ensure_shell(p, s):
+        return {"kind": "posix"}
+
+    async def plain(p, s, shell, script, timeout):
+        return {"status": "done", "rc": 0, "body": ["KCTMUX v=none|in=|w=0"]}
+
+    monkeypatch.setattr(server, "_ensure_shell", ensure_shell)
+    monkeypatch.setattr(server, "_tmux_plain_run", plain)
+
+    run(server.open_local_tab(session_tag="mine"))
+    run(server.open_local_tab(session_tag="other"))
+
+    assert len(bridge.terms) == 3              # 用户 tab + 两个身份各开一个
+    assert set(bridge.titles.values()) == {"cc-mine", "cc-other"}
+    assert bridge.closed == []
+
+
+def test_a_manual_user_tab_is_never_touched_beside_a_shared_tab(monkeypatch,
+                                                                lockdir):
+    """用户手工打开的 tab（没有任何记录）在有共享 tab 时依然不被碰。"""
+    shared = FakeTerm(TAB, name="tmux", protocol="local", prompt="me@box %")
+    user = FakeTerm(USER_TAB, name="Local Terminal", protocol="local",
+                    prompt="me@box %")
+    bridge = FakeBridge([shared, user])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    monkeypatch.setenv("TERMIUS_TMUX", "auto")
+    local_shared(TAB)
+
+    async def ready(p, s, tm):
+        return "local", ""
+    monkeypatch.setattr(server, "_tmux_oob_ready", ready)
+
+    async def fake_exec(p, s, command, timeout, sudo=False, tag=None):
+        return {"status": "done", "rc": 0, "body": ["ok"]}
+    monkeypatch.setattr(server, "_tmux_exec", fake_exec)
+
+    run(server.run_command("echo hi", session_tag="mine"))
+
+    assert USER_TAB in bridge.terms            # 没有被关闭
+    assert user.sent == []                     # 没有键入
+    assert bridge.rename_calls == []           # 没有改名
+    assert server._read_opened(USER_TAB) is None
+    assert server._read_shared(USER_TAB) is None
+    assert server._read_claim(USER_TAB) is None
