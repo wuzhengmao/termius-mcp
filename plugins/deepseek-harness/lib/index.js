@@ -22,9 +22,10 @@
  * @module dsh-termius-mcp
  */
 
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { RuntimeBootstrapError, ensureRuntime, parsePep723 } from './provision.mjs'
 import { parseSkillMarkdown } from './skill.mjs'
@@ -69,6 +70,13 @@ const SKILL_MD = join(PACKAGE_ROOT, 'SKILL.md')
 const POLICY_MD = join(PACKAGE_ROOT, 'POLICY.md')
 
 /**
+ * server.py 的 SESSION_TAG_MAX 与非法字符集；文件名必须与 Python 侧逐字一致，
+ * 否则 dsh-todo-<tag>.json 会对不上，功能静默失效。
+ */
+const SESSION_TAG_MAX = 32
+const SESSION_TAG_BAD = /[^A-Za-z0-9._-]/g
+
+/**
  * 插件装配。
  *
  * @param {import('@deepseek-ai/cordis').Context} ctx 宿主上下文
@@ -95,7 +103,8 @@ export function apply(ctx, config) {
   }
 
   const configuredDshHome = typeof config?.dshHome === 'string' && config.dshHome !== '' ? config.dshHome : undefined
-  const trace = pickTrace(config) ?? createTracer(configuredDshHome ?? resolveDshHome())
+  const resolvedDshHome = configuredDshHome ?? resolveDshHome()
+  const trace = pickTrace(config) ?? createTracer(resolvedDshHome)
 
   let disposed = false
   let mcpDispose = null
@@ -167,7 +176,24 @@ export function apply(ctx, config) {
     }
   })
 
-  // ── 3. MCP 服务器：后台引导，就绪后注册 ────────────────────────────────────
+  // ── 3. DSH todo 同源：监听 todo_write，旁路写 dsh-todo-<tag>.json ─────────
+  //    只写文件，绝不碰工具执行与返回值；任何失败只留一条 debug 日志。
+  ctx.effect(() => {
+    if (typeof ctx.on !== 'function') return () => {}
+    const off = ctx.on('tools/result', (exec, result) => {
+      handleTodoToolResult(exec, result, {
+        sessions: typeof ctx.get === 'function' ? ctx.get('sessions') : undefined,
+        workingDirectory: typeof ctx.get === 'function' ? ctx.get('workingDirectory') : undefined,
+        todoDir: join(resolvedDshHome, 'termius-mcp', 'todo'),
+        trace,
+      })
+    })
+    return () => {
+      if (typeof off === 'function') off()
+    }
+  })
+
+  // ── 4. MCP 服务器：后台引导，就绪后注册 ────────────────────────────────────
   void bootstrapMcpServer({
     ctx,
     log,
@@ -178,9 +204,167 @@ export function apply(ctx, config) {
     },
     ensureRuntime: pickBootstrap(config),
     mcpManagerWaitMs: pickManagerWaitMs(config),
-    dshHome: configuredDshHome,
+    dshHome: resolvedDshHome,
     trace,
   })
+}
+
+/**
+ * server.py `_sanitize_session_tag` 的逐字等价实现。
+ *
+ * 非法字符逐个换成 '-'，去掉首尾 '-' / '.'，截到 32 个字符后再去一次首尾；
+ * 结果为空时返回 null（纯中文、纯分隔符都算算不出 tag）。JS 与 Python 的输出
+ * 必须逐字一致，否则 dsh-todo-<tag>.json 的文件名对不上。
+ *
+ * @param {unknown} value 会话 cwd 的 basename 或调用方传入的 tag
+ * @returns {string | null}
+ */
+export function sanitizeSessionTag(value) {
+  if (value === null || value === undefined) return null
+  const cleaned = String(value)
+    .replace(SESSION_TAG_BAD, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, SESSION_TAG_MAX)
+    .replace(/^[-.]+|[-.]+$/g, '')
+  return cleaned === '' ? null : cleaned
+}
+
+/**
+ * todo_write 的整表输出 → 文件里的 {content,status} 数组。
+ *
+ * 不做状态白名单：状态映射由 server.py 负责，写方只如实落盘；缺字段时保留空串，
+ * server 会按「无法解析」保守处理，绝不让面板显示半截清单。
+ *
+ * @param {unknown} value result.value.todos
+ * @returns {{content: string, status: string}[]}
+ */
+function normalizeTodoItems(value) {
+  if (!Array.isArray(value)) return []
+  return value.map(item => ({
+    content: typeof item?.content === 'string' ? item.content : String(item?.content ?? ''),
+    status: typeof item?.status === 'string' ? item.status : String(item?.status ?? ''),
+  }))
+}
+
+/**
+ * 原子写一份 todo 状态：同目录临时文件 → rename 覆盖目标。
+ *
+ * 目标已存在时也不会出现半个文件；失败时删掉临时文件并把异常抛给调用方，
+ * 由 handleTodoToolResult 统一静默降级。
+ *
+ * @param {object} options
+ * @param {string} options.tag 已归一化的 session tag
+ * @param {string} options.cwd 会话 cwd
+ * @param {string} options.sessionId 会话 id
+ * @param {{content: string, status: string}[]} options.todos 完整清单
+ * @param {string} options.todoDir 目标目录
+ * @param {number} [options.now] 毫秒 epoch，测试可注入
+ * @returns {string} 目标文件路径
+ */
+export function writeTodoState({ tag, cwd, sessionId, todos, todoDir, now = Date.now() }) {
+  mkdirSync(todoDir, { recursive: true })
+  const target = join(todoDir, `dsh-todo-${tag}.json`)
+  const payload = {
+    version: 1,
+    tag,
+    cwd: String(cwd ?? ''),
+    sessionId: String(sessionId ?? ''),
+    updatedAt: now,
+    todos: Array.isArray(todos) ? todos : [],
+  }
+  const temp = join(todoDir, `.dsh-todo-${tag}.${process.pid}.${randomUUID()}.tmp`)
+  try {
+    writeFileSync(temp, JSON.stringify(payload), 'utf8')
+    renameSync(temp, target)
+  } catch (error) {
+    try {
+      unlinkSync(temp)
+    } catch {
+      // 临时文件可能根本没建出来
+    }
+    throw error
+  }
+  return target
+}
+
+/**
+ * tools/result 的旁路处理：只有 todo_write 成功、agent 有活跃 session、且
+ * basename(cwd) 能算出 tag 时才写文件。任何异常都只写一条 debug 日志，
+ * 绝不抛回 DSH、绝不写 stdout。
+ *
+ * @param {any} exec 工具执行上下文（name / agent / callId / signal）
+ * @param {any} result 工具结果（isError / value）
+ * @param {object} [options]
+ * @param {{get: (id: string) => unknown}} [options.sessions] DSH 会话服务
+ * @param {{get: (session: unknown) => string}} [options.workingDirectory] 会话工作目录服务
+ * @param {string} [options.todoDir] 目标目录
+ * @param {number} [options.now] 毫秒 epoch，测试可注入
+ * @param {(message: string) => void} [options.trace] debug 级诊断日志
+ * @returns {{written: boolean, reason?: string, path?: string, tag?: string}}
+ */
+export function handleTodoToolResult(exec, result, options = {}) {
+  const { sessions, workingDirectory, todoDir, now = Date.now(), trace } = options
+  try {
+    if (!exec || exec.name !== 'todo_write') {
+      return { written: false, reason: 'not-todo-write' }
+    }
+    if (!result || result.isError) {
+      return { written: false, reason: 'error' }
+    }
+    const session = exec.agent?.session
+    if (!session) {
+      return { written: false, reason: 'session' }
+    }
+    // 会话登记表由别的插件提供，可能尚未装载；能取到才做一致性校验，
+    // 取不到就信任事件自带的 agent.session（同步派发，晚到风险可忽略）。
+    if (sessions && typeof sessions.get === 'function'
+        && sessions.get(session.id) !== session) {
+      return { written: false, reason: 'session' }
+    }
+    const cwd = resolveSessionCwd(session, workingDirectory)
+    const tag = sanitizeSessionTag(basename(String(cwd ?? '')))
+    if (!tag) {
+      return { written: false, reason: 'tag' }
+    }
+    const todos = normalizeTodoItems(result.value?.todos)
+    const path = writeTodoState({
+      tag,
+      cwd,
+      sessionId: session.id,
+      todos,
+      todoDir,
+      now,
+    })
+    return { written: true, path, tag }
+  } catch (error) {
+    try {
+      trace?.(`todo 文件写入失败（已静默降级）：${error instanceof Error ? error.message : String(error)}`)
+    } catch {
+      // 日志失败也不能影响工具执行
+    }
+    return { written: false, reason: 'write-failed' }
+  }
+}
+
+/**
+ * 取会话的工作目录。`workingDirectory.get(session)` 是 DSH 的权威来源；
+ * session 对象本身不保证带 cwd 字段，取不到时返回空串（上层按「无 tag」降级）。
+ *
+ * @param {{cwd?: unknown, id?: unknown}} session DSH 会话对象
+ * @param {{get: (session: unknown) => string}} [workingDirectory] 工作目录服务
+ * @returns {string|undefined}
+ */
+function resolveSessionCwd(session, workingDirectory) {
+  if (workingDirectory && typeof workingDirectory.get === 'function') {
+    try {
+      const resolved = workingDirectory.get(session)
+      if (typeof resolved === 'string' && resolved !== '') return resolved
+    } catch {
+      // 会话未登记到工作目录服务时 get 会抛，退回到 session 自身字段
+    }
+  }
+  const own = session?.cwd
+  return typeof own === 'string' && own !== '' ? own : undefined
 }
 
 /**
@@ -304,7 +488,10 @@ export async function bootstrapMcpServer(options) {
       transport: 'stdio',
       command: python,
       args: [SERVER_PY],
-      env: { TERMIUS_CLIENT: 'dsh' },
+      env: {
+        TERMIUS_CLIENT: 'dsh',
+        TERMIUS_TODO_DIR: join(dshHome, 'termius-mcp', 'todo'),
+      },
       cwd: PACKAGE_ROOT,
       toolCallTimeoutMs: TOOL_CALL_TIMEOUT_MS,
       startupTimeoutMs: STARTUP_TIMEOUT_MS,

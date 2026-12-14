@@ -47,7 +47,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.10"
+__version__ = "0.5.11"
 
 
 def _server_banner() -> str:
@@ -2616,8 +2616,16 @@ async def _dash_action_for_tab(p: Page, s: dict, tag: str | None, *,
         if any(line == DASH_END_MARK for line in existing.splitlines()):
             # 全部子任务完成、循环已交还 shell：自动刷新不复活它；下次 progress 才接管。
             return ""
-        # 已经有任务清单时只换尾部（最近 + 更新时间），子任务、状态、steps 原样保留。
-        text = _dashboard_patch_footer(existing, note, width=width) if existing else None
+        # §3.5：自动刷新没有显式 tasks；有 DSH todo 时优先用它重建子任务段。
+        # 手动面板（header 不含 DSH todo）保持 footer-only，尊重「手动覆盖自动」。
+        dsh_tasks, dsh_label = _read_dsh_todos(tag) if tag else (None, "")
+        text = None
+        if dsh_tasks and _dashboard_task_source(existing) != "manual":
+            text = _dashboard_render(
+                goal or _dashboard_goal_text(existing), dsh_tasks, note,
+                width=width, height=height, who=owner, source=dsh_label)
+        else:
+            text = _dashboard_patch_footer(existing, note, width=width)
         if text is None:
             text = _dashboard_render(
                 goal, [], None, width=width, height=height, who=owner,
@@ -6543,6 +6551,87 @@ DASH_END_MARK = "@@END@@"
 DASH_STOP_MARK = "@@STOP@@"
 
 
+# ---------- DSH todo 同源 ----------------------------------------------------
+# DSH 插件监听 todo_write 后把整表原子写成 dsh-todo-<tag>.json；server 只读，
+# 不订阅、不轮询。目录由插件在 spawn 时用 TERMIUS_TODO_DIR 指定；CC 插件不设置
+# 这个变量，于是落到 LOCK_DIR/dsh-todo，而那里永远没人写，行为保持不变。
+DSH_TODO_TTL = 6 * 3600
+DSH_TODO_MAX_BYTES = 256 * 1024
+DSH_TODO_MAX_ITEMS = 40
+DSH_TODO_STATUS = {"completed": "done", "in_progress": "doing", "pending": "todo"}
+
+
+def _dsh_todo_dir() -> Path:
+    """DSH todo 目录；插件没设置 TERMIUS_TODO_DIR 时用 LOCK_DIR 下的默认位置。"""
+    value = os.environ.get("TERMIUS_TODO_DIR") or str(LOCK_DIR / "dsh-todo")
+    return Path(value)
+
+
+def _dsh_todo_path(tag: str) -> Path:
+    """`dsh-todo-<tag>.json`。tag 在调用方已经过 _sanitize_session_tag，不含路径分隔符。"""
+    return _dsh_todo_dir() / f"dsh-todo-{tag}.json"
+
+
+def _dsh_age_label(updated_at: float, now: float) -> str:
+    """面板上的新鲜度：刚刚 / N 分钟前 / N 小时前（TTL 最多 6 小时）。"""
+    age = max(0, int(now - updated_at))
+    if age < 60:
+        return "刚刚"
+    if age < 3600:
+        return f"{age // 60} 分钟前"
+    return f"{age // 3600} 小时前"
+
+
+def _read_dsh_todos(tag: str,
+                    now: float | None = None) -> tuple[list[dict] | None, str]:
+    """(tasks, 来源标签或诊断)。读不到可用文件时 tasks 为 None。
+
+    第二项在「没有文件 / 已过期」时是空串（保持现状，不刷屏）；文件存在但损坏、
+    过大、字段缺失时是一句「DSH todo 文件无法解析」，由 progress 决定是否回显。
+    过期只视为无效，绝不删除文件。"""
+    if not tag:
+        return None, ""
+    path = _dsh_todo_path(tag)
+    try:
+        if not path.is_file():
+            return None, ""
+        if path.stat().st_size > DSH_TODO_MAX_BYTES:
+            return None, "DSH todo 文件无法解析"
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return None, ""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None, "DSH todo 文件无法解析"
+    if not isinstance(data, dict):
+        return None, "DSH todo 文件无法解析"
+    todos = data.get("todos")
+    updated_at = data.get("updatedAt")
+    if not isinstance(todos, list) or not todos \
+            or len(todos) > DSH_TODO_MAX_ITEMS \
+            or not isinstance(updated_at, (int, float)) \
+            or isinstance(updated_at, bool):
+        return None, "DSH todo 文件无法解析"
+    now = time.time() if now is None else now
+    updated_s = float(updated_at) / 1000.0
+    if now - updated_s > DSH_TODO_TTL:
+        return None, ""                     # 过期等同没有；由写方覆盖，不在这里删
+    tasks: list[dict] = []
+    for item in todos:
+        if not isinstance(item, dict):
+            return None, "DSH todo 文件无法解析"
+        content = item.get("content")
+        status = item.get("status")
+        if not isinstance(content, str) or not content.strip() \
+                or status not in DSH_TODO_STATUS:
+            return None, "DSH todo 文件无法解析"
+        tasks.append({"title": _progress_text(content, 200),
+                      "status": DSH_TODO_STATUS[status],
+                      "summary": "", "steps": []})
+    return tasks, f"DSH todo · {_dsh_age_label(updated_s, now)}"
+
+
 def _disp_width(text: str) -> int:
     """Terminal display width: East Asian wide/fullwidth chars count as 2, combining
     marks and format chars as 0. `len()` would misalign every Chinese line."""
@@ -6835,14 +6924,45 @@ def _dashboard_render_prep(goal: str | None, stage: str, activity: list[str],
     return "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
 
 
+def _dashboard_task_source(text: str) -> str | None:
+    """现有面板的子任务来源：'dsh' / 'manual' / None（还没有子任务段）。
+
+    `子任务: (等待 progress 更新…)` 是「还没有清单」的占位，不是 manual 清单；
+    把它当成 manual 会让有 DSH todo 时的自动刷新拒绝填表。"""
+    for line in (text or "").splitlines():
+        if "DSH todo" in line and line.startswith("子任务"):
+            return "dsh"
+        if line == "子任务:":
+            return "manual"
+    return None
+
+
+def _dashboard_goal_text(text: str) -> str | None:
+    """从已渲染面板里取回「总目标」第一行；取不到返回 None。
+
+    渲染后的文本没有结构化 goal，自动刷新重建子任务段时只能从这里回收。长目标被
+    换行时只保留第一行——这是渲染文本能提供的全部信息。"""
+    prefix = "总目标: "
+    for line in (text or "").splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip() or None
+    return None
+
+
 def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
                       width: int = 80, updated: str | None = None,
                       who: str = "", height: int | None = None,
                       stage: str | None = None,
-                      activity: list[str] | None = None) -> str:
+                      activity: list[str] | None = None,
+                      source: str = "") -> str:
     """Render the human-readable panel: the overall goal, the subtask list (done ones
     collapsed to a one-line takeaway), the steps of whatever is running, and one recent
     note.
+
+    `source` labels where the subtasks came from, e.g. `DSH todo · 3 分钟前`; it is
+    rendered as `子任务 (DSH todo · 3 分钟前)`. The manual path leaves it empty and
+    keeps the historical exact `子任务:` line (existing tests and the footer-only
+    patch path depend on it).
 
     With no tasks but a `stage` (or `activity`), the preliminary panel is rendered
     instead: goal, current stage, action feed and a "task list not ready" footer. It
@@ -6879,7 +6999,8 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
     icon_w = max(_disp_width(v) for v in PROGRESS_ICONS.values())
     note_col = min(width, max(24, width // 2))
 
-    blocks = [[f"子任务:"]]
+    header = f"子任务 ({source})" if source else "子任务:"
+    blocks = [[header]]
     for index, task in enumerate(tasks, 1):
         blocks.append(_task_lines(index, task, width, number_w, icon_w, note_col))
 
@@ -6923,11 +7044,13 @@ def _dashboard_patch_footer(text: str, note: str | None, *,
     `更新:` timestamp. Everything above them — goal, every subtask title, status,
     summary and step line — is carried over unchanged.
 
-    Returns None when `text` is not a task panel (no `子任务:` section), is malformed,
-    or carries DASH_END_MARK / DASH_STOP_MARK; the caller then falls back to its own
-    rendering. The state file holds rendered text, not structured tasks, so rewriting
-    the footer is the only way an automatic refresh can keep a task list it did not
-    render itself.
+    Returns None when `text` is not a task panel (no line starting with `子任务:`), is
+    malformed, or carries DASH_END_MARK / DASH_STOP_MARK; the caller then falls back to
+    its own rendering. The header may carry a source label
+    (`子任务: (DSH todo · 3 分钟前)`), so the check is a prefix match, not an exact
+    line. The state file holds rendered text, not structured tasks, so rewriting the
+    footer is the only way an automatic refresh can keep a task list it did not render
+    itself.
 
     A wrapped note line never starts with whitespace (`_wrap_display` drops it) and
     every task/step line is indented, so the first indented line above the footer is
@@ -6940,7 +7063,7 @@ def _dashboard_patch_footer(text: str, note: str | None, *,
         return None
     if any(line in (DASH_END_MARK, DASH_STOP_MARK) for line in lines):
         return None
-    if "子任务:" not in lines:
+    if not any(line.startswith("子任务") for line in lines):
         return None
     i = len(lines) - 1
     while i > 0 and lines[i - 1].strip() and not lines[i - 1][0].isspace():
@@ -11568,6 +11691,14 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
       - a `todo` subtask renders its title only; its steps appear once it starts.
     `goal` is the one-line overall objective shown above the list.
 
+    When `tasks` is omitted (and there is no `title`+`steps` short form), the panel
+    reads the DSH todo file for this `session_tag` — the DeepSeek Harness plugin
+    writes it from `todo_write` — and labels the section
+    `子任务 (DSH todo · 3 分钟前)`. An explicit `tasks` argument always wins and is
+    left unmarked. A missing, expired, unreadable or malformed DSH file never clears
+    an existing panel; the task list already on screen stays as it was. Claude Code
+    and bare MCP callers have no such file, so their behaviour is unchanged.
+
     Before the task list exists, use `stage` (one line: what the agent is investigating
     right now) and optionally `activity` (a short list of recent actions). With no
     `tasks` that renders a preliminary panel — goal, stage, action feed and a "task list
@@ -11612,12 +11743,24 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
     goal_text = _progress_text(goal, 300)
     stage_text = _progress_text(stage, 300)
     activity_lines = _progress_activity(activity)
-    parsed = _progress_tasks(tasks)
+    # §3.5 的优先级：显式 tasks（包括显式空数组）与 title+steps 都不读 DSH，
+    # 只有「什么都没显式给」时才回落到 dsh-todo-<tag>.json。manual 不标来源，
+    # 以保持既有 `子任务:` 标题和测试断言不变。
+    parsed = _progress_tasks(tasks) if tasks is not None else []
+    source = ""
+    dsh_note = ""
+    clean_title = _progress_text(title, 300)
+    if tasks is None and not clean_title:
+        dsh_tasks, dsh_label = _read_dsh_todos(tag)
+        if dsh_tasks:
+            parsed = dsh_tasks
+            source = dsh_label
+        else:
+            dsh_note = dsh_label
     if parsed:
         # A task list ends the preliminary phase: never carry stage/activity into it.
         stage_text, activity_lines = "", []
     else:
-        clean_title = _progress_text(title, 300)
         if clean_title:
             # 兼容旧形态：title + steps 就是「一个正在做的子任务」，title 不当总目标用。
             parsed = [{"title": clean_title, "status": "doing", "summary": "",
@@ -11626,7 +11769,8 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
             stage_text, activity_lines = "", []
         elif not (stage_text or activity_lines):
             raise ValueError("progress 需要 tasks 数组（子任务列表），或 title+steps，"
-                             "或 stage/activity（预备期）")
+                             "或 stage/activity（预备期）"
+                             + (f"（{dsh_note}）" if dsh_note else ""))
     prep_mode = not parsed and bool(stage_text or activity_lines)
     async with _tag_lock(tag):
         async with Page() as p:
@@ -11662,7 +11806,7 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
             text = _dashboard_render(goal_text, parsed, note, width=width,
                                      height=int(dash.get("height") or 24),
                                      who=owner, stage=stage_text,
-                                     activity=activity_lines)
+                                     activity=activity_lines, source=source)
             dash_window = next((w for w in windows if w["id"] == dash["window"]), None)
             wrote, why = await _tmux_dash_write(
                 p, s, tm, dash, text, owner,
@@ -11718,8 +11862,9 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
     lent = "（该 pane 正借作控制 pane，恢复 dashboard 后立即显示）" if borrowed else ""
     extra = f"；{resume_note}" if resume_note else ""
     mode_tag = "（预备期）" if prep_mode else ""
+    dsh_suffix = f" {dsh_note}。" if dsh_note else ""
     return (f"[{s['name']}] 面板已更新{mode_tag}：pane {dash['id']}（窗口 {where}）；"
-            f"{focus_note}{extra}{lent}。")
+            f"{focus_note}{extra}{lent}。{dsh_suffix}")
 
 
 # ---------- stopping every dashboard -----------------------------------------
