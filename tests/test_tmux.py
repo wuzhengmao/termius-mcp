@@ -485,6 +485,153 @@ def test_the_probe_ignores_the_crlf_wsl_exe_appends_to_its_output():
     assert info["version"] == "tmux 3.6" and info["wsl"] is True
 
 
+# ---- tmux 承载版本门控 ------------------------------------------------------
+
+@pytest.mark.parametrize("text,parsed", [
+    ("tmux 1.8", (1, 8)),
+    ("tmux 1.9a", (1, 9)),
+    ("tmux 2.8", (2, 8)),
+    ("tmux 3.0", (3, 0)),
+    ("tmux 3.0a", (3, 0)),
+    ("tmux 3.1", (3, 1)),
+    ("tmux 3.3", (3, 3)),
+    ("tmux 3.5a", (3, 5)),
+    ("tmux next-3.6", (3, 6)),
+    ("3.0a", (3, 0)),
+    ("tmux 3", (3, 0)),
+    ("tmux banana", None),
+    ("", None),
+    (None, None),
+])
+def test_tmux_version_is_compared_as_numbers(text, parsed):
+    assert server._tmux_version_tuple(text) == parsed
+
+
+@pytest.mark.parametrize("version,kind,ok,needles", [
+    (None, "missing", False, ["没有 tmux", "plain"]),
+    ("none", "missing", False, ["没有 tmux"]),
+    ("", "unknown", False, ["没有输出", "无法识别 tmux 版本", "3.0"]),
+    ("tmux 1.8", "old", False, ["1.8", "3.0", "升级后即可使用"]),
+    ("tmux 1.9a", "old", False, ["1.9a", "3.0", "升级"]),
+    ("tmux 2.8", "old", False, ["2.8", "3.0"]),
+    ("tmux 3.0", "ok", True, []),
+    ("tmux 3.0a", "ok", True, []),
+    ("tmux 3.1", "ok", True, []),
+    ("tmux 3.3", "ok", True, []),
+    ("tmux 3.5a", "ok", True, []),
+    ("tmux next-3.6", "ok", True, []),
+    ("tmux banana", "unknown", False, ["无法识别 tmux 版本", "banana", "3.0"]),
+])
+def test_tmux_hosting_version_gate(version, kind, ok, needles):
+    gate = server._tmux_host_gate(version)
+    assert gate["kind"] == kind
+    assert gate["ok"] is ok
+    for needle in needles:
+        assert needle in gate["note"], (version, gate["note"])
+    if kind == "ok":
+        assert gate["note"] == ""
+
+
+def test_the_probe_line_marks_an_existing_tmux_without_version_output():
+    """命令在但 `tmux -V` 没输出：不是「没安装」，是「无法识别版本」。"""
+    info = server._tmux_parse_probe(["KCTMUX v=empty|in=|w=0"])
+    assert info["version"] == ""
+    gate = server._tmux_host_gate(info["version"])
+    assert gate["kind"] == "unknown" and "没有输出" in gate["note"]
+
+
+def test_the_probe_script_separates_empty_output_from_not_installed():
+    info = server._tmux_parse_probe(_run_probe_script("Linux", "", None))
+    assert info["version"] == ""
+    assert server._tmux_host_gate(info["version"])["kind"] == "unknown"
+
+
+def test_enter_mode_treats_a_tmux_older_than_three_as_unavailable(monkeypatch,
+                                                                  lockdir):
+    """1.8 的 tmux 不进 tmux 模式、不 attach，提示里报版本和最低要求。"""
+    term = FakeTerm(TAB, name="web-1", protocol="ssh", prompt="u@h $")
+    bridge = FakeBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+
+    async def ensure(p, s):
+        return {"kind": "posix"}
+
+    async def plain(p, s, shell, script, timeout):
+        return {"status": "done", "rc": 0, "body": ["KCTMUX v=tmux_1.8|in=|w=0"]}
+
+    monkeypatch.setattr(server, "_ensure_shell", ensure)
+    monkeypatch.setattr(server, "_tmux_plain_run", plain)
+    s = {"id": TAB, "name": "web-1", "title": "web-1", "protocol": "ssh",
+         "host_local_id": 7, "address": "10.0.0.1", "connected": True}
+    info = run(server._tmux_enter_mode(
+        bridge, s, "mine", False,
+        scope={"scope": "host", "host_local_id": 7,
+               "address": "10.0.0.1", "label": "web-1"}))
+    assert info["state"] is None
+    assert info["version"] == "tmux 1.8"
+    assert "1.8" in info["note"] and "3.0" in info["note"]
+    assert "没有 tmux" not in info["note"]
+    assert term.sent == []                 # no attach / no typing
+
+
+def test_install_tmux_upgrades_an_old_version_instead_of_reusing_it(monkeypatch,
+                                                                    lockdir):
+    term = FakeTerm(TAB, name="web-1", protocol="ssh", prompt="u@h $")
+    bridge = FakeBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    server._write_claim(TAB, tag="mine")
+
+    async def ensure(p, s):
+        return {"kind": "posix"}
+
+    async def plain(p, s, shell, script, timeout):
+        return {"status": "done", "rc": 0, "body": ["KCTMUX v=tmux_1.8|in=|w=0"]}
+
+    called = {}
+
+    async def install(p, s, shell, tag, temp, package_path, package_url, timeout):
+        called["hit"] = True
+        return "INSTALL-RAN"
+
+    monkeypatch.setattr(server, "_ensure_shell", ensure)
+    monkeypatch.setattr(server, "_tmux_plain_run", plain)
+    monkeypatch.setattr(server, "_install_tmux_now", install)
+
+    out = run(server.install_tmux(session=TAB[:8], session_tag="mine"))
+
+    assert called.get("hit") is True          # not treated as "already installed"
+    assert "1.8" in out and "3.0" in out and "INSTALL-RAN" in out
+
+
+def test_install_tmux_does_not_reuse_a_legacy_low_version_tab(monkeypatch,
+                                                              lockdir):
+    """旧 .tmux 状态里记着 2.x 时，不能把安装命令键入可能仍 attach 的旧会话。"""
+    term = FakeTerm(TAB, name="web-1", protocol="ssh", prompt="u@h $")
+    bridge = FakeBridge([term])
+    monkeypatch.setattr(server, "Page", lambda: bridge)
+    server._write_claim(TAB, tag="mine")
+    owner = server._tmux_owner("mine", False)
+    server._write_tmux(TAB, {"session": "agent", "owner": owner, "tag": "mine",
+                             "version": "tmux 1.8", "prefix": "C-b",
+                             "work_name": "cc-mine", "work_base": "cc-mine",
+                             "temp": False})
+
+    called = {}
+
+    async def install(*a, **kw):
+        called["hit"] = True
+        return "INSTALL-RAN"
+
+    monkeypatch.setattr(server, "_install_tmux_now", install)
+
+    out = run(server.install_tmux(session=TAB[:8], session_tag="mine"))
+
+    assert "1.8" in out and "3.0" in out
+    assert "detach" in out and "install_tmux" in out
+    assert called == {}                       # no unsafe install into the old tab
+    assert term.sent == []
+
+
 @pytest.mark.parametrize("key,raw", [("C-b", b"\x02"), ("C-a", b"\x01"),
                                      ("C-Space", b"\x00"), ("C-[", b"\x1b")])
 def test_the_prefix_is_read_and_turned_into_bytes(key, raw):

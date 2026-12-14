@@ -83,9 +83,9 @@
 
 | 工具 | 类别 | 说明 |
 |---|---|---|
-| `list_hosts(query?)` | 读取 | 已保存主机：名称、`user@address:port`、分组、认证方式（`key`/`password`/`none`）、跳板层数，以及 Termius 记录过的系统。`query` 按名称、地址或分组过滤 |
+| `list_hosts(query?)` | 读取 | 已保存主机：名称、`user@address:port`、分组、认证方式（`key`/`password`/`none`）、跳板层数，以及 Termius 记录过的系统。`query` 按名称、地址或分组过滤。第一行是 `[server <版本>]`，用于确认本进程加载的是哪份 server.py |
 | `list_keychain()` | 读取 | 身份（只说明有没有存密码）、SSH 密钥名、硬件密钥名、known-host 的密钥类型 |
-| `list_terminal_sessions(session_tag?)` | 读取 | 该身份可见的标签：id 前缀、名称、协议、地址、连接状态、`active`、`background`、claim 持有者。带 tag 时：同一 `(客户端前缀, session_tag)` 的标签加上用户标签（标 `user tab`）；其他前缀/其他 tag、临时标签、旧版记录完全隐藏。不带 tag 时：只列用户标签，并说明 agent 标签无法识别 |
+| `list_terminal_sessions(session_tag?)` | 读取 | 该身份可见的标签：id 前缀、名称、协议、地址、连接状态、`active`、`background`、claim 持有者。带 tag 时：同一 `(客户端前缀, session_tag)` 的标签加上用户标签（标 `user tab`）；其他前缀/其他 tag、临时标签、旧版记录完全隐藏。不带 tag 时：只列用户标签，并说明 agent 标签无法识别。第一行是 `[server <版本>]`，用于确认本进程加载的是哪份 server.py |
 | `read_terminal(session?, lines=40, scrollback=false, new_only=false, session_tag?)` | 读取 | 屏幕最后 `lines` 行、完整历史（上限 200 行），或只取本身份上次读取之后新增的部分。必须传 tag |
 | `shell_info(session?, session_tag?)` | 读取 | 该标签被识别成什么 shell（种类、家族/版本、识别时间，以及 shell 自己产出的那行证据）。从不参考连接协议。必须传 tag |
 | `reset_shell(session?, detect=true, session_tag?)` | **执行** | 忘掉标签缓存的 shell 识别结果；`detect=true` 立即重新探测（标签必须由该 tag claim），`detect=false` 则留给下一条命令去探测。tmux 模式下拒绝 `detect=true`：探测可能打进用户正在看的任务 pane；attach 之前的缓存仍然有效。必须传 tag |
@@ -155,6 +155,11 @@ tmux。Windows 上探测的是 **WSL 里的 tmux**（`wsl.exe -e sh -c ...`）�
 - **没有 tmux**：照常 plain 模式，行为完全不变，返回里会说明缺失。`install_tmux` 只在用户
   同意后安装：默认 awslabs 脚本，支持离线包，Windows 装进 WSL；装完重新探测并直接继续 tmux
   模式，不需要重连。`TERMIUS_TMUX=off` 关闭自动探测与承载。
+- **tmux 版本过低或无法识别**：承载要求 tmux >= 3.0，按数字比较（`3.0a`、`3.1b`、
+  `next-3.6` 都算；`1.8` 不算）。低于 3.0、版本字符串无法识别、或命令存在但 `tmux -V`
+  没有输出时都留在 plain 模式；提示会如实给出检测到的版本、`3.0` 最低要求和升级指引，
+  不会说成「没有 tmux」。`install_tmux` 的默认脚本仍要求 >= 3.3，旧版本会进入安装/升级
+  流程，而不是被当成「已经安装」复用。
 
 **不要自己驱动 tmux**：不要执行 `tmux attach`、`tmux new-session`、`split-window`、
 `send-keys`、`capture-pane`；也不要为了并行自己多开 tab——布局和 pane 池由服务器管理。

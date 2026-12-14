@@ -40,6 +40,9 @@ def hb(monkeypatch, lockdir):
 
 def test_list_hosts_shows_label_or_address_and_ends_with_the_local_id(hb):
     rows = run(server.list_hosts()).splitlines()
+    # The tool intentionally starts with the version stamp; the host rows follow.
+    assert rows[0] == f"[server {server.__version__}]"
+    rows = rows[1:]
     assert len(rows) == len(HOSTS)
     first = [r.split("\t")[0] for r in rows]
     assert first == ["web-1", "192.0.2.118", "docker-harbor", "docker-harbor", "devbox"]
@@ -49,6 +52,8 @@ def test_list_hosts_shows_label_or_address_and_ends_with_the_local_id(hb):
 
 def test_list_hosts_keeps_the_original_field_order_before_the_id(hb):
     rows = run(server.list_hosts()).splitlines()
+    assert rows[0] == f"[server {server.__version__}]"
+    rows = rows[1:]
     assert rows[0] == "web-1\troot@10.0.0.1:22\tgroup=prod\tauth=key\tos=debian\t#80"
     assert rows[1] == ("192.0.2.118\troot@192.0.2.118:22\tgroup=OPS\tauth=password"
                        "\tos=centos\t#84")

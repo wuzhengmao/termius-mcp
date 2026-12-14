@@ -80,9 +80,9 @@ readable; where it is required, the description says so.
 
 | Tool | Kind | Description |
 |---|---|---|
-| `list_hosts(query?)` | read | Saved hosts: label, `user@address:port`, group, auth type (`key`/`password`/`none`), jump-host count, and the OS Termius recorded if it has one. `query` filters by label, address or group |
+| `list_hosts(query?)` | read | Saved hosts: label, `user@address:port`, group, auth type (`key`/`password`/`none`), jump-host count, and the OS Termius recorded if it has one. `query` filters by label, address or group. The first line is `[server <version>]`, identifying which server.py this process loaded |
 | `list_keychain()` | read | Identities (only whether a password exists), SSH key names, hardware key names, known-host key types |
-| `list_terminal_sessions(session_tag?)` | read | Open tabs visible to the identity: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner. With a tag: the same `(client prefix, session_tag)` tabs plus user tabs (marked `user tab`); other prefixes/tags, temporary tabs and legacy records are hidden. Without a tag: only user tabs and a note that agent tabs cannot be identified |
+| `list_terminal_sessions(session_tag?)` | read | Open tabs visible to the identity: id prefix, name, protocol, address, connection state, `active`, `background`, claim owner. With a tag: the same `(client prefix, session_tag)` tabs plus user tabs (marked `user tab`); other prefixes/tags, temporary tabs and legacy records are hidden. Without a tag: only user tabs and a note that agent tabs cannot be identified. The first line is `[server <version>]`, identifying which server.py this process loaded |
 | `read_terminal(session?, lines=40, scrollback=false, new_only=false, session_tag?)` | read | Last `lines` lines of the screen, the whole history (capped at 200 lines), or only what appeared since this identity's previous read of that tab. The tag is required |
 | `shell_info(session?, session_tag?)` | read | Which shell this tab was identified as (kind, family/version, detection time, and the line the shell itself produced as evidence). Never consults the connection protocol; the tag is required |
 | `reset_shell(session?, detect=true, session_tag?)` | **execute** | Forget a tab's cached shell identification; `detect=true` probes it again now (the tab must be claimed by the tag), `detect=false` leaves the next command to probe it. In tmux mode `detect=true` is refused because the probe could land in a task pane the human is looking at; the cached answer from before attach stays valid. The tag is required |
@@ -170,6 +170,12 @@ native install.
   `install_tmux` installs it only when the human agrees; it uses the awslabs script, accepts an
   offline package, and installs into WSL on Windows. After success it re-probes and continues in
   tmux mode without a reconnect. `TERMIUS_TMUX=off` disables automatic probing and attaching.
+- **tmux too old or unreadable** — hosting requires tmux >= 3.0, compared numerically (`3.0a`,
+  `3.1b` and `next-3.6` count; `1.8` does not). An older version, an unrecognizable version
+  string or an existing command with no `tmux -V` output stays in plain mode; the note reports
+  the detected version, the `3.0` minimum and the upgrade advice instead of claiming tmux is
+  absent. `install_tmux`'s default script still requires >= 3.3, and a too-old version now goes
+  through its install/upgrade path instead of being reported as already installed.
 
 Do not drive tmux yourself: no `tmux attach`, `tmux new-session`, `split-window`, `send-keys`
 or `capture-pane` from the agent, and do not open extra tabs just to run things in parallel —

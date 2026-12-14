@@ -47,7 +47,27 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.9"
+__version__ = "0.5.10"
+
+
+def _server_banner() -> str:
+    """One load-time trace: which kernel version and which exact file this process
+    loaded. DSH and CC may run different runtime copies on the same machine, so the
+    absolute path is part of the answer, not decoration."""
+    return (f"termius-mcp server {__version__} loaded from "
+            f"{Path(__file__).resolve()}")
+
+
+def _server_stamp() -> str:
+    """First line of list_hosts / list_terminal_sessions. The full path is in the
+    load banner on stderr; the stamp makes a quick "which code is this?" check cheap."""
+    return f"[server {__version__}]"
+
+
+# stderr is the MCP-safe diagnostic channel: stdout belongs to the protocol. The
+# launchers already inherit/capture stderr (Claude Code) or log the process output
+# (DSH), so this is the existing log path rather than a new logging framework.
+print(_server_banner(), file=sys.stderr, flush=True)
 
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
 # Optional URL prefix override. Unset (the normal case) means the main window is
@@ -1582,7 +1602,8 @@ async def list_hosts(query: str | None = None,
     port, group, username, auth type. Every row ends with `#<local_id>` (e.g. `#84`),
     which connect_host and run_on_host accept as a unique reference. Passwords and keys
     are never included. `query` filters by label/address/group. `session_tag` is
-    accepted for a uniform tool surface and does not change host visibility."""
+    accepted for a uniform tool surface and does not change host visibility. The first
+    line is `[server <version>]`, identifying which server.py this process loaded."""
     async with Page() as p:
         hosts = await p.call("hosts")
     if query:
@@ -1598,7 +1619,7 @@ async def list_hosts(query: str | None = None,
             + (f"\tos={h['os']}" if h.get("os") else "")
             + f"\t#{h['local_id']}"
             for h in hosts]
-    return "\n".join(rows) or "(no hosts)"
+    return _server_stamp() + "\n" + ("\n".join(rows) or "(no hosts)")
 
 
 CONNECT_WAIT_MAX = 120
@@ -2587,12 +2608,23 @@ async def _dash_action_for_tab(p: Page, s: dict, tag: str | None, *,
         window = next((w for w in windows if w["id"] == dash["window"]), None)
         width = max(1, int(dash.get("width") or 80) - 1)
         height = int(dash.get("height") or 24)
-        text = _dashboard_render(
-            goal, [], None, width=width, height=height, who=owner,
-            stage=stage or ("正在执行远程命令" if goal else None),
-            activity=[note] if note else None)
+        window_name = window["name"] if window else None
+        existing = await _tmux_dash_read(p, s, tm, dash, owner, window_name)
+        if existing is None:
+            return (f"[{name}] 面板：读不到现有内容，已跳过更新"
+                    "（避免把已有的任务清单覆盖成初步面板）")
+        if any(line == DASH_END_MARK for line in existing.splitlines()):
+            # 全部子任务完成、循环已交还 shell：自动刷新不复活它；下次 progress 才接管。
+            return ""
+        # 已经有任务清单时只换尾部（最近 + 更新时间），子任务、状态、steps 原样保留。
+        text = _dashboard_patch_footer(existing, note, width=width) if existing else None
+        if text is None:
+            text = _dashboard_render(
+                goal, [], None, width=width, height=height, who=owner,
+                stage=stage or ("正在执行远程命令" if goal else None),
+                activity=[note] if note else None)
         wrote, err = await _tmux_dash_write(
-            p, s, tm, dash, text, owner, window["name"] if window else None)
+            p, s, tm, dash, text, owner, window_name)
         if not wrote:
             return f"[{name}] 面板未更新：{err}"
         if _tmux_dash_handed_back(dash):
@@ -3718,8 +3750,11 @@ async def list_terminal_sessions(session_tag: str | None = None) -> str:
 
     With `session_tag`, only this tag's agent tabs and the tabs a human opened are
     listed (user tabs are marked as such); other tags' tabs and temporary tabs are
-    hidden. Without a tag only user tabs can be identified, and nothing else is listed."""
+    hidden. Without a tag only user tabs can be identified, and nothing else is listed.
+    The first line is `[server <version>]`, identifying which server.py this process
+    loaded."""
     tag = _sanitize_session_tag(session_tag)
+    stamp = _server_stamp() + "\n"
     async with Page() as p:
         ss = await p.call("sessions")
         warn = _window_warning(p)
@@ -3731,10 +3766,10 @@ async def list_terminal_sessions(session_tag: str | None = None) -> str:
                    (_is_user_tab(s) or _owns_tab(s, tag)))]
     if not visible:
         if not tag:
-            return ("(no user-opened sessions visible; 未传 session_tag，无法识别 agent tab。"
-                    " 请传 session_tag 查看本 tag 的 tab。)"
-                    + (f"\n{warn}" if warn else ""))
-        return f"(no sessions visible for session_tag {tag!r})" + (
+            return stamp + ("(no user-opened sessions visible; 未传 session_tag，无法识别 "
+                            "agent tab。 请传 session_tag 查看本 tag 的 tab。)"
+                            + (f"\n{warn}" if warn else ""))
+        return stamp + f"(no sessions visible for session_tag {tag!r})" + (
             f"\n{warn}" if warn else "")
     rows = []
     for s in visible:
@@ -3764,7 +3799,7 @@ async def list_terminal_sessions(session_tag: str | None = None) -> str:
         rows.append("未传 session_tag，无法识别 agent tab；这里只列出用户手动打开的 tab。")
     if warn:
         rows.append(warn)
-    return "\n".join(rows)
+    return stamp + "\n".join(rows)
 
 
 @mcp.tool(annotations=CLAIM)
@@ -5277,6 +5312,12 @@ TMUX_DASHBOARD_QUIET = float(os.environ.get("TERMIUS_TMUX_DASH_QUIET", "3"))
 # 2000，太小。只增不减，且只作用于本工具自己的会话。
 TMUX_HISTORY_LIMIT = 50000
 TMUX_PROBE_TIMEOUT = 12
+# 承载最低版本门控：低于 3.0 的 tmux 不进入 tmux 模式，按 plain 回退。
+# install_tmux 的默认 awslabs 脚本另有一条更高的要求（>= 3.3）；两者用途不同，
+# 不要因为这里改了就把安装脚本的门槛一起改掉。
+TMUX_HOST_MIN_VERSION = (3, 0)
+TMUX_HOST_MIN_VERSION_TEXT = "3.0"
+TMUX_INSTALL_SCRIPT_MIN_VERSION_TEXT = "3.3"
 TMUX_SHELL_TIMEOUT = 8
 TMUX_SWITCH_WAIT = 2.5
 TMUX_ATTACH_WAIT = 12.0
@@ -6061,6 +6102,55 @@ def _tmux_section(lines: list[str], start: str, end: str | None = None) -> list[
     return out
 
 
+def _tmux_version_tuple(version: str | None) -> tuple[int, int] | None:
+    """tmux 版本的数字 (major, minor)；读不出可识别版本号时返回 None。
+
+    数字语义，绝不按字符串比：1.8 < 3.0，而 3.0a / 3.0a-1 / next-3.6 分别归到
+    (3,0) / (3,0) / (3,6)。版本行通常是 `tmux 3.3a` 或 `tmux next-3.6`，取整行里
+    第一个不属于更长数字串的数字段即可。"""
+    if version is None:
+        return None
+    text = str(version).strip()
+    if not text:
+        return None
+    m = re.search(r"(?<![\d.])(\d+)(?:\.(\d+))?", text)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2) or 0)
+
+
+def _tmux_host_gate(version: str | None) -> dict:
+    """把探测到的 tmux 版本分成「可承载 / 缺失 / 过低 / 无法识别」。
+
+    `version is None` 是 `tmux -V` 不存在（探测脚本写 none）；空串是命令存在但
+    没有输出。两者都不可用，但提示必须分开：版本过低要如实报出检测到的版本和
+    最低要求，不能伪装成「该主机没有 tmux」。"""
+    if version is None or str(version).strip().lower() == "none":
+        return {"ok": False, "kind": "missing", "version": None, "parsed": None,
+                "note": "该主机没有 tmux；plain 模式照常可用，需要时先征得用户同意再装。"}
+    text = str(version).strip()
+    if not text:
+        return {"ok": False, "kind": "unknown", "version": "", "parsed": None,
+                "note": ("tmux -V 没有输出，无法识别 tmux 版本；按不可用处理并回退 "
+                         f"plain 模式。承载要求 tmux >= {TMUX_HOST_MIN_VERSION_TEXT}，"
+                         "升级后即可使用。")}
+    parsed = _tmux_version_tuple(text)
+    if parsed is None:
+        return {"ok": False, "kind": "unknown", "version": text, "parsed": None,
+                "note": (f"检测到 tmux 版本 {text!r}，但无法识别 tmux 版本号；按不可用"
+                         f"处理并回退 plain 模式。承载要求 tmux >= "
+                         f"{TMUX_HOST_MIN_VERSION_TEXT}，升级后即可使用。")}
+    if parsed < TMUX_HOST_MIN_VERSION:
+        shown = text if text.lower().startswith("tmux") else f"tmux {text}"
+        return {"ok": False, "kind": "old", "version": text, "parsed": parsed,
+                "note": (f"检测到 {shown}，低于承载最低版本 "
+                         f"{TMUX_HOST_MIN_VERSION_TEXT}；不进入 tmux 模式，按 plain "
+                         f"模式回退。请升级到 tmux >= {TMUX_HOST_MIN_VERSION_TEXT}"
+                         f"（install_tmux 的默认脚本要求 "
+                         f"{TMUX_INSTALL_SCRIPT_MIN_VERSION_TEXT}+）；升级后即可使用。")}
+    return {"ok": True, "kind": "ok", "version": text, "parsed": parsed, "note": ""}
+
+
 def _tmux_parse_probe(lines: list[str]) -> dict | None:
     for ln in reversed(lines or []):
         ln = ANSI.sub("", ln).strip()
@@ -6070,7 +6160,12 @@ def _tmux_parse_probe(lines: list[str]) -> dict | None:
         if not m:
             continue
         version = m.group(1).replace("_", " ").strip()
-        return {"version": None if version in ("", "none") else version,
+        if version == "none":
+            version = None
+        elif version == "empty":
+            # 命令存在但 `tmux -V` 没有输出：不可用，但不说成「没有安装」。
+            version = ""
+        return {"version": version,
                 "inside": m.group(2) == "1",
                 # An older tab can still answer the two-field line; treat that as
                 # "no WSL", which is what it meant when it was asked.
@@ -6081,7 +6176,7 @@ def _tmux_parse_probe(lines: list[str]) -> dict | None:
 def _tmux_probe_script() -> str:
     """一行、无引号依赖的探测：tmux 版本、当前 shell 是否已在某个 tmux 里、以及
     tmux 是不是只在 WSL 里。版本里的空格换成下划线，避免命令替换按词拆分；
-    `none` 表示没装。
+    `none` 表示没装，`empty` 表示命令在但没有输出。
 
     Windows 没有原生 tmux，它只在 WSL 里。这个脚本在 Windows 上是由 Git Bash 执行
     的（Termius 的 SSH 默认 shell 常常就是 Git Bash），那里 `tmux -V` 必然是 none；
@@ -6092,19 +6187,20 @@ def _tmux_probe_script() -> str:
     全程不用双引号：这段脚本可能被 cmd 分支用双引号整段包住，里面的双引号会把命令
     截断。判断空值一律写 `x$var = x...`。"""
     return (
-        "v=$( { tmux -V 2>/dev/null || echo none; } | tr ' ' '_' ); w=0; "
+        "v=$( { tmux -V 2>/dev/null || echo none; } | tr ' ' '_' ); "
+        "case x$v in x) v=empty ;; esac; w=0; "
         "if [ x$v = xnone ]; then "
         "case $( uname -s 2>/dev/null ) in "
         "MINGW*|MSYS*|CYGWIN*) "
         "v=$( { wsl.exe -e sh -c 'tmux -V 2>/dev/null || echo none' 2>/dev/null"
         " || echo none; } | tr -d '\\r' | tr ' ' '_' ); "
-        "case x$v in x|xnone) v=none ;; *) w=1 ;; esac ;; "
+        "case x$v in x) v=empty ;; xnone) v=none ;; *) w=1 ;; esac ;; "
         "esac; fi; "
         # i 而不是 ${TMUX:+1} 直接当参数：不在 tmux 里时它展开为空，未加引号的空
         # 参数会被 shell 整个吞掉，后面的 %s 于是依次左移一格 —— 探测结果就成了
         # in=0|w=，in 读的是 w 的值，w 读空。${i:-0} 保证三段永远都有值。
         "i=${TMUX:+1}; "
-        "printf 'KCTMUX v=%s|in=%s|w=%s\\n' $v ${i:-0} $w")
+        "printf 'KCTMUX v=%s|in=%s|w=%s\\n' ${v:-none} ${i:-0} $w")
 
 
 def _tmux_host_cmd(shell_kind: str, script: str, wsl: bool = False,
@@ -6818,6 +6914,43 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
     if all_done:
         lines.append(DASH_END_MARK)
     return "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
+
+
+def _dashboard_patch_footer(text: str, note: str | None, *,
+                            width: int = 80,
+                            updated: str | None = None) -> str | None:
+    """Re-render only the footer of an existing task panel: the `最近:` block and the
+    `更新:` timestamp. Everything above them — goal, every subtask title, status,
+    summary and step line — is carried over unchanged.
+
+    Returns None when `text` is not a task panel (no `子任务:` section), is malformed,
+    or carries DASH_END_MARK / DASH_STOP_MARK; the caller then falls back to its own
+    rendering. The state file holds rendered text, not structured tasks, so rewriting
+    the footer is the only way an automatic refresh can keep a task list it did not
+    render itself.
+
+    A wrapped note line never starts with whitespace (`_wrap_display` drops it) and
+    every task/step line is indented, so the first indented line above the footer is
+    where the body ends. `note=None` keeps the old `最近:` block and only moves the
+    clock."""
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    if not lines or not lines[-1].startswith("更新: "):
+        return None
+    if any(line in (DASH_END_MARK, DASH_STOP_MARK) for line in lines):
+        return None
+    if "子任务:" not in lines:
+        return None
+    i = len(lines) - 1
+    while i > 0 and lines[i - 1].strip() and not lines[i - 1][0].isspace():
+        i -= 1
+    if not (i > 0 and lines[i - 1].strip() and lines[i - 1][0].isspace()):
+        return None
+    tail = (lines[i:-1] if note is None
+            else _wrap_display("最近: " + _progress_text(note, 300), width))
+    tail.append("更新: " + (updated or time.strftime("%Y-%m-%d %H:%M:%S")))
+    return "\n".join(lines[:i] + tail).rstrip() + "\n"
 
 
 def _tmux_dash_key(owner: str, window: str) -> str:
@@ -8097,9 +8230,11 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
         raise RuntimeError("tmux 探测没有返回可解析的结果"
                            + (f"（status={out['status']}）" if out["status"] != "done"
                               else ""))
-    if not info["version"]:
-        return {"version": None, "state": None,
-                "note": "该主机没有 tmux；plain 模式照常可用，需要时先征得用户同意再装。"}
+    gate = _tmux_host_gate(info.get("version"))
+    if not gate["ok"]:
+        # 未安装 / 版本过低 / 无法识别都在这里回退 plain。低于 3.0 与缺失的提示
+        # 必须分开（见 _tmux_host_gate），绝不能让旧版本静默进入 tmux 模式。
+        return {"version": gate["version"], "state": None, "note": gate["note"]}
     # 主机是不是 WSL 得从执行端再确认一次：Windows 上 shell 本身就是 WSL bash 的
     # local tab 会让探测报"原生 Linux"，而本进程的 PATH 里没有 tmux。
     host_wsl = _tmux_host_wsl(s, shell, info)
@@ -11142,6 +11277,38 @@ async def tmux_reclaim(session: str | None = None,
     return text
 
 
+async def _tmux_dash_read(p: Page, s: dict, tm: dict, dash: dict,
+                          owner: str,
+                          window_name: str | None = None) -> str | None:
+    """Read the panel currently in the dashboard's state file.
+
+    Returns the text, "" when nothing was ever rendered there (or this tab can never
+    own one), and None when the panel exists but cannot be read. A caller must not
+    overwrite on None: that panel may show a task list it cannot see, and replacing it
+    with a preliminary render is exactly the regression this read exists to stop."""
+    expr = dash.get("dash") or _tmux_dash_expr(s, tm, owner, window_name)
+    if _tmux_oob_kind(s) is None:
+        return ""
+    local = (s.get("protocol") or "").strip().lower() == "local" \
+        and not tm.get("wsl")
+    if local:
+        try:
+            return Path(expr).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
+        except OSError:
+            return None
+    script = f"{_tmux_dash_assign(expr)}; cat \"$kcdash\" 2>/dev/null"
+    try:
+        out = await _tmux_oob_run(p, s, tm, script, TMUX_SHELL_TIMEOUT)
+    except (TmuxOobUnavailable, TmuxOobUnknown):
+        return None
+    if out.get("rc") not in (0, None):
+        return ""                       # cat 失败：文件还不存在，从没渲染过
+    body = out.get("body") or []
+    return "\n".join(body) + "\n" if body else ""
+
+
 async def _tmux_dash_write(p: Page, s: dict, tm: dict, dash: dict,
                            text: str, owner: str,
                            window_name: str | None = None) -> tuple[bool, str]:
@@ -11793,8 +11960,18 @@ async def install_tmux(host: str | None = None, session: str | None = None,
                     _require_claim(s, tag)
                 tm = _read_tmux(s["id"], tag)
                 if tm:
-                    result = (f"[{s['name']}] 已经是 tmux 模式（"
-                              f"{tm.get('version') or '?'}），没有重复安装。")
+                    gate = _tmux_host_gate(tm.get("version"))
+                    if gate["ok"]:
+                        result = (f"[{s['name']}] 已经是 tmux 模式（"
+                                  f"{tm.get('version') or '?'}），没有重复安装。")
+                    else:
+                        why = (gate["note"] if gate["kind"] != "missing"
+                               else "该 tab 的 tmux 状态没有记录版本")
+                        result = (
+                            f"[{s['name']}] {why}\n"
+                            "该 tab 仍记录为旧版 tmux 承载；为避免把安装命令键入一个"
+                            "可能仍 attach 的旧会话，没有在这里升级。请先 detach/关闭"
+                            "该 tab，再对未承载的 tab 调用 install_tmux 完成升级。")
                 else:
                     data = await p.call("read", s["id"])
                     if _tmux_status_line(data):
@@ -11805,12 +11982,19 @@ async def install_tmux(host: str | None = None, session: str | None = None,
                         probe = await _tmux_plain_run(p, s, shell, _tmux_probe_script(),
                                                       TMUX_PROBE_TIMEOUT)
                         info = _tmux_parse_probe(probe["body"])
-                        if info and info["version"]:
+                        gate = _tmux_host_gate(info.get("version") if info else None)
+                        if gate["ok"]:
                             attach = await _tmux_after_connect(p, s, tag, temp=temp)
                             result = (f"[{s['name']}] tmux {info['version']} 已经存在，"
                                       "没有重复安装。" + _tmux_note(attach))
                         else:
-                            result = await _install_tmux_now(
+                            # 旧版本不能当「已经存在」跳过：走既有安装/升级流程，
+                            # 并把版本门控的升级指引放在结果最前面。
+                            prefix = ""
+                            if gate["kind"] in ("old", "unknown"):
+                                prefix = (f"[{s['name']}] {gate['note']}\n"
+                                          "不复用旧版，进入安装/升级流程。\n")
+                            result = prefix + await _install_tmux_now(
                                 p, s, shell, tag, temp, package_path, package_url,
                                 timeout)
     finally:

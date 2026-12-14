@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.10 - 2026-12-14
+
+### Added
+- **tmux hosting now has a minimum-version gate.** The probe's `tmux -V` output is
+  parsed numerically (never as a string), so `1.8` is below `3.0` while `3.0a`,
+  `3.1b`, `3.5a` and `next-3.6` classify correctly. tmux below 3.0, an unreadable
+  version string, or an existing command with no `tmux -V` output all stay in plain
+  mode with no attach; the note distinguishes "not installed", "too old" (with the
+  detected version, the `>= 3.0` requirement and the upgrade advice) and "cannot
+  identify the tmux version". `install_tmux` still uses the same awslabs script
+  (`tmux >= 3.3`), offline packages and consent rule, but now treats a too-old or
+  unreadable version as a reason to upgrade instead of reporting "already installed"
+  and silently reusing it.
+- **Version self-check stamp.** Loading the server writes one line to stderr with the
+  kernel version and the absolute path of the `server.py` that was loaded, and
+  `list_hosts` / `list_terminal_sessions` start with `[server 0.5.10]`. DSH and Claude
+  Code may load different runtime copies on one machine; the banner makes each
+  process's file visible. Nothing compares against an expected version.
+
+### Fixed
+- **Automatic dashboard refresh no longer wipes the subtask list.** The refresh path
+  used to replace the rendered panel from scratch, dropping the task titles, steps and
+  status glyphs. It now keeps the existing subtask section byte for byte and replaces
+  only the footer (command summary, timestamp), and it never prints the "task list not
+  ready" footer over an existing list.
+
 ## 0.5.9 - 2026-12-14
 
 ### Fixed

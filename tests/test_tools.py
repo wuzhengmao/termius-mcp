@@ -1,4 +1,6 @@
 """The tools end to end against a fake Termius: what gets typed, and what is refused."""
+from pathlib import Path
+
 import pytest
 
 import server
@@ -711,3 +713,18 @@ def test_read_terminal_caps_long_output(bridge, term):
 
 def test_read_terminal_needs_no_claim(bridge):
     assert run(server.read_terminal(LOCAL))
+
+
+# ---- version self-check -----------------------------------------------------
+
+def test_read_tools_start_with_the_loaded_server_stamp(bridge, monkeypatch):
+    monkeypatch.setattr(bridge, "_hosts", lambda: [], raising=False)
+    stamp = f"[server {server.__version__}]"
+    assert run(server.list_hosts()).splitlines()[0] == stamp
+    assert run(server.list_terminal_sessions()).splitlines()[0] == stamp
+
+
+def test_the_load_banner_carries_the_version_and_absolute_path():
+    banner = server._server_banner()
+    assert f"termius-mcp server {server.__version__}" in banner
+    assert str(Path(server.__file__).resolve()) in banner
