@@ -795,6 +795,49 @@
           : ' (onCloseTab returned without removing it)'));
     },
 
+    // Bring one open tab to the front. The tab bar's own click path is the local action
+    // OPEN_TAB: its saga dispatches SET_NAVIGATION_PATH and ACTIVATE_TAB together, so the
+    // rendered route and state.terminal.activeTabId move as one. ACTIVATE_TAB alone only
+    // changes the redux field and leaves the visible content where it was.
+    async activateTab(id) {
+      const { path, entry, all } = terminalTabEntry(id);
+      const st = state();
+      const rawTabs = st.terminal && st.terminal.tabs;
+      const tabs = Array.isArray(rawTabs) ? rawTabs
+        : (rawTabs && typeof rawTabs === 'object' ? Object.values(rawTabs) : []);
+      // tabs in another main window are a different renderer this bridge cannot reach.
+      const mine = (() => {
+        const active = tabs.find(t => t && t.id === st.terminal.activeTabId);
+        const sample = active || tabs.find(t => t && t.windowId != null);
+        return sample && sample.windowId != null ? sample.windowId : null;
+      })();
+      const windowId = entry.windowId != null ? entry.windowId : all.windowId;
+      if (mine != null && windowId != null && windowId !== mine) {
+        throw new Error('tab ' + String(id).slice(0, 8) + ' belongs to another Termius main '
+          + 'window; this server drives only one window');
+      }
+      const shown = st.navigation ? st.navigation.localPath : null;
+      if (st.terminal.activeTabId === path && (shown == null || shown === path)) {
+        return { id: id, path: path, title: entry.title || null, changed: false };
+      }
+      const store = findStore();
+      if (!store || typeof store.dispatch !== 'function') {
+        throw new Error('Termius Redux store is not reachable; cannot switch the tab');
+      }
+      store.dispatch({ type: 'OPEN_TAB', payload: path, meta: { scope: 'local' } });
+      for (let i = 0; i < 20; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        const after = state();
+        const afterPath = after.navigation ? after.navigation.localPath : null;
+        if (after.terminal.activeTabId === path
+            && (afterPath == null || afterPath === path)) {
+          return { id: id, path: path, title: entry.title || null, changed: true };
+        }
+      }
+      throw new Error('Termius did not switch to tab ' + String(id).slice(0, 8)
+        + ' (OPEN_TAB was dispatched but the window never showed it)');
+    },
+
     // Open a new Local Terminal tab by dispatching the same Redux action the Hosts
     // toolbar's Terminal button dispatches. Captured from a real click:
     //   {type:"OPEN_LOCAL_TERMINAL", payload:{windowId}, meta:{windowId, scope:"local"}}

@@ -22,6 +22,19 @@ def _probe_says(monkeypatch, version_line):
     monkeypatch.setattr(server, "_tmux_plain_run", plain)
 
 
+def _probe_versions(monkeypatch, versions, default="tmux_3.5"):
+    """按 tab 名（主机名）给不同的 tmux 版本，用来构造部分主机判定 old 的场景。"""
+    async def ensure(p, s):
+        return {"kind": "posix"}
+
+    async def plain(p, s, shell, script, timeout):
+        v = versions.get(s["name"], default)
+        return {"status": "done", "rc": 0, "body": [f"KCTMUX v={v}|in=|w=0"]}
+
+    monkeypatch.setattr(server, "_ensure_shell", ensure)
+    monkeypatch.setattr(server, "_tmux_plain_run", plain)
+
+
 def _fake_script_io(monkeypatch):
     async def put(p, s, data, remote, timeout):
         return "unused"
@@ -44,12 +57,45 @@ def bridge(monkeypatch, lockdir):
     return b
 
 
-def test_run_on_host_tells_the_caller_an_old_tmux_was_detected(bridge, monkeypatch):
+def test_run_on_host_puts_the_old_tmux_note_above_the_first_host_block(
+        bridge, monkeypatch):
     _probe_says(monkeypatch, "KCTMUX v=tmux_1.8|in=|w=0")
     out = run(server.run_on_host("web-1", "uptime", timeout=5, session_tag=TAG))
-    block = out.split("=== web-1 ", 1)[1]
-    assert "up 7 days" in block
-    assert PHRASE in block and "tmux 1.8" in block and "3.0" in block
+    lines = out.splitlines()
+    assert lines[0].startswith("1 host(s), 1 ok, 0 failed")
+    warn = [i for i, ln in enumerate(lines) if ln.startswith("⚠ ")]
+    assert len(warn) == 1
+    assert lines[warn[0]].startswith("⚠ web-1 [cccc0001]: ")
+    assert PHRASE in lines[warn[0]] and "tmux 1.8" in lines[warn[0]]
+    first_block = next(i for i, ln in enumerate(lines) if ln.startswith("=== "))
+    assert warn[0] < first_block
+    assert "up 7 days" in out
+
+
+def test_multi_host_partial_old_lists_the_note_once_and_in_the_header(
+        bridge, monkeypatch):
+    _probe_versions(monkeypatch, {"web-1": "tmux_2.9a", "db-1": "tmux_3.5"})
+    out = run(server.run_on_host(["web-1", "db-1"], "uptime", timeout=5, session_tag=TAG))
+    lines = out.splitlines()
+    warnings = [ln for ln in lines if ln.startswith("⚠ ")]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("⚠ web-1 [cccc0001]: ")
+    assert PHRASE in warnings[0] and "tmux 2.9a" in warnings[0]
+    assert "⚠ db-1" not in out
+    assert out.index("⚠") < out.index("=== web-1 ") < out.index("=== db-1 ")
+    # 顶部汇总已说明，主机块内不得重复同一句
+    assert out.count(PHRASE) == 1
+
+
+def test_run_on_host_without_a_tag_also_puts_the_note_in_the_header(
+        bridge, monkeypatch):
+    _probe_says(monkeypatch, "KCTMUX v=tmux_1.8|in=|w=0")
+    out = run(server.run_on_host("web-1", "uptime", timeout=5))
+    lines = out.splitlines()
+    assert lines[0].startswith("1 host(s), 1 ok, 0 failed")
+    assert lines[1].startswith("⚠ web-1 [cccc0001]: ")
+    assert out.index("⚠") < out.index("=== ")
+    assert "up 7 days" in out
 
 
 def test_the_same_tab_is_not_told_twice(bridge, monkeypatch):
@@ -60,13 +106,15 @@ def test_the_same_tab_is_not_told_twice(bridge, monkeypatch):
     assert PHRASE not in second
 
 
-def test_run_script_on_a_host_tells_the_caller_an_old_tmux_was_detected(
-        bridge, monkeypatch):
+def test_run_script_puts_the_old_tmux_note_on_the_first_line(bridge, monkeypatch):
     _probe_says(monkeypatch, "KCTMUX v=tmux_1.8|in=|w=0")
     _fake_script_io(monkeypatch)
     out = run(server.run_script("echo hi\n", host="web-1", timeout=5, session_tag=TAG))
+    lines = out.splitlines()
+    assert lines[0].startswith("⚠ ")
+    assert PHRASE in lines[0] and "tmux 1.8" in lines[0]
+    assert lines[1].startswith("[web-1]")
     assert "script-ok" in out and "exit=0" in out
-    assert PHRASE in out and "tmux 1.8" in out
 
 
 def _ok_gate_after_connect(monkeypatch, version="tmux 3.5"):
@@ -83,6 +131,10 @@ def test_a_supported_version_adds_no_tmux_line_to_run_on_host(bridge, monkeypatc
     out = run(server.run_on_host("web-1", "uptime", timeout=5, session_tag=TAG))
     assert "up 7 days" in out and "exit=0" in out
     assert PHRASE not in out and "tmux" not in out.lower()
+    assert "⚠" not in out
+    lines = out.splitlines()
+    assert lines[1].startswith("=== web-1 ")
+    assert "\n\n" not in out
 
 
 def test_a_supported_version_adds_no_tmux_line_to_run_script(bridge, monkeypatch):
@@ -91,6 +143,9 @@ def test_a_supported_version_adds_no_tmux_line_to_run_script(bridge, monkeypatch
     out = run(server.run_script("echo hi\n", host="web-1", timeout=5, session_tag=TAG))
     assert "script-ok" in out and "exit=0" in out
     assert PHRASE not in out and "tmux" not in out.lower()
+    assert "⚠" not in out
+    assert out.startswith("[web-1]")
+    assert "\n\n" not in out
 
 
 def test_an_unreadable_version_is_announced_with_the_gate_note(bridge, monkeypatch):
@@ -98,14 +153,22 @@ def test_an_unreadable_version_is_announced_with_the_gate_note(bridge, monkeypat
     note = server._tmux_host_gate("tmux banana")["note"]
     assert note
     out = run(server.run_on_host("web-1", "uptime", timeout=5, session_tag=TAG))
-    assert note in out
+    warnings = [ln for ln in out.splitlines() if ln.startswith("⚠ ")]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("⚠ web-1 [cccc0001]: ") and note in warnings[0]
+    assert out.index("⚠") < out.index("=== ")
 
 
 def test_dedupe_is_per_tab_so_a_second_tab_is_announced_again(bridge, monkeypatch):
     _probe_says(monkeypatch, "KCTMUX v=tmux_1.8|in=|w=0")
     out = run(server.run_on_host(["web-1", "db-1"], "uptime", timeout=5,
                                  session_tag=TAG))
-    assert out.count(PHRASE) == 2
+    warnings = [ln for ln in out.splitlines() if ln.startswith("⚠ ")]
+    assert len(warnings) == 2
+    assert warnings[0].startswith("⚠ web-1 [cccc0001]: ")
+    assert warnings[1].startswith("⚠ db-1 [cccc0002]: ")
+    assert out.index(warnings[0]) < out.index("=== ")
+    assert out.index(warnings[1]) < out.index("=== ")
 
 
 def test_the_same_verdict_on_the_same_tab_is_only_announced_once(lockdir):

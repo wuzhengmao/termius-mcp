@@ -47,7 +47,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.13"
+__version__ = "0.5.14"
 
 
 def _server_banner() -> str:
@@ -2697,11 +2697,17 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                 _require_claim(live, tag)
                 out = await _exec(p, live, command, timeout, sudo=sudo)
                 _touch_claim(live, tag)
-    # 连接时探测到的版本门控提示不能跟着 r 一起丢掉：放到 out 上带出去，由
-    # _run_on_host_tagged 拼进该 host 自己的输出块。
-    gate_note = _tmux_gate_broadcast(s["id"], r.get("tmux"))
-    if gate_note:
-        out["tmux_gate_note"] = gate_note
+    # 连接时探测到的版本门控结果不能跟着 r 一起丢掉：放到 out 上带出去，由
+    # _run_on_host_tagged 收集进结果头部，避免被长输出挤到最后。询问过就以询问
+    # 结局代替 ⚠ 文本（两者是同一件事的两种送达方式）。
+    info = r.get("tmux")
+    ask = _tmux_ask_result(info)
+    if ask is not None:
+        out["tmux_ask_note"] = ask
+    else:
+        gate_note = _tmux_gate_broadcast(s["id"], info)
+        if gate_note:
+            out["tmux_gate_note"] = gate_note
     return out, s, dash_note
 
 
@@ -2734,9 +2740,14 @@ async def _run_one_temp_host(name: str, command: str, timeout: int,
             else:
                 async with _tab_lock(live):
                     out = await _exec(p, live, command, timeout, sudo=sudo)
-            gate_note = _tmux_gate_broadcast(live["id"], r.get("tmux"))
-            if gate_note:
-                out["tmux_gate_note"] = gate_note
+            info = r.get("tmux")
+            ask = _tmux_ask_result(info)
+            if ask is not None:
+                out["tmux_ask_note"] = ask
+            else:
+                gate_note = _tmux_gate_broadcast(live["id"], info)
+                if gate_note:
+                    out["tmux_gate_note"] = gate_note
         except Exception as e:
             err = e
         finally:
@@ -2819,7 +2830,7 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
 
 async def _run_on_host_temp(names: list[str], command: str, timeout: int, sudo: bool,
                             repeat: int, interval: int, cap: int) -> str:
-    blocks, ok, failed = [], 0, 0
+    blocks, note_lines, ok, failed = [], [], 0, 0
     sudo_dead: dict[str, str] = {}
     for rnd in range(1, repeat + 1):
         if rnd > 1 and interval:
@@ -2845,21 +2856,29 @@ async def _run_on_host_temp(names: list[str], command: str, timeout: int, sudo: 
                 continue
             ok += 1
             body = _cap(out["body"], cap) if out["body"] else "(no output)"
-            gate_note = out.get("tmux_gate_note") or ""
+            ask = out.get("tmux_ask_note")
+            if isinstance(ask, dict):
+                line = (f"{ask.get('prefix') or '⚠'} {name} [{s['id'][:8]}]: "
+                        f"{ask.get('text')}")
+            else:
+                gate_note = out.get("tmux_gate_note") or ""
+                line = f"⚠ {name} [{s['id'][:8]}]: {gate_note}" if gate_note else ""
+            if line and line not in note_lines:
+                note_lines.append(line)
             blocks.append(f"=== {label} [{s['id'][:8]}]" + _rc_bit(out) + f"; {note}\n"
-                          + body + (f"\n{gate_note}" if gate_note else ""))
+                          + body)
     head = f"{len(names)} host(s), {ok} ok, {failed} failed"
     if repeat > 1:
         head += f", {repeat} rounds {interval}s apart"
     head += "; 临时 tab 在每次执行后关闭"
-    return head + "\n" + "\n".join(blocks)
+    return "\n".join([head] + note_lines + blocks)
 
 
 async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo: bool,
                               repeat: int, interval: int, keep: bool, close_after: bool,
                               cap: int, tag: str, goal: str | None = None,
                               stage: str | None = None) -> str:
-    blocks, ok, failed, claimed = [], 0, 0, {}
+    blocks, note_lines, ok, failed, claimed = [], [], 0, 0, {}
     opened_tabs: list[dict] = []
     # A host that refused sudo is not asked again in a later round or a repeated name:
     # the password is already known to be wrong, and three tries lock the account.
@@ -2890,10 +2909,18 @@ async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo
                     blocks.append(f"=== {label} FAILED: {e}")
                     continue
                 ok += 1
-                gate_note = out.get("tmux_gate_note") or ""
+                ask = out.get("tmux_ask_note")
+                if isinstance(ask, dict):
+                    line = (f"{ask.get('prefix') or '⚠'} {name} [{s['id'][:8]}]: "
+                            f"{ask.get('text')}")
+                else:
+                    gate_note = out.get("tmux_gate_note") or ""
+                    line = (f"⚠ {name} [{s['id'][:8]}]: {gate_note}"
+                            if gate_note else "")
+                if line and line not in note_lines:
+                    note_lines.append(line)
                 blocks.append(f"=== {label} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
                               + (_cap(out["body"], cap) if out["body"] else "(no output)")
-                              + (f"\n{gate_note}" if gate_note else "")
                               + (f"\n{dash_note}" if dash_note else ""))
     finally:
         if not keep:
@@ -2919,7 +2946,7 @@ async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo
         head += "; tabs released"
     else:
         head += "; tabs released (they stay open for reuse)"
-    return head + close_note + "\n" + "\n".join(blocks)
+    return "\n".join([head + close_note] + note_lines + blocks)
 
 
 # ---------- file transfer ---------------------------------------------------
@@ -3701,7 +3728,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
     dash_note = ""
     gate_infos: list = []
-    gate_note = ""
+    lead_notes: list[str] = []
     async with _tag_lock(tag):
         async with _target(host, session, timeout, keep, tag=tag, temp=not tag,
                            create_local=True, ready=True, tmux=True,
@@ -3761,14 +3788,21 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                                      f"PowerShell scripts on a local PowerShell tab; this tab is "
                                      f"{_shell_name(shell)}")
             # 脚本已经成功执行，提示才算送到；在这里播报，临时 tab 尚未关闭，去重
-            # 记录不会写在一个随即被 _forget_tab 清掉的 tab 上。
-            gate_note = "\n".join(
-                n for n in (_tmux_gate_broadcast(tid, info)
-                            for tid, info in gate_infos) if n)
+            # 记录不会写在一个随即被 _forget_tab 清掉的 tab 上。提示必须放在结果
+            # 第一行：脚本输出可能很长，末尾的提示等于没送到。询问过就报询问结局，
+            # 没询问才报 ⚠ 版本门控文本。
+            for tid, info in gate_infos:
+                ask = _tmux_ask_result(info)
+                if ask is not None:
+                    lead_notes.append(f"{ask.get('prefix') or '⚠'} {ask['text']}")
+                    continue
+                gate_note = _tmux_gate_broadcast(tid, info)
+                if gate_note:
+                    lead_notes.append(f"⚠ {gate_note}")
     note = _temp_note(s, not tag)
-    return (_fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
-            + (f"\n{dash_note}" if dash_note else "")
-            + (f"\n{gate_note}" if gate_note else ""))
+    return ("".join(f"{ln}\n" for ln in lead_notes)
+            + _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
+            + (f"\n{dash_note}" if dash_note else ""))
 
 
 @mcp.tool(annotations=READ)
@@ -5919,6 +5953,284 @@ def _tmux_gate_broadcast(tab_id: str, info: dict | None) -> str:
     except OSError:
         pass
     return str(gate.get("note") or "").strip()
+
+
+# ---------- tmux version gate: ask in the tab, remember per host -----------------
+# 旧版/未安装 tmux 时在 tab 里问一次：60 秒倒计时，只有按 y 才安装。选择按主机记
+# 24 小时（`.tmuxdecision`），换 tab、换 session_tag、临时连接都不会重复询问。
+# 询问只发生在 POSIX bash/zsh、plain、干净提示符上；其余情形保持原来的文本提示。
+TMUX_GATE_ASK_TTL = 24 * 3600
+# 测试把它改成 1 秒；环境变量给真机留一个不用改代码的出口。必须 >= 1。
+TMUX_GATE_ASK_SECONDS = float(os.environ.get("TERMIUS_TMUX_ASK_SECONDS", "60"))
+
+
+def _tmux_gate_ask_mode() -> str:
+    """auto（默认，按 24h 记忆决定）/ always（跳过记忆立即重问）/ off（永不询问）。
+
+    `always` 就是“用户想立即重问”的开关；不需要默认开启。"""
+    raw = os.environ.get("TERMIUS_TMUX_ASK", "auto").strip().lower()
+    if raw in ("off", "never", "0", "no", "false", "disable", "disabled"):
+        return "off"
+    if raw in ("always", "force"):
+        return "always"
+    return "auto"
+
+
+def _tmux_gate_host_key(scope: dict | None, s: dict) -> str:
+    """一台主机一个键，与 tab / session_tag 无关。地址最稳定；本地 tab 只有 local。"""
+    if scope:
+        address = str(scope.get("address") or "").strip()
+        if address:
+            return address
+        if scope.get("scope") == "local":
+            return "local"
+        label = str(scope.get("label") or "").strip()
+        if label:
+            return label
+    address = str(s.get("address") or "").strip()
+    return address or str(s.get("name") or s["id"][:8])
+
+
+def _tmux_gate_host_label(scope: dict | None, s: dict) -> str:
+    key = _tmux_gate_host_key(scope, s)
+    return "本地" if key == "local" else key
+
+
+def _tmux_ask_path(host_key: str) -> Path:
+    """按主机记录的门控决策；规范化方式与 `.tmuxgate` 一致（只保留 [A-Za-z0-9_-]）。"""
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", str(host_key)) + ".tmuxdecision")
+
+
+def _tmux_ask_read(host_key: str) -> dict | None:
+    try:
+        rec = json.loads(_tmux_ask_path(host_key).read_text())
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _tmux_ask_write(host_key: str, decision: str, result: str,
+                    version: str | None) -> dict:
+    """写入失败只放弃记忆：决策文件不是主流程的前置条件。"""
+    rec = {"host": host_key, "decision": decision, "result": result,
+           "version": version, "at": time.time()}
+    try:
+        LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _write_json(_tmux_ask_path(host_key), rec, ".gtmp")
+    except OSError:
+        pass
+    return rec
+
+
+def _tmux_ask_recent(host_key: str) -> dict | None:
+    rec = _tmux_ask_read(host_key)
+    at = rec.get("at") if isinstance(rec, dict) else None
+    if not isinstance(at, (int, float)):
+        return None
+    age = time.time() - at
+    return rec if 0 <= age < TMUX_GATE_ASK_TTL else None
+
+
+def _tmux_ask_result(info: dict | None) -> dict | None:
+    """`_tmux_enter_mode` 带出的询问结果（若这次确实询问并得到了结局）。"""
+    ask = info.get("ask") if isinstance(info, dict) else None
+    return ask if isinstance(ask, dict) and ask.get("text") else None
+
+
+def _tmux_version_display(version: str | None) -> str:
+    """'tmux 3.5' / '3.5' → '3.5'，避免拼出「tmux tmux 3.5」。"""
+    text = str(version or "").strip()
+    if text.lower().startswith("tmux"):
+        text = text[4:].lstrip(" _").strip()
+    return text
+
+
+def _tmux_ask_status_line(s: dict) -> str:
+    key = _tmux_gate_host_key(_scope_for_session(s), s)
+    rec = _tmux_ask_read(key)
+    if rec is None:
+        return f"  gate-decision: none (host={key})"
+    at = rec.get("at")
+    when = (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at))
+            if isinstance(at, (int, float)) else "?")
+    window = "24h 内不再询问" if _tmux_ask_recent(key) else "已过期，下次会重新询问"
+    return (f"  gate-decision: {when} decision={rec.get('decision') or '?'} "
+            f"result={rec.get('result') or '?'} "
+            f"version={rec.get('version') or '?'} (host={key}; {window})")
+
+
+def _tmux_gate_ask_lines(label: str, gate: dict, seconds: int) -> list[str]:
+    version = str(gate.get("version") or "").strip()
+    detected = f"tmux {_tmux_version_display(version)}" if version else "未安装 tmux"
+    return [
+        f"[termius-mcp] 主机 {label}：检测到 {detected}；承载要求 tmux >= "
+        f"{TMUX_HOST_MIN_VERSION_TEXT}。",
+        "[termius-mcp] 按 y（可带回车）立即升级/安装 tmux；输入其他内容或直接回车"
+        "视为取消。",
+        f"[termius-mcp] {seconds} 秒内没有确认将自动取消；本次选择会记住 24 小时"
+        "（TERMIUS_TMUX_ASK=always 可立即重问）。",
+    ]
+
+
+def _tmux_gate_ask_cmd(label: str, gate: dict, seconds: int, nonce: str) -> str:
+    """一条可整行键入的 POSIX 命令：说明 + 原地刷新的倒计时 + y 判定。
+
+    结尾的 `KCTMUXASK-<nonce>=...` 是完成标记；`_run_locked` 只认它，不靠提示符
+    判断交互是否结束。整段放在 `( ... )` 子 shell 里，变量不会污染用户的 shell。
+    """
+    lines = _tmux_gate_ask_lines(label, gate, seconds)
+    shown = " ".join(shlex.quote(x) for x in lines)
+    bar = ("printf '\\r[termius-mcp] 按 y 确认升级 tmux，%s 秒后自动取消 "
+           "\\033[K' \"$i\"")
+    confirm = (f"printf '\\n已确认，正在安装 tmux。\\n'; "
+               f"printf 'KCTMUXASK-{nonce}=yes\\n'")
+    cancel = (f"printf '\\n已取消，继续使用 plain 模式。\\n'; "
+              f"printf 'KCTMUXASK-{nonce}=no\\n'")
+    timeout = (f"printf '\\n已取消，继续使用 plain 模式。\\n'; "
+               f"printf 'KCTMUXASK-{nonce}=timeout\\n'")
+    return (
+        f"printf '%s\\n' {shown}; "
+        f"( i={seconds}; a=; r=; while [ \"$i\" -gt 0 ] && [ -z \"$r\" ]; do "
+        f"{bar}; if read -t 1 a; then "
+        "case \"$a\" in y|Y) r=yes;; *) r=no;; esac; fi; "
+        "a=; i=$((i-1)); done; "
+        f"if [ \"$r\" = yes ]; then {confirm}; "
+        f"elif [ \"$r\" = no ]; then {cancel}; "
+        f"else {timeout}; fi )"
+    )
+
+
+def _tmux_gate_reason(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())
+    return (text[:160] + "…") if len(text) > 160 else (text or "未知原因")
+
+
+async def _tmux_gate_tab_line(p: Page, s: dict, text: str) -> None:
+    """把一句失败原因打到 tab 里。安装失败后屏幕可能不干净，尽力而为。"""
+    with contextlib.suppress(Exception):
+        await _tmux_plain_run(p, s, {"kind": "posix"},
+                              "printf '%s\\n' " + shlex.quote(text),
+                              TMUX_SHELL_TIMEOUT)
+
+
+async def _tmux_focus_tab(p: Page, s: dict) -> str:
+    """把 Termius 界面强行切到本次询问所在的 tab；失败时返回一句可播报的说明。
+
+    用户可能正停在另一台主机的 tab 或别的 pane 上，询问打进他看不见的地方等于没问。
+    所以只在询问开始时抢一次焦点，之后用户再切走就不管了。
+    切不过去不是询问的前置条件：返回说明、照常询问，绝不因此让调用失败。
+    跨多个 Termius 主窗口切不了（Page 只驱动其中一个 renderer），桥接层会如实报错。"""
+    try:
+        res = await p.call("activateTab", s["id"])
+    except Exception as e:
+        return f"未能把界面切到该 tab：{_tmux_gate_reason(e)}"
+    if isinstance(res, dict) and isinstance(res.get("changed"), bool):
+        return ""                       # True=已切过去；False=本来就在前台
+    return "未能把界面切到该 tab：Termius 没有确认切换结果"
+
+
+async def _tmux_gate_ask(p: Page, s: dict, shell: dict, info: dict | None,
+                         gate: dict, scope: dict | None) -> dict | None:
+    """在 tab 里询问一次要不要升级/安装 tmux。
+
+    返回 None 表示“没有询问”（条件不满足或交互失败），调用方走原有文本提示。
+    返回 dict：decision=yes 表示用户确认（安装由调用方执行）；decision=no 表示
+    用户取消/超时，本函数已经写好 24h 决策记录。"""
+    if _tmux_gate_ask_mode() == "off" or gate.get("kind") not in ("old", "missing"):
+        return None
+    if shell.get("kind") != "posix" or shell.get("family") not in ("bash", "zsh"):
+        return None
+    if (info or {}).get("inside"):
+        return None
+    # 已有 tmux 承载（哪怕是别的身份的记录）就绝不在它上面询问。
+    if _read_tmux_any(s["id"]) is not None or _read_tmux(s["id"], None) is not None:
+        return None
+    key = _tmux_gate_host_key(scope, s)
+    if _tmux_gate_ask_mode() != "always" and _tmux_ask_recent(key) is not None:
+        return None
+    try:
+        data = await p.call("read", s["id"])
+    except Exception:
+        return None
+    if not _at_prompt(data) or _tmux_status_line(data):
+        return None
+    # 询问只发一次，因此切 tab 也只抢一次；用户中途切走是他自己的选择。
+    focus_note = await _tmux_focus_tab(p, s)
+    seconds = int(max(1, round(TMUX_GATE_ASK_SECONDS)))
+    nonce = uuid.uuid4().hex[:8]
+    cmd = _tmux_gate_ask_cmd(_tmux_gate_host_label(scope, s), gate, seconds, nonce)
+    status, last, _ = "timeout", [], ""
+    try:
+        status, last, _ = await _run_locked(
+            p, s, cmd, seconds + 30,
+            rc_re=re.compile(r"^KCTMUXASK-" + nonce + r"=(yes|no|timeout)$"))
+    except Exception:
+        return None
+    finally:
+        # 用户可能按了半个键：清掉输入行，别让它拼到下一条命令前面。
+        with contextlib.suppress(Exception):
+            await p.call("input", s["id"], "\x15")
+    if status != "done":
+        # 脚本没有正常收尾（极少数：屏幕被外部打断）。中断它，按“没问过”处理。
+        with contextlib.suppress(Exception):
+            await p.call("input", s["id"], "\x03")
+        return None
+    answer = ""
+    for ln in reversed(_clean(last or [])):
+        m = re.match(r"^KCTMUXASK-" + nonce + r"=(yes|no|timeout)$", ln.strip())
+        if m:
+            answer = m.group(1)
+            break
+    if answer == "yes":
+        return {"decision": "yes", "result": "confirmed", "focus_note": focus_note}
+    _tmux_ask_write(key, "no", "cancelled", gate.get("version"))
+    text = "已询问，用户选择暂不升级，24 小时内不再询问"
+    if focus_note:
+        text = f"{text}；{focus_note}"
+    return {"decision": "no", "result": "cancelled",
+            "version": gate.get("version"), "prefix": "⚠",
+            "text": text}
+
+
+async def _tmux_gate_install(p: Page, s: dict, shell: dict, gate: dict,
+                             scope: dict | None, tag: str | None,
+                             temp: bool) -> tuple[dict | None, dict]:
+    """用户确认后执行安装/升级并重新探测。返回 (新 probe info, ask 结局)。
+
+    失败时新 info 为 None，ask 结局带失败文案；无论成功失败都不抛异常。"""
+    key = _tmux_gate_host_key(scope, s)
+    result = "installed" if gate.get("kind") == "missing" else "upgraded"
+    try:
+        version = await _install_tmux_apply(p, s, shell, tag, temp, None, None, 300)
+    except Exception as e:
+        reason = _tmux_gate_reason(e)
+        text = f"升级失败：{reason}；本次按 plain 模式继续"
+        await _tmux_gate_tab_line(p, s, text)
+        _tmux_ask_write(key, "yes", "failed", gate.get("version"))
+        return None, {"decision": "yes", "result": "failed",
+                      "version": gate.get("version"), "prefix": "⚠", "text": text}
+    probe_shell = shell
+    if await _tmux_needs_wsl(p, s, shell.get("kind") or "posix"):
+        # Git Bash + WSL：安装落在 WSL 里，重新探测也必须经 wsl.exe。
+        probe_shell = dict(shell, tmux_wsl=True)
+    probe = await _tmux_plain_run(p, s, probe_shell, _tmux_probe_script(),
+                                  TMUX_PROBE_TIMEOUT)
+    info = _tmux_parse_probe(probe["body"])
+    gate2 = _tmux_host_gate(info.get("version") if info else None)
+    if not gate2["ok"]:
+        reason = f"安装后重新探测仍为 {gate2.get('version') or '不可用'}"
+        text = f"升级失败：{reason}；本次按 plain 模式继续"
+        await _tmux_gate_tab_line(p, s, text)
+        _tmux_ask_write(key, "yes", "failed",
+                        gate2.get("version") or gate.get("version"))
+        return None, {"decision": "yes", "result": "failed",
+                      "version": gate.get("version"), "prefix": "⚠", "text": text}
+    _tmux_ask_write(key, "yes", result, version)
+    shown = _tmux_version_display(version)
+    text = (f"已升级到 tmux {shown}，已进入 tmux 模式" if result == "upgraded"
+            else f"已安装 tmux {shown}，已进入 tmux 模式")
+    return info, {"decision": "yes", "result": result, "version": version,
+                  "prefix": "✓", "text": text}
 
 
 # 会话级字段跟着 tab 走；其余字段属于某个客户端身份，存在 `work` 分节里。多个客户端
@@ -8690,14 +9002,13 @@ def _scope_for_session(s: dict) -> dict:
 
 async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
                            temp: bool, scope: dict | None = None,
-                           allow_join: bool = True) -> dict:
-    """探测 tmux → 建/复用会话 → attach。失败时不静默：返回 error 供上层说明。
+                           allow_join: bool = True, ask: bool = True) -> dict:
+    """探测 tmux；旧版/缺失时在 tab 里询问一次（`ask=True`），确认后复用
+    install_tmux 的安装流程，随后照常建/复用会话并 attach。
 
-    attach 成功、带外通道可用、且不是临时 tab 时，tab 在这里成为共享 tab：改名为
-    tmux / tmux <地址> 并写 .shared。改名之前会再看一眼同名共享 tab 是否已被另一个
-    agent 抢先建成；有就加入它并关掉自己刚建的这个（`allow_join=False` 时跳过这一步，
-    那是 new_tab=true 的显式例外）。改名失败只放弃共享（没有共享标题就无法被别的
-    身份按标题发现），不影响已经成功的 attach。临时 tab 永远不共享。"""
+    询问被取消、安装失败或无法询问时返回 plain 降级结果（带 `gate` 供上层播报），
+    绝不中断调用方的主任务。`ask=False` 给共享 tab 的恢复路径：那是 attach 既有
+    会话，不在这里改主机上的 tmux。"""
     shell = await _ensure_shell(p, s)
     out = await _tmux_plain_run(p, s, shell, _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
     info = _tmux_parse_probe(out["body"])
@@ -8706,12 +9017,42 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
                            + (f"（status={out['status']}）" if out["status"] != "done"
                               else ""))
     gate = _tmux_host_gate(info.get("version"))
+    ask_note: dict | None = None
     if not gate["ok"]:
-        # 未安装 / 版本过低 / 无法识别都在这里回退 plain。低于 3.0 与缺失的提示
-        # 必须分开（见 _tmux_host_gate），绝不能让旧版本静默进入 tmux 模式。
-        # `gate` 原样带出去：run_on_host / run_script 要靠它判断是否值得播报升级提示。
-        return {"version": gate["version"], "state": None, "note": gate["note"],
-                "gate": gate}
+        # 未安装 / 版本过低 / 无法识别。`unknown` 问也没用，_tmux_gate_ask 会跳过。
+        # 无法询问时原样回退到 0.5.13/0.5.14 的文本提示路径。
+        decision = (await _tmux_gate_ask(p, s, shell, info, gate, scope)
+                    if ask else None)
+        if decision is None:
+            return {"version": gate["version"], "state": None, "note": gate["note"],
+                    "gate": gate}
+        if decision.get("decision") != "yes":
+            return {"version": gate["version"], "state": None, "note": gate["note"],
+                    "gate": gate, "ask": decision}
+        info, ask_note = await _tmux_gate_install(p, s, shell, gate, scope, tag, temp)
+        # 安装阶段会替换掉询问结局的文案；切 tab 失败的说明要跟着一起送达。
+        focus_note = str(decision.get("focus_note") or "")
+        if focus_note and ask_note.get("text"):
+            ask_note["text"] = f"{ask_note['text']}；{focus_note}"
+        if info is None:
+            return {"version": gate["version"], "state": None, "note": gate["note"],
+                    "gate": gate, "ask": ask_note}
+    result = await _tmux_enter_loaded(p, s, shell, info, tag, temp, scope, allow_join)
+    if ask_note is not None:
+        result["ask"] = ask_note
+    return result
+
+
+async def _tmux_enter_loaded(p: Page, s: dict, shell: dict, info: dict,
+                             tag: str | None, temp: bool,
+                             scope: dict | None, allow_join: bool) -> dict:
+    """门控通过（或刚安装完成）后的承载：建/复用会话并 attach。
+
+    attach 成功、带外通道可用、且不是临时 tab 时，tab 在这里成为共享 tab：改名为
+    tmux / tmux <地址> 并写 .shared。改名之前会再看一眼同名共享 tab 是否已被另一个
+    agent 抢先建成；有就加入它并关掉自己刚建的这个（`allow_join=False` 时跳过这一步，
+    那是 new_tab=true 的显式例外）。改名失败只放弃共享（没有共享标题就无法被别的
+    身份按标题发现），不影响已经成功的 attach。临时 tab 永远不共享。"""
     # 主机是不是 WSL 得从执行端再确认一次：Windows 上 shell 本身就是 WSL bash 的
     # local tab 会让探测报"原生 Linux"，而本进程的 PATH 里没有 tmux。
     host_wsl = _tmux_host_wsl(s, shell, info)
@@ -8896,7 +9237,8 @@ async def _shared_orphan_recover(p: Page, s: dict, tag: str,
         # 干净提示符：tab 已经 detach。_tmux_enter_mode 会重新 attach，并按 C2
         # 补写共享标题和 .shared。这个 tab 是外层已经选定的候选，不能再触发一次
         # “改名前的二次判定”，否则会绕回候选选择、形成递归。
-        await _tmux_enter_mode(p, s, tag, False, scope=scope, allow_join=False)
+        await _tmux_enter_mode(p, s, tag, False, scope=scope, allow_join=False,
+                               ask=False)
     except Exception:
         return False
     return _read_shared(s["id"]) is not None
@@ -9193,8 +9535,10 @@ def _tmux_note(info: dict | None) -> str:
     """connect_host / open_local_tab 返回给 agent 的一句话。"""
     if not info or not info.get("enabled"):
         return ""                      # TERMIUS_TMUX=off 属于配置细节，不反复播报
+    ask = _tmux_ask_result(info)
+    ask_text = (" " + ask["text"]) if ask is not None else ""
     if info.get("error"):
-        return (" tmux: " + info["error"] + " 本次按 plain 模式继续。")
+        return (" tmux: " + info["error"] + " 本次按 plain 模式继续。" + ask_text)
     if info.get("state"):
         st = info["state"]
         oob = st.get("oob") if isinstance(st.get("oob"), dict) else {}
@@ -9223,7 +9567,11 @@ def _tmux_note(info: dict | None) -> str:
                 + where
                 + f"任务在 {name} 工作窗口的 pane 里并行执行（每窗 1 个 dashboard + 3 个任务 pane），"
                 "带外不可用时优先借用主工作窗的 dashboard 作控制 pane，"
-                "借不到才另建独立控制窗。" + extra + (f" {gc}" if gc else ""))
+                "借不到才另建独立控制窗。" + extra + (f" {gc}" if gc else "")
+                + ask_text)
+    if ask_text:
+        # 询问过但这次没有承载（取消/安装失败）：这条结局比版本门控原文更重要。
+        return ask_text
     note = (info.get("note") or "").strip()
     if note:
         return " " + note
@@ -11657,8 +12005,9 @@ async def tmux_status(session: str | None = None,
             data = await p.call("read", s["id"])
             if _tmux_status_line(data):
                 return (f"[{s['name']}] tab 在一个不由本服务器管理的 tmux client 里；"
-                        "没有可报告的 pane 池。")
-            return f"[{s['name']}] plain 模式：该 tab 没有 tmux 承载。"
+                        "没有可报告的 pane 池。\n" + _tmux_ask_status_line(s))
+            return (f"[{s['name']}] plain 模式：该 tab 没有 tmux 承载。\n"
+                    + _tmux_ask_status_line(s))
         try:
             tm = await _tmux_ensure_attached(p, s, tm)
             windows, panes = await _tmux_live(p, s, tm)
@@ -11678,7 +12027,8 @@ async def tmux_status(session: str | None = None,
                 active_pane = _tmux_active_pane(data)
                 on_control = _tmux_on_control(data, tm)
         except Exception as e:
-            return f"[{s['name']}] tmux 状态无法读取：{e}"
+            return (f"[{s['name']}] tmux 状态无法读取：{e}\n"
+                    + _tmux_ask_status_line(s))
     cwin = tm.get("control_window")
     owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
     ctl_mode = _tmux_control_mode(tm, windows, panes)
@@ -11715,6 +12065,7 @@ async def tmux_status(session: str | None = None,
         if x.get("task"):
             bits.append(f"task={x['task']}")
         lines.append(" ".join(bits))
+    lines.append(_tmux_ask_status_line(s))
     return "\n".join(lines)
 
 
@@ -12536,10 +12887,13 @@ async def _tmux_needs_wsl(p: Page, s: dict, skind: str) -> bool:
     return first.startswith(("MINGW", "MSYS", "CYGWIN"))
 
 
-async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
-                            temp: bool, package_path: str | None,
-                            package_url: str | None, timeout: int) -> str:
-    """真正的安装步骤。失败必须把原因说清楚，不能假装成功。"""
+async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
+                              temp: bool, package_path: str | None,
+                              package_url: str | None, timeout: int) -> str:
+    """真正的安装/升级步骤，返回重新探测到的新版本号；失败抛异常（消息即原因）。
+
+    与 `_install_tmux_now` 分开：门控询问确认后要在同一个 tab 里先安装、再回到
+    `_tmux_enter_mode` 继续承载，不能再触发一次 `_tmux_after_connect`。"""
     skind = shell.get("kind") or "posix"
     in_wsl = await _tmux_needs_wsl(p, s, skind)
     if in_wsl:
@@ -12608,16 +12962,24 @@ async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
         if not info or not info["version"]:
             raise RuntimeError("安装命令返回成功，但重新探测仍然找不到 tmux；"
                                "没有把它当成已安装，也没有进入 tmux 模式。")
-        ver = info["version"]
-        if temp:
-            return f"[{s['name']}] tmux {ver} 安装完成；临时 tab 随后关闭。"
-        attach = await _tmux_after_connect(p, s, tag, temp=temp)
-        note = _tmux_note(attach)
-        return f"[{s['name']}] tmux {ver} 安装完成，重新探测成功。{note}"
+        return info["version"]
     finally:
         for path in cleanup:
             with contextlib.suppress(Exception):
                 await _exec(p, s, f"rm -f {shlex.quote(path)}", 20, tag=tag)
+
+
+async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
+                            temp: bool, package_path: str | None,
+                            package_url: str | None, timeout: int) -> str:
+    """install_tmux 工具的结果文案：安装后接着承载，并说明承载结果。"""
+    ver = await _install_tmux_apply(p, s, shell, tag, temp, package_path,
+                                    package_url, timeout)
+    if temp:
+        return f"[{s['name']}] tmux {ver} 安装完成；临时 tab 随后关闭。"
+    attach = await _tmux_after_connect(p, s, tag, temp=temp)
+    note = _tmux_note(attach)
+    return f"[{s['name']}] tmux {ver} 安装完成，重新探测成功。{note}"
 
 
 async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str | None,
@@ -12665,9 +13027,7 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
     info = _tmux_parse_probe(probe["body"])
     if not info or not info["version"]:
         raise RuntimeError(f"{where} 安装命令返回成功，但重新探测仍找不到 tmux。")
-    attach = await _tmux_after_connect(p, s, None, temp=False)
-    return (f"[{s['name']}] {where} 里 tmux {info['version']} 安装完成。"
-            + _tmux_note(attach))
+    return info["version"]
 
 
 if __name__ == "__main__":
