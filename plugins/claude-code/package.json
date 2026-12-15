@@ -13,6 +13,9 @@
     "lib",
     "scripts",
     "runtime",
+    "!**/__pycache__",
+    "!**/*.pyc",
+    "!**/*.pyo",
     "LICENSE",
     "README.md"
   ],

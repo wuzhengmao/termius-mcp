@@ -14,6 +14,9 @@
   "files": [
     "lib",
     "runtime",
+    "!**/__pycache__",
+    "!**/*.pyc",
+    "!**/*.pyo",
     "scripts",
     "SKILL.md",
     "POLICY.md",

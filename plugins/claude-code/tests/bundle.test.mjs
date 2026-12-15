@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +23,60 @@ function sha256(path) {
 function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'))
 }
+
+/**
+ * 让 npm 算出真实的打包清单。--ignore-scripts 保证不跑 prepack：
+ * 同步脚本若顺手清掉缓存，会把「files 没排除干净」的问题掩盖掉。
+ * @returns {string[]}
+ */
+function packFileList() {
+  const args = ['pack', '--dry-run', '--json', '--ignore-scripts']
+  const npmCli = process.env.npm_execpath
+  const result = npmCli
+    ? spawnSync(process.execPath, [npmCli, ...args], { cwd: PACKAGE_ROOT, encoding: 'utf8' })
+    : spawnSync('npm', args, {
+        cwd: PACKAGE_ROOT,
+        encoding: 'utf8',
+        shell: process.platform === 'win32',
+      })
+  assert.equal(result.status, 0, `npm pack --dry-run 失败：${result.stderr}`)
+  const start = result.stdout.indexOf('[')
+  const end = result.stdout.lastIndexOf(']')
+  assert.ok(start !== -1 && end > start, `npm pack --dry-run 没有输出 JSON：${result.stdout}`)
+  return JSON.parse(result.stdout.slice(start, end + 1))[0].files.map(file => file.path)
+}
+
+/** @param {string} file */
+function isPythonCache(file) {
+  return /(^|\/)__pycache__(\/|$)|\.py[co]$/.test(file)
+}
+
+// npm 不读 .gitignore，本地跑过 Python 测试后 runtime/__pycache__ 里会躺着 .pyc，
+// 而 files 里的 "runtime" 是整目录收录。每次测试都放探针，才能保证排除规则
+// 不是碰巧在干净目录上通过。
+test('npm pack 产物不含 Python 字节码缓存', () => {
+  const pycache = join(PACKAGE_ROOT, 'runtime', '__pycache__')
+  const probes = [
+    join(pycache, 'pack-probe.cpython-314.pyc'),
+    join(pycache, 'pack-probe.txt'),
+    join(PACKAGE_ROOT, 'runtime', 'pack-probe.pyc'),
+  ]
+  mkdirSync(pycache, { recursive: true })
+  for (const probe of probes) writeFileSync(probe, 'probe')
+  try {
+    const files = packFileList()
+    const leaked = files.filter(isPythonCache)
+    assert.deepEqual(leaked, [], `npm pack 会把 Python 缓存打进产物：\n${leaked.join('\n')}`)
+    assert.ok(files.includes('runtime/server.py'), '打包清单里没有 runtime/server.py，pack 可能没跑起来')
+  } finally {
+    for (const probe of probes) rmSync(probe, { force: true })
+    try {
+      rmdirSync(pycache)
+    } catch {
+      // 目录里还有真的 .pyc，留给下一次 Python 运行复用
+    }
+  }
+})
 
 test('runtime 副本与仓库根文件逐字节一致', () => {
   const files = ['server.py', 'bridge.js']
