@@ -108,7 +108,7 @@
 | `progress(title, steps?, note?, session?, session_tag?, focus=true)` | 面板 | 更新本客户端工作窗口第 1 格的 dashboard：一句话标题、`steps=[{text, status: done\|doing\|todo, note}]`、以及一条可选的最近信息。服务端渲染步骤序号 + ✅/▶/⬜ + 备注 + 更新时间，按中文显示宽度换行，并原子写入状态文件；**不往任何 pane 里键入**，跑着的任务不受影响。更新后可能把 client 焦点切到 dashboard，但仅当每个 attached client 都停在带 `@agent_owner` 的 pane 上、且最近约 3 秒内没有键盘输入；否则只刷新文件、不动焦点。`session_tag` 必传。plain 模式 / `TERMIUS_TMUX=off` 返回 no-op。不传 `session=` 时**不跟随 active tab**：只用本 tag 唯一的 tab，或多个 tab 里唯一一个记录了 dashboard 的；其余情况会按「名称 (id 前 8 位)：有无 dashboard」列出候选并要求传 `session=`。用户自己开的 tab 永远不是目标 |
 | `stop_dashboards(session_tag?)` | **执行** | 一次停掉该身份所有主机上的 dashboard 刷新循环，并把每个 dashboard pane 交还给 shell。运行中的循环通过状态文件里的 `@@STOP@@` 标记停止：打印最后一帧"已停止"面板、写入 `@agent_dash_paused=1` 后退出；状态文件写不了（带外通道不可用）时改用定向 C-c。前台跑着用户程序的 pane 绝不被中断。每台主机各占一行结果（已停止 / 本来已停 / 无需停止 / plain 模式 / 标签已关 / 失败），单台失败不影响其余。普通 `progress` 永远不会顺手停止任何东西；停止后下一次 `progress` 会重新接管。`session_tag` 必传 |
 | `tmux_reclaim(session?, close_session=false, session_tag?)` | **执行** | 立即销毁空闲任务 pane（busy、copy-mode、dashboard、用户手开的 pane 一律不碰）。`close_session=true` 时，若没有任务在跑且没有外来 pane，连会话一起关 |
-| `install_tmux(host? \| session? \| session_tag?, package_path?, package_url?, timeout=300)` | **执行** | **先征得用户同意**再安装 tmux。默认用非交互的 awslabs 脚本（`bash <(curl -s .../tmux-install.sh)`），需要 sudo；有保存的 Termius 密码就由它输入，失败会说明原因而不是假装成功。离线可传 `package_path`（本机 .deb/.rpm/.tar.gz）或 `package_url`（在主机上下载）。Windows 只装进 WSL，不装原生。装完重新探测并直接进入 tmux 模式，不需要重连 |
+| `install_tmux(host? \| session? \| session_tag?, package_path?, package_url?, timeout=300)` | **执行** | **先征得用户同意**再安装 tmux。默认是分层安装器（以 root 运行）：先用发行版包管理器；装不到 tmux >= 3.0 就从源码编译 tmux 3.3a，发行版没有对应开发头文件时连 libevent 2.1.12-stable 和 ncurses 6.4 一起编。每层之后都重新探测 `tmux -V`，只有探测到 `>= 3.0` 才算成功——安装器退出码为 0 但版本仍是 2.9 的，会作为失败报出「卡在哪一层」和下一步。有保存的 Termius 密码就由它输入，失败会说明原因而不是假装成功。离线可传 `package_path`（本机 .deb/.rpm/.tar.gz）或 `package_url`（在主机上下载），此时跳过分层安装器，装完同样按 `>= 3.0` 验收。Windows 只装进 WSL，不装原生。装完重新探测并直接进入 tmux 模式，不需要重连 |
 
 `session` 接受 id 前缀、标签名（主机名；本地标签则是 `Local Terminal`）、地址，或 `list_hosts`
 里的 `#<local_id>`，都不区分大小写。命中多个会连候选一起拒绝。恰好只有一个打开标签时可以省略；
@@ -153,8 +153,9 @@ tmux。Windows 上探测的是 **WSL 里的 tmux**（`wsl.exe -e sh -c ...`）�
   也可用 `tmux_reclaim` 立即清理。busy、copy-mode、用户手工 split、以及属于另一个客户端的
   pane 永不销毁。
 - **没有 tmux**：照常 plain 模式，行为完全不变，返回里会说明缺失。`install_tmux` 只在用户
-  同意后安装：默认 awslabs 脚本，支持离线包，Windows 装进 WSL；装完重新探测并直接继续 tmux
-  模式，不需要重连。`TERMIUS_TMUX=off` 关闭自动探测与承载。
+  同意后安装：分层安装器（包管理器 → 源码编译 tmux 3.3a，必要时连 libevent/ncurses 一起编），
+  支持离线包，Windows 装进 WSL；只有重新探测到 `>= 3.0` 才算装成，否则报出卡在哪一层。
+  装完直接继续 tmux 模式，不需要重连。`TERMIUS_TMUX=off` 关闭自动探测与承载。
 - **tmux 版本过低或无法识别**：承载要求 tmux >= 3.0，按数字比较（`3.0a`、`3.1b`、
   `next-3.6` 都算；`1.8` 不算）。低于 3.0、版本字符串无法识别、或命令存在但 `tmux -V`
   没有输出时都留在 plain 模式；提示会如实给出检测到的版本、`3.0` 最低要求和升级指引，

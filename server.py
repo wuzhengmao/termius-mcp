@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import gzip
 import hashlib
 import json
 import math
@@ -47,7 +48,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.14"
+__version__ = "0.5.15"
 
 
 def _server_banner() -> str:
@@ -5397,11 +5398,43 @@ TMUX_DASHBOARD_QUIET = float(os.environ.get("TERMIUS_TMUX_DASH_QUIET", "3"))
 TMUX_HISTORY_LIMIT = 50000
 TMUX_PROBE_TIMEOUT = 12
 # 承载最低版本门控：低于 3.0 的 tmux 不进入 tmux 模式，按 plain 回退。
-# install_tmux 的默认 awslabs 脚本另有一条更高的要求（>= 3.3）；两者用途不同，
-# 不要因为这里改了就把安装脚本的门槛一起改掉。
+# install_tmux 的默认安装器也以这个值为唯一验收标准；源码编译的 tmux 版本另见
+# TMUX_SRC_VERSION（只影响「编译哪一个版本」，不改变门控）。
 TMUX_HOST_MIN_VERSION = (3, 0)
 TMUX_HOST_MIN_VERSION_TEXT = "3.0"
-TMUX_INSTALL_SCRIPT_MIN_VERSION_TEXT = "3.3"
+# 源码编译安装 tmux 的固定版本与下载地址：升级时只改这一段，不要散进命令字符串。
+# tmux 3.3a 的发布包自带 configure，不需要 autoconf/bison（它们在依赖里只为兼容
+# 其他发行版，缺了也能编译）。
+TMUX_SRC_VERSION = "3.3a"
+TMUX_SRC_URL = ("https://github.com/tmux/tmux/releases/download/"
+                + TMUX_SRC_VERSION + "/tmux-" + TMUX_SRC_VERSION + ".tar.gz")
+# libevent 是 tmux 的硬依赖。发行版没有开发包（或版本过老、configure 不认）时
+# 自己编译；2.1.12-stable 同时满足 tmux 3.x 各版本的下限。
+LIBEVENT_SRC_VERSION = "2.1.12-stable"
+LIBEVENT_SRC_URL = ("https://github.com/libevent/libevent/releases/download/"
+                    "release-" + LIBEVENT_SRC_VERSION + "/libevent-"
+                    + LIBEVENT_SRC_VERSION + ".tar.gz")
+TMUX_LIBEVENT_MIN_TEXT = "2.0.10"
+# ncurses 同理：没有 curses.h / -lncurses 时自己编译（关掉 widec，产出 tmux 认的
+# libncurses.so；--with-termlib 顺带产出 libtinfo）。
+NCURSES_SRC_VERSION = "6.4"
+NCURSES_SRC_URL = ("https://ftp.gnu.org/gnu/ncurses/ncurses-"
+                   + NCURSES_SRC_VERSION + ".tar.gz")
+TMUX_SRC_PREFIX = "/usr/local"
+TMUX_SRC_BUILD_DIR = "/tmp/kc-tmux-build"
+# 三个源码包的官方 SHA256。源码编译会把内容直接跑成 root 权限的构建脚本，必须
+# 校验；镜像 / 预置目录里的文件同样按它核对。
+LIBEVENT_SRC_SHA256 = "92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb"
+TMUX_SRC_SHA256 = "e4fd347843bd0772c4f48d6dde625b0b109b7a380ff15db21e97c11a4dcdf93f"
+NCURSES_SRC_SHA256 = "6931283d9ac87c5073f30b6290c4c75f21632bb4fc3603ac8100812bed248159"
+# 直连 GitHub 资产在部分网络（含本机实测的 Kylin 主机）会被截断；只在直连失败后
+# 才用镜像前缀 + 完整 URL 重试一次，并且同样做 SHA256 校验。KC_TMUX_MIRROR 可覆盖，
+# 设为空串即禁用。内网/离线环境也可以把三个 tar.gz 预置到 KC_TMUX_SRC_DIR 指向的
+# 目录（文件名固定为 tmux.tar.gz / libevent.tar.gz / ncurses.tar.gz）。
+TMUX_SRC_MIRROR = "https://ghproxy.net/"
+# 源码编译比包管理器安装慢得多：整条安装脚本给足时间，单次下载/包管理器操作
+# 在脚本内部各自带 timeout，避免一个挂死的 dnf/curl 占住 tab。
+TMUX_SRC_BUILD_TIMEOUT = 900
 TMUX_SHELL_TIMEOUT = 8
 TMUX_SWITCH_WAIT = 2.5
 TMUX_ATTACH_WAIT = 12.0
@@ -6077,22 +6110,28 @@ def _tmux_gate_ask_cmd(label: str, gate: dict, seconds: int, nonce: str) -> str:
 
     结尾的 `KCTMUXASK-<nonce>=...` 是完成标记；`_run_locked` 只认它，不靠提示符
     判断交互是否结束。整段放在 `( ... )` 子 shell 里，变量不会污染用户的 shell。
-    """
+
+    倒计时行必须在给结论之前清掉：用户按 y 的回显会拼在那一行末尾，确认后若直接
+    换行打印，屏幕上会留下「... 52 秒后自动取消 y」。`read` 正常返回说明用户按了
+    回车、光标已经落到下一行，先上移一行再清；超时（只读到半个键）时光标还在
+    倒计时行上，只清当前行。"""
     lines = _tmux_gate_ask_lines(label, gate, seconds)
     shown = " ".join(shlex.quote(x) for x in lines)
     bar = ("printf '\\r[termius-mcp] 按 y 确认升级 tmux，%s 秒后自动取消 "
            "\\033[K' \"$i\"")
-    confirm = (f"printf '\\n已确认，正在安装 tmux。\\n'; "
+    clear_bar = ("if [ \"$f\" = 1 ]; then printf '\\r\\033[K\\033[1A\\r\\033[K'; "
+                 "else printf '\\r\\033[K'; fi")
+    confirm = (f"{clear_bar}; printf '已确认，正在安装 tmux。\\n'; "
                f"printf 'KCTMUXASK-{nonce}=yes\\n'")
-    cancel = (f"printf '\\n已取消，继续使用 plain 模式。\\n'; "
+    cancel = (f"{clear_bar}; printf '已取消，继续使用 plain 模式。\\n'; "
               f"printf 'KCTMUXASK-{nonce}=no\\n'")
-    timeout = (f"printf '\\n已取消，继续使用 plain 模式。\\n'; "
+    timeout = (f"{clear_bar}; printf '已取消，继续使用 plain 模式。\\n'; "
                f"printf 'KCTMUXASK-{nonce}=timeout\\n'")
     return (
         f"printf '%s\\n' {shown}; "
-        f"( i={seconds}; a=; r=; while [ \"$i\" -gt 0 ] && [ -z \"$r\" ]; do "
-        f"{bar}; if read -t 1 a; then "
-        "case \"$a\" in y|Y) r=yes;; *) r=no;; esac; fi; "
+        f"( i={seconds}; a=; r=; f=0; while [ \"$i\" -gt 0 ] && [ -z \"$r\" ]; do "
+        f"{bar}; if read -t 1 a; then f=1; else f=0; fi; "
+        "case \"$a\" in y|Y) r=yes;; *) [ \"$f\" = 1 ] && r=no;; esac; "
         "a=; i=$((i-1)); done; "
         f"if [ \"$r\" = yes ]; then {confirm}; "
         f"elif [ \"$r\" = no ]; then {cancel}; "
@@ -6548,8 +6587,8 @@ def _tmux_host_gate(version: str | None) -> dict:
                 "note": (f"检测到 {shown}，低于承载最低版本 "
                          f"{TMUX_HOST_MIN_VERSION_TEXT}；不进入 tmux 模式，按 plain "
                          f"模式回退。请升级到 tmux >= {TMUX_HOST_MIN_VERSION_TEXT}"
-                         f"（install_tmux 的默认脚本要求 "
-                         f"{TMUX_INSTALL_SCRIPT_MIN_VERSION_TEXT}+）；升级后即可使用。")}
+                         f"（install_tmux 可自动从源码编译 tmux {TMUX_SRC_VERSION}）；"
+                         "升级后即可使用。")}
     return {"ok": True, "kind": "ok", "version": text, "parsed": parsed, "note": ""}
 
 
@@ -12772,14 +12811,19 @@ async def install_tmux(host: str | None = None, session: str | None = None,
     """Install tmux on a host or a local tab -- ONLY when the human has agreed first.
     This tool never installs by itself without being called.
 
-    Default is the non-interactive awslabs script
-    (bash <(curl -s https://raw.githubusercontent.com/awslabs/cli-agent-orchestrator/
-    main/tmux-install.sh)); it needs tmux >= 3.3, uses sudo apt-get/yum/dnf/brew and
-    falls back to a source build. The saved Termius password is used for `sudo`; without
-    a saved password or with passwordless sudo unavailable the failure is reported, not
-    hidden. On Windows the install runs inside WSL, never natively.
+    Default is a layered installer run as root: the distro package manager first; if it
+    cannot provide tmux >= 3.0, the build dependencies are installed and tmux is built
+    from source (tmux 3.3a), compiling libevent 2.1.12-stable and/or ncurses 6.4 as well
+    when the distro has no development headers for them. Every layer re-probes the real
+    `tmux -V`, and the install only counts as successful when the probed version is
+    >= 3.0 -- an installer that exits 0 while tmux is still 2.9 is reported as a failure
+    with the stage it got stuck at and what to do next. The saved Termius password is
+    used for `sudo`; without a saved password or with passwordless sudo unavailable the
+    failure is reported, not hidden. On Windows the install runs inside WSL, never
+    natively.
     Offline: pass `package_path` (a local .deb/.rpm/.tar.gz) or `package_url` (fetched on
-    the host), and it is uploaded/installed instead of using the script.
+    the host), and it is uploaded/installed instead of the layered installer; it is held
+    to the same >= 3.0 check afterwards.
     Target: `host=` a saved host, or `session=` a claimed tab; with a tag and neither,
     this tag's idle tab is used. After a successful install tmux is probed again, the
     session is created/attached, and the tab continues in tmux mode without a reconnect."""
@@ -12887,14 +12931,577 @@ async def _tmux_needs_wsl(p: Page, s: dict, skind: str) -> bool:
     return first.startswith(("MINGW", "MSYS", "CYGWIN"))
 
 
+# 安装器脚本模板：Python 只负责投递和最终判定，分层决策全部在目标机上完成，
+# 每一层之后都重新探测真实版本。用 @NAME@ 占位而不是 str.format / f-string：
+# 脚本里全是 ${VAR}，format 会把花括号吃掉。
+_TMUX_INSTALLER_TEMPLATE = r'''#!/bin/sh
+# termius-mcp tmux 分层安装器（由 server.py 生成，勿手改）。
+# 目标：tmux >= @MIN_MAJOR@.@MIN_MINOR@。
+# 分层：包管理器 -> 构建依赖 -> libevent -> ncurses -> 源码编译 tmux；每层后重探版本。
+set -u
+MIN_MAJOR=@MIN_MAJOR@
+MIN_MINOR=@MIN_MINOR@
+TMUX_SRC_VER='@TMUX_SRC_VER@'
+TMUX_SRC_URL='@TMUX_SRC_URL@'
+LIBEVENT_VER='@LIBEVENT_VER@'
+LIBEVENT_URL='@LIBEVENT_URL@'
+LIBEVENT_MIN='@LIBEVENT_MIN@'
+NCURSES_VER='@NCURSES_VER@'
+NCURSES_URL='@NCURSES_URL@'
+MIRROR='@MIRROR@'
+LIBEVENT_SHA='@LIBEVENT_SHA@'
+TMUX_SHA='@TMUX_SHA@'
+NCURSES_SHA='@NCURSES_SHA@'
+PREFIX="${KC_TMUX_PREFIX:-@PREFIX@}"
+BD="${KC_TMUX_BUILD_DIR:-@BUILD_DIR@}"
+SRC_DIR="${KC_TMUX_SRC_DIR:-}"
+MIRROR="${KC_TMUX_MIRROR:-$MIRROR}"
+say() { printf '[termius-mcp] %s\n' "$*"; }
+mark() { printf 'KCSTAGE|%s\n' "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+case $JOBS in ''|*[!0-9]*) JOBS=2 ;; esac
+[ "$JOBS" -gt 8 ] && JOBS=8
+TO=''
+have timeout && TO='timeout 300'
+cleanup() { rm -rf "$BD"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+say "安装器启动：目标 tmux >= $MIN_MAJOR.$MIN_MINOR；构建目录 $BD"
+mkdir -p "$BD" || { say "无法创建构建目录 $BD"; mark 'result|failed|setup'; exit 1; }
+
+vraw() {
+  _v=$(tmux -V 2>/dev/null) || { printf 'none'; return 0; }
+  _v=$(printf '%s' "$_v" | tr -d '\r')
+  set -- $_v
+  if [ $# -ge 2 ]; then printf '%s' "$2"; else printf 'none'; fi
+}
+vnum() {
+  printf '%s\n' "$1" | sed -n 's/^next-//; s/^[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1.\2/p' | head -1
+}
+vok() {
+  _n=$(vnum "$1")
+  [ -n "$_n" ] || return 1
+  _M=${_n%%.*}
+  _m=${_n#*.}
+  [ "$_M" -gt "$MIN_MAJOR" ] && return 0
+  [ "$_M" -eq "$MIN_MAJOR" ] && [ "$_m" -ge "$MIN_MINOR" ] && return 0
+  return 1
+}
+probe() { vraw; }
+
+PM=none
+for _c in apt-get dnf yum zypper apk pacman brew; do
+  if have "$_c"; then PM=$_c; break; fi
+done
+mark "pm|$PM"
+
+pm_tmux() {
+  case $PM in
+    apt-get) $TO apt-get update -qq >/dev/null 2>&1; $TO apt-get install -y tmux ;;
+    dnf) $TO dnf install -y tmux ;;
+    yum) $TO yum install -y tmux ;;
+    zypper) $TO zypper -n install tmux ;;
+    apk) $TO apk add --no-cache tmux ;;
+    pacman) $TO pacman -Sy --noconfirm tmux ;;
+    brew) $TO brew install tmux ;;
+    *) return 127 ;;
+  esac
+}
+pm_deps() {
+  case $PM in
+    apt-get)
+      $TO apt-get update -qq >/dev/null 2>&1
+      $TO apt-get install -y build-essential pkg-config autoconf automake bison >/dev/null 2>&1 || return 1
+      $TO apt-get install -y libevent-dev libncurses-dev >/dev/null 2>&1 || true ;;
+    dnf|yum)
+      $TO $PM install -y gcc make pkgconfig autoconf automake bison xz >/dev/null 2>&1 || return 1
+      $TO $PM install -y libevent-devel ncurses-devel >/dev/null 2>&1 || true ;;
+    zypper)
+      $TO zypper -n install gcc make pkg-config autoconf automake bison >/dev/null 2>&1 || return 1
+      $TO zypper -n install libevent-devel ncurses-devel >/dev/null 2>&1 || true ;;
+    apk)
+      $TO apk add --no-cache build-base pkgconf autoconf automake bison >/dev/null 2>&1 || return 1
+      $TO apk add --no-cache libevent-dev ncurses-dev >/dev/null 2>&1 || true ;;
+    pacman)
+      $TO pacman -Sy --noconfirm --needed base-devel pkgconf >/dev/null 2>&1 || return 1
+      $TO pacman -Sy --noconfirm --needed libevent ncurses >/dev/null 2>&1 || true ;;
+    brew)
+      $TO brew install pkg-config autoconf automake >/dev/null 2>&1 || return 1
+      $TO brew install libevent ncurses >/dev/null 2>&1 || true ;;
+    *) return 127 ;;
+  esac
+}
+
+fetch() {
+  _url=$1; _name=$2; _dst=$3; _sha=$4
+  if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/$_name" ]; then
+    say "使用预置源码 $SRC_DIR/$_name"
+    cp "$SRC_DIR/$_name" "$_dst" || return 1
+  else
+    say "下载 $_url"
+    if ! dl "$_url" "$_dst"; then
+      case $_url in
+        https://github.com/*)
+          if [ -n "$MIRROR" ]; then
+            say "直连下载失败，改用镜像 $MIRROR"
+            dl "$MIRROR$_url" "$_dst" || return 1
+          else
+            return 1
+          fi ;;
+        *) return 1 ;;
+      esac
+    fi
+  fi
+  if sha_ok "$_dst" "$_sha"; then return 0; fi
+  say "SHA256 校验失败：下载到的文件与官方校验和不符，已删除"
+  rm -f "$_dst"
+  return 1
+}
+dl() {
+  if have curl; then $TO curl -fsSL --retry 2 -o "$2" "$1"
+  elif have wget; then $TO wget -q -O "$2" "$1"
+  else say "没有 curl / wget，无法下载 $1"; return 1
+  fi
+}
+sha_ok() {
+  [ -n "$2" ] || return 0
+  if have sha256sum; then
+    _got=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)
+  elif have shasum; then
+    _got=$(shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1)
+  else
+    say "主机没有 sha256sum，跳过源码包校验"
+    return 0
+  fi
+  [ "$_got" = "$2" ]
+}
+SRCDIR=''
+unpack() {
+  rm -rf "$BD/src"
+  mkdir -p "$BD/src" || return 1
+  case $1 in
+    *.tar.xz) tar xJf "$1" -C "$BD/src" ;;
+    *.tar.gz|*.tgz) tar xzf "$1" -C "$BD/src" ;;
+    *) tar xf "$1" -C "$BD/src" ;;
+  esac || { say "解压 $1 失败"; return 1; }
+  SRCDIR=$(ls -d "$BD"/src/*/ 2>/dev/null | head -1)
+  [ -n "$SRCDIR" ] || { say "$1 里没有源码目录"; return 1; }
+  return 0
+}
+
+libevent_ok() {
+  if [ -n "$PC" ] && "$PC" --atleast-version="$LIBEVENT_MIN" libevent >/dev/null 2>&1; then
+    _c=$("$PC" --cflags libevent 2>/dev/null)
+    _l=$("$PC" --libs libevent 2>/dev/null)
+  else
+    # 之前这一层自己编译过（安装在 $PREFIX）时，pkg-config 默认看不到它；直接
+    # 用头文件 + 库做一次编译链接测试，避免每次重跑都重编 libevent。
+    _c="-I$PREFIX/include"
+    _l="-L$PREFIX/lib -levent"
+  fi
+  printf '#include <event.h>\nint main(void){return 0;}\n' > "$BD/t.c" || return 1
+  $CC $_c "$BD/t.c" $_l -o "$BD/t" >/dev/null 2>&1
+}
+ncurses_ok() {
+  printf '#include <curses.h>\nint main(void){return 0;}\n' > "$BD/tc.c" || return 1
+  $CC -I"$PREFIX/include" "$BD/tc.c" -o "$BD/tc" -L"$PREFIX/lib" -lncurses -ltinfo >/dev/null 2>&1 && return 0
+  $CC -I"$PREFIX/include" "$BD/tc.c" -o "$BD/tc" -L"$PREFIX/lib" -ltinfo >/dev/null 2>&1 && return 0
+  $CC "$BD/tc.c" -o "$BD/tc" -lncurses -ltinfo >/dev/null 2>&1 && return 0
+  $CC "$BD/tc.c" -o "$BD/tc" -lncurses >/dev/null 2>&1
+}
+fail_libevent() {
+  mark 'libevent|failed'
+  say "下一步：装 libevent 开发包（yum/dnf install -y libevent-devel，apt-get install -y libevent-dev），或把官方源码包预置到 \$KC_TMUX_SRC_DIR（文件名 libevent.tar.gz）。下载地址 $LIBEVENT_URL"
+  return 1
+}
+fail_ncurses() {
+  mark 'ncurses|failed'
+  say "下一步：装 ncurses 开发包（yum/dnf install -y ncurses-devel，apt-get install -y libncurses-dev），或把官方源码包预置到 \$KC_TMUX_SRC_DIR（文件名 ncurses.tar.gz）。下载地址 $NCURSES_URL"
+  return 1
+}
+fail_tmux() {
+  mark 'tmux|failed'
+  say "下一步：确认能访问 $TMUX_SRC_URL（或把 tmux.tar.gz 预置到 \$KC_TMUX_SRC_DIR）；也可以改用 package_path 传离线包。"
+  return 1
+}
+
+build_libevent() {
+  say "阶段 3/5：源码编译 libevent $LIBEVENT_VER（发行版没有可用的开发包）"
+  fetch "$LIBEVENT_URL" libevent.tar.gz "$BD/libevent.tar.gz" "$LIBEVENT_SHA" || { fail_libevent; return 1; }
+  unpack "$BD/libevent.tar.gz" || { fail_libevent; return 1; }
+  _log=$BD/build-libevent.log
+  if ( cd "$SRCDIR" && ./configure --prefix="$PREFIX" --disable-openssl --disable-samples --disable-libevent-regress && $MAKE -j"$JOBS" && $MAKE install ) >"$_log" 2>&1; then
+    if [ -f "$PREFIX/include/event.h" ]; then
+      mark 'libevent|built'
+      say "libevent $LIBEVENT_VER 编译安装完成（$PREFIX）"
+      return 0
+    fi
+  fi
+  say "libevent 编译/安装失败；日志最后 12 行："
+  tail -12 "$_log" 2>/dev/null
+  fail_libevent
+  return 1
+}
+build_ncurses() {
+  say "阶段 4/5：源码编译 ncurses $NCURSES_VER（缺少 curses.h / -lncurses）"
+  fetch "$NCURSES_URL" ncurses.tar.gz "$BD/ncurses.tar.gz" "$NCURSES_SHA" || { fail_ncurses; return 1; }
+  unpack "$BD/ncurses.tar.gz" || { fail_ncurses; return 1; }
+  _log=$BD/build-ncurses.log
+  # tmux 只需要 ncurses 的 C 接口；C++ 绑定在 GCC 15 上编译不过（type_traits 里
+  # __is_integral_helper 重复定义），而且编它纯属浪费，所以显式关掉。
+  if ( cd "$SRCDIR" && ./configure --prefix="$PREFIX" --disable-widec --with-shared --without-debug --without-ada --without-manpages --with-termlib --without-cxx --without-cxx-binding --enable-overwrite && $MAKE -j"$JOBS" && $MAKE install ) >"$_log" 2>&1; then
+    if [ -f "$PREFIX/include/curses.h" ]; then
+      mark 'ncurses|built'
+      say "ncurses $NCURSES_VER 编译安装完成（$PREFIX）"
+      return 0
+    fi
+  fi
+  say "ncurses 编译/安装失败；日志最后 12 行："
+  tail -12 "$_log" 2>/dev/null
+  fail_ncurses
+  return 1
+}
+build_tmux() {
+  say "阶段 5/5：源码编译 tmux $TMUX_SRC_VER（目标 $PREFIX）"
+  fetch "$TMUX_SRC_URL" tmux.tar.gz "$BD/tmux.tar.gz" "$TMUX_SHA" || { fail_tmux; return 1; }
+  unpack "$BD/tmux.tar.gz" || { fail_tmux; return 1; }
+  _le_cf="-I$PREFIX/include -I/usr/include"
+  _le_libs="-L$PREFIX/lib -L/usr/lib64 -L/usr/lib -levent"
+  if [ -n "$PC" ] && "$PC" --atleast-version="$LIBEVENT_MIN" libevent >/dev/null 2>&1; then
+    _le_cf=''
+    _le_libs=''
+  fi
+  _log=$BD/build-tmux.log
+  if ( cd "$SRCDIR" && ./configure --prefix="$PREFIX" \
+        CPPFLAGS="-I$PREFIX/include ${CPPFLAGS:-}" \
+        LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib ${LDFLAGS:-}" \
+        LIBEVENT_CFLAGS="$_le_cf" LIBEVENT_LIBS="$_le_libs" \
+        PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
+      && $MAKE -j"$JOBS" && $MAKE install ) >"$_log" 2>&1; then
+    mark 'tmux|built'
+    say "tmux $TMUX_SRC_VER 编译安装完成（$PREFIX/bin/tmux）"
+    return 0
+  fi
+  say "tmux 编译/安装失败；日志最后 12 行："
+  tail -12 "$_log" 2>/dev/null
+  fail_tmux
+  return 1
+}
+
+say "阶段 1/5：用包管理器（$PM）安装 tmux"
+if [ "$PM" = none ]; then
+  mark 'pkg|127'
+  say "没有可用的包管理器，跳过这一层"
+else
+  pm_tmux >/dev/null 2>&1
+  _rc=$?
+  mark "pkg|$_rc"
+  [ "$_rc" -eq 0 ] || say "包管理器安装 tmux 没有成功（rc=$_rc），继续下一层"
+fi
+V=$(probe)
+mark "ver|$V"
+if vok "$V"; then
+  say "当前 tmux 已是 $V（>= $MIN_MAJOR.$MIN_MINOR），不需要源码编译"
+  mark "result|ok|$V"
+  exit 0
+fi
+if [ "$V" = none ]; then say "当前没有 tmux，继续"; else say "当前 tmux $V 未达标，继续"; fi
+
+say "阶段 2/5：安装构建依赖（$PM）"
+if [ "$PM" = none ]; then
+  mark 'deps|127'
+else
+  pm_deps >/dev/null 2>&1
+  _rc=$?
+  mark "deps|$_rc"
+  [ "$_rc" -eq 0 ] || say "依赖安装失败或部分缺失（rc=$_rc），继续检查实际可用的工具与头文件"
+fi
+# 依赖装完再探一次：某些发行版的元包会顺带把 tmux 拉进来，不能只看阶段一的结果。
+V=$(probe)
+mark "ver|$V"
+if vok "$V"; then
+  say "依赖装完后 tmux 已是 $V（>= $MIN_MAJOR.$MIN_MINOR），不需要源码编译"
+  mark "result|ok|$V"
+  exit 0
+fi
+
+say "阶段 3/5：检查编译工具链与 libevent / ncurses"
+CC=$(command -v cc 2>/dev/null || command -v gcc 2>/dev/null || true)
+MAKE=$(command -v make 2>/dev/null || true)
+PC=$(command -v pkg-config 2>/dev/null || command -v pkgconf 2>/dev/null || true)
+_miss=''
+[ -n "$CC" ] || _miss="$_miss cc"
+[ -n "$MAKE" ] || _miss="$_miss make"
+if [ -n "$_miss" ]; then
+  mark "tool|missing:$_miss"
+  say "缺少编译工具：$_miss；没有工具无法从源码编译 tmux"
+  say "下一步：装编译器与 make（yum/dnf install -y gcc make，apt-get install -y build-essential），再重试"
+  mark 'result|failed|toolchain'
+  exit 1
+fi
+mark 'tool|ok'
+if [ -n "$PC" ]; then
+  mark 'pc|ok'
+else
+  mark 'pc|missing'
+  say "没有 pkg-config：tmux 配置时改用显式 LIBEVENT_CFLAGS / LIBEVENT_LIBS"
+fi
+
+if libevent_ok; then
+  mark 'libevent|have'
+  say "libevent 开发头文件可用（编译链接测试通过），跳过编译"
+else
+  say "libevent 开发包不可用（缺少 event.h 或版本低于 $LIBEVENT_MIN）"
+  build_libevent || { mark 'result|failed|libevent'; exit 1; }
+fi
+if ncurses_ok; then
+  mark 'ncurses|have'
+  say "ncurses 开发头文件可用，跳过编译"
+else
+  say "ncurses 开发包不可用（缺少 curses.h 或 -lncurses）"
+  build_ncurses || { mark 'result|failed|ncurses'; exit 1; }
+fi
+
+if ! build_tmux; then
+  if [ ! -f "$PREFIX/include/event.h" ] && grep -qi 'libevent' "$BD/build-tmux.log" 2>/dev/null; then
+    say "tmux 配置报告 libevent 不可用；改为源码编译 libevent 后重试一次"
+    if build_libevent; then
+      build_tmux || { mark 'result|failed|tmux-src'; exit 1; }
+    else
+      mark 'result|failed|libevent'
+      exit 1
+    fi
+  else
+    mark 'result|failed|tmux-src'
+    exit 1
+  fi
+fi
+
+_nv=none
+if [ -x "$PREFIX/bin/tmux" ]; then
+  _nv=$("$PREFIX/bin/tmux" -V 2>/dev/null | tr -d '\r')
+  set -- $_nv
+  if [ $# -ge 2 ]; then _nv=$2; else _nv=none; fi
+  mark "ver|$_nv"
+  V=$_nv
+else
+  V=$(probe)
+  mark "ver|$V"
+fi
+if vok "$V"; then
+  say "安装完成：tmux $V（>= $MIN_MAJOR.$MIN_MINOR）"
+  mark "result|ok|$V"
+  exit 0
+fi
+if [ -x "$PREFIX/bin/tmux" ]; then
+  _real=$(command -v tmux 2>/dev/null || true)
+  if [ -n "$_real" ] && [ "$_real" != "$PREFIX/bin/tmux" ] && vok "$_nv"; then
+    say "PATH 里先找到的是 $_real（$V），$PREFIX/bin/tmux 是新版（$_nv）；把前者链接到新版"
+    ln -sf "$PREFIX/bin/tmux" "$_real" 2>/dev/null || true
+    V=$(probe)
+    mark "ver|$V"
+    if vok "$V"; then
+      say "链接后 tmux -V = $V"
+      mark "result|ok|$V"
+      exit 0
+    fi
+  fi
+fi
+say "安装流程结束，但 tmux -V 仍是 $V（< $MIN_MAJOR.$MIN_MINOR），判定失败"
+say "下一步：用 command -v tmux 看 PATH 里先找到的是哪个，把 $PREFIX/bin 放到 PATH 前面，或把 $PREFIX/bin/tmux 链接到旧路径"
+mark 'result|failed|verify'
+exit 1
+'''
+
+
+def _tmux_installer_script() -> str:
+    """把常量填进安装器模板，得到一段可直接在目标机执行的 POSIX 脚本。"""
+    pairs = {
+        "@MIN_MAJOR@": str(TMUX_HOST_MIN_VERSION[0]),
+        "@MIN_MINOR@": str(TMUX_HOST_MIN_VERSION[1]),
+        "@TMUX_SRC_VER@": TMUX_SRC_VERSION,
+        "@TMUX_SRC_URL@": TMUX_SRC_URL,
+        "@LIBEVENT_VER@": LIBEVENT_SRC_VERSION,
+        "@LIBEVENT_URL@": LIBEVENT_SRC_URL,
+        "@LIBEVENT_MIN@": TMUX_LIBEVENT_MIN_TEXT,
+        "@NCURSES_VER@": NCURSES_SRC_VERSION,
+        "@NCURSES_URL@": NCURSES_SRC_URL,
+        "@MIRROR@": TMUX_SRC_MIRROR,
+        "@LIBEVENT_SHA@": LIBEVENT_SRC_SHA256,
+        "@TMUX_SHA@": TMUX_SRC_SHA256,
+        "@NCURSES_SHA@": NCURSES_SRC_SHA256,
+        "@PREFIX@": TMUX_SRC_PREFIX,
+        "@BUILD_DIR@": TMUX_SRC_BUILD_DIR,
+    }
+    script = _TMUX_INSTALLER_TEMPLATE
+    for key, value in pairs.items():
+        script = script.replace(key, value)
+    return script
+
+
+def _tmux_installer_cmd() -> str:
+    """一条可整行键入的命令：解码并解压安装器到临时文件，以 root 执行后删掉。
+
+    base64 字母表里没有引号和控制字符，整段脚本因此不依赖目标 shell 的引号规则；
+    安装器正文有 10 KB 左右，先 gzip 再 base64 压到 5 KB 以内，屏幕上的一行才
+    稳定（更长的行会等不到回显稳定窗口）。脚本本身也能原样导出，方便人工检查或
+    在目标机上复跑。"""
+    script = _tmux_installer_script()
+    blob = base64.b64encode(gzip.compress(script.encode("utf-8"), 9)).decode("ascii")
+    path = "/tmp/.kc-tmux-install.sh"
+    return (
+        "command -v base64 >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 || "
+        "{ printf 'KCSTAGE|result|failed|base64\\n'; "
+        "printf '[termius-mcp] 主机上没有 base64/gzip，无法投递安装脚本\\n'; exit 3; }; "
+        f"printf %s '{blob}' | base64 -d | gzip -d > {path} && sh {path}; rc=$?; "
+        f"rm -f {path}; exit $rc"
+    )
+
+
+def _tmux_install_marks(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """按出现顺序取出安装脚本的 KCSTAGE 标记。"""
+    out: list[tuple[str, list[str]]] = []
+    for raw in lines or []:
+        text = ANSI.sub("", raw).strip()
+        if not text.startswith("KCSTAGE|"):
+            continue
+        parts = text.split("|")[1:]
+        if parts:
+            out.append((parts[0], parts[1:]))
+    return out
+
+
+def _tmux_install_value(marks: list[tuple[str, list[str]]], key: str) -> list[str] | None:
+    for name, rest in reversed(marks):
+        if name == key:
+            return rest
+    return None
+
+
+_TMUX_INSTALL_STAGE_LABELS = {
+    "setup": "准备构建目录",
+    "base64": "投递安装脚本",
+    "toolchain": "检查编译工具链",
+    "libevent": f"编译 libevent {LIBEVENT_SRC_VERSION}",
+    "ncurses": f"编译 ncurses {NCURSES_SRC_VERSION}",
+    "tmux-src": f"编译 tmux {TMUX_SRC_VERSION}",
+    "verify": "安装后版本校验",
+}
+
+_TMUX_INSTALL_STAGE_HINTS = {
+    "setup": "检查 /tmp 是否可写、磁盘是否已满。",
+    "base64": "安装 coreutils（yum install -y coreutils / apt-get install -y coreutils）"
+              "后重试，或改用 package_path 传离线安装包。",
+    "toolchain": "先装编译器与 make（yum/dnf install -y gcc make，"
+                 "apt-get install -y build-essential），再重试；没有工具链就无法源码编译。",
+    "libevent": f"安装 libevent 开发包（yum/dnf install -y libevent-devel，"
+                f"apt-get install -y libevent-dev），或确认主机能访问 {LIBEVENT_SRC_URL}。",
+    "ncurses": f"安装 ncurses 开发包（yum/dnf install -y ncurses-devel，"
+               f"apt-get install -y libncurses-dev），或确认主机能访问 {NCURSES_SRC_URL}。",
+    "tmux-src": f"确认主机能访问 {TMUX_SRC_URL}；也可以在能联网的机器上下载 tmux "
+                f"{TMUX_SRC_VERSION} 的 tar.gz，用 package_path 传离线包。",
+    "verify": "编译完成但 tmux -V 仍不达标：用 `command -v tmux` 看 PATH 里先找到的是哪个，"
+              "把 /usr/local/bin 放到 PATH 前面，或把 /usr/local/bin/tmux 链接到旧路径。",
+}
+
+
+def _tmux_version_ok(version: str | None) -> bool:
+    parsed = _tmux_version_tuple(version)
+    return parsed is not None and parsed >= TMUX_HOST_MIN_VERSION
+
+
+def _tmux_install_summary(marks: list[tuple[str, list[str]]]) -> list[str]:
+    """把阶段标记翻成几行给人看的过程摘要（成功、失败都用它）。"""
+    def first(key, default=None):
+        value = _tmux_install_value(marks, key)
+        return value[0] if value else default
+
+    versions = [rest[0] for name, rest in marks if name == "ver" and rest]
+    pm, pkg, deps = first("pm"), first("pkg"), first("deps")
+    libev, ncurs = first("libevent"), first("ncurses")
+    out: list[str] = []
+    if pm is not None:
+        if pm == "none":
+            out.append("包管理器：没有可用的包管理器")
+        elif pkg == "0":
+            out.append(f"包管理器（{pm}）安装 tmux：返回成功")
+        else:
+            seen = versions[0] if versions else "未知"
+            out.append(f"包管理器（{pm}）安装 tmux：未提供 >= "
+                       f"{TMUX_HOST_MIN_VERSION_TEXT}（当前 {seen}）")
+    if deps is not None:
+        out.append("构建依赖：安装完成" if deps == "0"
+                   else "构建依赖：安装失败或部分缺失（继续用系统已有工具）")
+    if libev is not None:
+        out.append({"have": "libevent：系统开发包可用",
+                    "built": f"libevent：已从源码编译安装 {LIBEVENT_SRC_VERSION}",
+                    "failed": "libevent：源码编译失败"}.get(libev,
+                                                           f"libevent：{libev}"))
+    if ncurs is not None:
+        out.append({"have": "ncurses：系统开发头文件可用",
+                    "built": f"ncurses：已从源码编译安装 {NCURSES_SRC_VERSION}",
+                    "failed": "ncurses：源码编译失败"}.get(ncurs,
+                                                           f"ncurses：{ncurs}"))
+    if first("tool") == "ok":
+        out.append("编译工具链：可用（cc / make" +
+                   ("/pkg-config）" if first("pc") == "ok" else "）"))
+    tmux = first("tmux")
+    if tmux is not None:
+        out.append(f"tmux：已从源码编译安装 {TMUX_SRC_VERSION}" if tmux == "built"
+                   else f"tmux：{tmux}")
+    return out
+
+
+def _tmux_install_failure(marks: list[tuple[str, list[str]]], rc: int,
+                          version: str | None, body: list[str]) -> str:
+    """失败时说清楚卡在哪一层、缺什么、下一步做什么——不是把日志原样甩出去。"""
+    result = _tmux_install_value(marks, "result") or []
+    stage = ""
+    if len(result) > 1 and result[0] == "failed":
+        stage = result[1]
+    elif not _tmux_version_ok(version):
+        # 脚本没报失败、可重新探测到的版本不达标：卡点就是最终校验。
+        stage = "verify"
+    label = _TMUX_INSTALL_STAGE_LABELS.get(stage, "安装流程")
+    lines = [f"tmux 安装失败：卡在「{label}」（exit={rc}）。"]
+    summary = _tmux_install_summary(marks)
+    if summary:
+        lines.append("已完成的分层：")
+        lines.extend("  " + item for item in summary)
+    tail = []
+    for raw in body or []:
+        text = ANSI.sub("", raw).strip()
+        if text and not text.startswith("KCSTAGE|"):
+            tail.append(text)
+    if tail:
+        lines.append("安装日志最后几行：")
+        lines.extend("  " + item for item in tail[-8:])
+    lines.append(f"安装后 tmux -V：{version or '不可用'}"
+                 f"（要求 >= {TMUX_HOST_MIN_VERSION_TEXT}）。")
+    hint = _TMUX_INSTALL_STAGE_HINTS.get(stage)
+    if hint:
+        lines.append(f"下一步：{hint}")
+    return "\n".join(lines)
+
+
+# install_tmux 成功后给人看的阶段摘要，按 tab 暂存；_install_tmux_now 读取后拼进结果。
+_TMUX_INSTALL_SUMMARY: dict[str, list[str]] = {}
+
+
 async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
                               temp: bool, package_path: str | None,
                               package_url: str | None, timeout: int) -> str:
     """真正的安装/升级步骤，返回重新探测到的新版本号；失败抛异常（消息即原因）。
 
+    默认路径把分层安装器（包管理器 → 构建依赖 → libevent → ncurses → 源码编译 tmux）
+    整段投递到目标机执行；`package_path` / `package_url` 仍然只装离线包。
+    无论走哪条路，最后都以“重新探测到的 tmux 版本 >= 3.0”为唯一验收标准。
+
     与 `_install_tmux_now` 分开：门控询问确认后要在同一个 tab 里先安装、再回到
     `_tmux_enter_mode` 继续承载，不能再触发一次 `_tmux_after_connect`。"""
     skind = shell.get("kind") or "posix"
+    _TMUX_INSTALL_SUMMARY.pop(s["id"], None)
     in_wsl = await _tmux_needs_wsl(p, s, skind)
     if in_wsl:
         return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
@@ -12934,35 +13541,49 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
             cleanup.append(remote)
             install = _tmux_package_install_cmd(remote)
         else:
-            url = ("https://raw.githubusercontent.com/awslabs/cli-agent-orchestrator/"
-                   "main/tmux-install.sh")
-            install = f"bash -c 'bash <(curl -s {url})'"
+            install = _tmux_installer_cmd()
         async with _tab_lock(s):
-            pre = await _exec(p, s, "command -v curl >/dev/null 2>&1 || "
-                                   "command -v wget >/dev/null 2>&1", 15, tag=tag)
-            if pre["rc"] != 0:
-                raise RuntimeError("主机上没有 curl / wget，无法下载安装脚本；"
-                                   "请改用 package_path 离线安装包。")
+            if not package_path and not package_url:
+                # 安装器先落盘再执行：一行几 KB 的 gzip+base64 在屏幕上既难排查，
+                # 也不好原样复用；落盘后出错时用户能直接看脚本本身。
+                pre = await _exec(p, s, "command -v base64 >/dev/null 2>&1 && "
+                                       "command -v gzip >/dev/null 2>&1", 15, tag=tag)
+                if pre["rc"] != 0:
+                    raise RuntimeError("主机上没有 base64/gzip，无法投递安装脚本；"
+                                       "请改用 package_path 离线安装包。")
+                # 源码编译（可能连 libevent / ncurses 一起）比装包慢得多，给足时间。
+                run_timeout = max(int(timeout), TMUX_SRC_BUILD_TIMEOUT)
+            else:
+                run_timeout = int(timeout)
             try:
-                out = await _exec(p, s, install, timeout, sudo=True, tag=tag)
+                out = await _exec(p, s, install, run_timeout, sudo=True, tag=tag)
             except SudoRefused as e:
                 raise RuntimeError(
                     f"安装需要 sudo，但无法用 Termius 保存的密码授权：{e}。"
                     "没有安装；请让用户配置 NOPASSWD 或人工执行安装。") from e
-            if out["status"] != "done" or out["rc"] != 0:
-                tail = " / ".join(out["body"][-5:]) or "(no output)"
-                reason = {
-                    100: "没有 sudo 权限或 sudo 被拒绝",
-                    127: "安装器/发行版命令不存在",
-                }.get(out["rc"], "安装器返回失败")
-                raise RuntimeError(f"tmux 安装失败（{reason}，exit={out['rc']}）：{tail}")
+        marks = _tmux_install_marks(out["body"])
+        if out["status"] != "done":
+            tail = " / ".join(out["body"][-5:]) or "(no output)"
+            raise RuntimeError(
+                f"tmux 安装脚本没有正常结束（status={out['status']}，"
+                f"已等待 {run_timeout} 秒）。构建可能仍在 tab 里进行，请查看 tab 输出。"
+                f"最后几行：{tail}")
         probe = await _tmux_plain_run(p, s, shell, _tmux_probe_script(),
                                       TMUX_PROBE_TIMEOUT)
         info = _tmux_parse_probe(probe["body"])
-        if not info or not info["version"]:
-            raise RuntimeError("安装命令返回成功，但重新探测仍然找不到 tmux；"
-                               "没有把它当成已安装，也没有进入 tmux 模式。")
-        return info["version"]
+        version = info["version"] if info else None
+        # 脚本自己说成功不算数：只有重新探测到的真实版本 >= 门控版本才算装好。
+        if not _tmux_version_ok(version):
+            if marks:
+                raise RuntimeError(_tmux_install_failure(marks, out["rc"], version,
+                                                         out["body"]))
+            tail = " / ".join(out["body"][-3:]) or "no output"
+            raise RuntimeError(
+                f"安装包执行完成，但重新探测到的 tmux 是 {version or '不可用'}"
+                f"（要求 >= {TMUX_HOST_MIN_VERSION_TEXT}）；没有把它当成已安装。"
+                f"安装输出：{tail}")
+        _TMUX_INSTALL_SUMMARY[s["id"]] = _tmux_install_summary(marks)
+        return version
     finally:
         for path in cleanup:
             with contextlib.suppress(Exception):
@@ -12975,11 +13596,15 @@ async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
     """install_tmux 工具的结果文案：安装后接着承载，并说明承载结果。"""
     ver = await _install_tmux_apply(p, s, shell, tag, temp, package_path,
                                     package_url, timeout)
+    summary = _TMUX_INSTALL_SUMMARY.get(s["id"]) or []
+    detail = ""
+    if summary:
+        detail = "\n分层过程：\n" + "\n".join("  " + item for item in summary)
     if temp:
-        return f"[{s['name']}] tmux {ver} 安装完成；临时 tab 随后关闭。"
+        return f"[{s['name']}] tmux {ver} 安装完成；临时 tab 随后关闭。{detail}"
     attach = await _tmux_after_connect(p, s, tag, temp=temp)
     note = _tmux_note(attach)
-    return f"[{s['name']}] tmux {ver} 安装完成，重新探测成功。{note}"
+    return f"[{s['name']}] tmux {ver} 安装完成，重新探测成功。{note}{detail}"
 
 
 async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str | None,
@@ -13004,9 +13629,8 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
                    f"{shlex.quote(package_url)} && "
                    + _tmux_package_install_cmd(remote))
     else:
-        url = ("https://raw.githubusercontent.com/awslabs/cli-agent-orchestrator/"
-               "main/tmux-install.sh")
-        install = f"bash -c 'bash <(curl -s {url})'"
+        install = _tmux_installer_cmd()
+        timeout = max(int(timeout), TMUX_SRC_BUILD_TIMEOUT)
     # 安装步骤统一以 root 运行（要求 NOPASSWD）；否则脚本内部再 sudo
     # 会在这里非交互地卡住。
     script = ("sudo -n true || { echo KCSUDOFAIL; exit 1; }; "
@@ -13016,18 +13640,28 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
     if "KCSUDOFAIL" in body:
         raise RuntimeError(f"{where} 里的 sudo 需要密码，安装器无法非交互运行；"
                            "没有安装。请配置 NOPASSWD 后重试。")
-    if out["status"] != "done" or out["rc"] != 0:
-        raise RuntimeError(f"{where} 里安装 tmux 失败（exit="
-                           f"{out['rc']}）：" + (" / ".join(out["body"][-5:])
-                                                 or "no output"))
+    marks = _tmux_install_marks(out["body"])
+    if out["status"] != "done":
+        raise RuntimeError(
+            f"{where} 里 tmux 安装脚本没有正常结束（status={out['status']}，"
+            f"已等待 {timeout} 秒）。构建可能仍在进行，请查看 tab 输出。最后几行："
+            + (" / ".join(out["body"][-5:]) or "no output"))
     probe = await _tmux_plain_run(p, s,
                                   {"kind": skind, "family": skind,
                                    "version": "local", "tmux_wsl": in_wsl},
                                   _tmux_probe_script(), TMUX_PROBE_TIMEOUT)
     info = _tmux_parse_probe(probe["body"])
-    if not info or not info["version"]:
-        raise RuntimeError(f"{where} 安装命令返回成功，但重新探测仍找不到 tmux。")
-    return info["version"]
+    version = info["version"] if info else None
+    if not _tmux_version_ok(version):
+        if marks:
+            raise RuntimeError(_tmux_install_failure(marks, out["rc"], version,
+                                                     out["body"]))
+        raise RuntimeError(
+            f"{where} 里安装命令结束，但重新探测到的 tmux 是 "
+            f"{version or '不可用'}（要求 >= {TMUX_HOST_MIN_VERSION_TEXT}）。"
+            + (" 安装输出：" + " / ".join(out["body"][-3:]) if out["body"] else ""))
+    _TMUX_INSTALL_SUMMARY[s["id"]] = _tmux_install_summary(marks)
+    return version
 
 
 if __name__ == "__main__":

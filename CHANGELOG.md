@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.15 - 2026-12-15
+
+### Changed
+- **`install_tmux` now really gets a host to tmux >= 3.0 instead of trusting an
+  installer's exit code.** On a distro whose repository only carries 2.9 (Kylin V10 and
+  other LTS images), the old default — the awslabs script, which insists on `>= 3.3` and
+  only knows apt/yum/dnf/brew — exited non-zero or left the old binary in place, and the
+  tab stayed in plain mode. The new default is a POSIX-sh layered installer delivered as
+  one base64 line, run through the saved Termius password with `sudo`:
+  1. the distro package manager (apt-get / dnf / yum / zypper / apk / pacman / brew),
+  2. the build dependencies (`gcc` `make` `pkg-config` `bison` `flex` `curl` plus `-dev`
+     header packages where the manager knows them),
+  3. tmux 3.3a built from source into `/usr/local`, compiling libevent 2.1.12-stable
+     and/or ncurses 6.4 as well when the distro has no usable development headers
+     (probed by an actual compile-and-link test, not by looking for a file).
+
+  **Every layer re-probes the real `tmux -V`, and only a probed version `>= 3.0` counts as
+  success.** An installer that exits 0 while the host still runs 2.9 is reported as a
+  failure that names the stage it stopped at and what to do next, so "the package manager
+  said fine" can never be mistaken for "tmux works". When the compiled binary lands
+  somewhere the shell's `PATH` does not pick up, it is symlinked over the old one.
+  Sources are fetched directly first and through `KC_TMUX_MIRROR`
+  (default `https://ghproxy.net/`; set it empty to disable) only when the direct request
+  fails; `KC_TMUX_SRC_DIR` lets an offline host be fed `tmux.tar.gz` /
+  `libevent.tar.gz` / `ncurses.tar.gz` instead of downloading, and a SHA-256 mismatch
+  deletes the file and fails the stage. `KC_TMUX_PREFIX` and `KC_TMUX_BUILD_DIR` move the
+  install prefix (default `/usr/local`) and the build directory.
+  `package_path` / `package_url` still install an offline package and are now held to the
+  same `>= 3.0` check afterwards rather than being reported as success on exit 0.
+  The ncurses build passes `--without-cxx --without-cxx-binding`: tmux only needs the C
+  interface, and the C++ bindings in 6.4 do not compile with GCC 15
+  (`redefinition of '__is_integral_helper<unsigned char>'`), which used to fail the whole
+  ncurses stage on new distros.
+- **The failure text is a stage summary, not a log tail.** The result lists each stage with
+  its verdict and the one next step that applies (network blocked, no compiler, no sudo,
+  mirror needed, offline bundle), and the per-stage build output is kept on the host under
+  the build directory (`KC_TMUX_BUILD_DIR`, default `/tmp/kc-tmux-build`) for a deeper look.
+
 ## 0.5.14 - 2026-12-15
 
 ### Changed
