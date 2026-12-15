@@ -73,27 +73,48 @@ jobs:
           PKG_NAMES: ${{ steps.pkgs.outputs.names }}
         shell: bash
         run: |
-          set -euo pipefail
+          # 不用 set -e：单个版本失败也要把后面的版本跑完，最后统一给出结论，
+          # 否则一个版本出错就看不到其余版本的诊断信息。
+          set -uo pipefail
           # 输入形如 "0.4.0,0.4.1"，转成空格分隔交给内层 for 循环
           versions="$(printf '%s' "$INPUT_VERSIONS" | tr ',' ' ')"
           if [ -z "${versions// /}" ]; then
             echo "::error::版本列表为空"
             exit 1
           fi
+          failed=0
           for name in $PKG_NAMES; do
             for v in $versions; do
               v="$(printf '%s' "$v" | tr -d '[:space:]')"
               [ -z "$v" ] && continue
               echo "== ${name}@${v}"
-              # 不存在的版本直接跳过，重复运行本工作流不会失败
-              if ! npm view "${name}@${v}" version >/dev/null 2>&1; then
+              # 先读一次元数据：既确认版本存在，也把当前的 version / deprecated 打出来。
+              # registry 返回 422 时这几行是判断「版本不存在 / 已废弃 / 元数据损坏」的主要依据。
+              if ! meta="$(npm view "${name}@${v}" version deprecated --json 2>&1)"; then
                 echo "   跳过：registry 上没有 ${name}@${v}"
+                echo "   npm view 输出：${meta}"
                 continue
               fi
-              npm deprecate "${name}@${v}" "$INPUT_MESSAGE"
-              echo "   已标记废弃"
+              echo "   当前元数据：$(printf '%s' "$meta" | tr '\n' ' ')"
+              if out="$(npm deprecate "${name}@${v}" "$INPUT_MESSAGE" --loglevel=http 2>&1)"; then
+                echo "   已标记废弃"
+              else
+                printf '%s\n' "$out" | sed 's/^/   | /'
+                echo "::error::${name}@${v} 废弃失败"
+                failed=1
+              fi
             done
           done
+          # npm 的 debug 日志里有 registry 的完整响应体，422 的具体原因只能从这里看到。
+          echo "=== npm debug 日志（最近的）==="
+          latest="$(ls -1t "$HOME"/.npm/_logs/*-debug-0.log 2>/dev/null | head -1 || true)"
+          if [ -n "$latest" ]; then
+            echo "--- ${latest} ---"
+            grep -aiE 'http fetch|http request|deprecat|422|error' "$latest" | tail -60 || true
+          else
+            echo "（没有 debug 日志）"
+          fi
+          exit "$failed"
 
       - name: Report dist-tags
         env:
