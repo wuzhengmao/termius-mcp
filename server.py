@@ -47,7 +47,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.11"
+__version__ = "0.5.12"
 
 
 def _server_banner() -> str:
@@ -2618,19 +2618,32 @@ async def _dash_action_for_tab(p: Page, s: dict, tag: str | None, *,
             return ""
         # §3.5：自动刷新没有显式 tasks；有 DSH todo 时优先用它重建子任务段。
         # 手动面板（header 不含 DSH todo）保持 footer-only，尊重「手动覆盖自动」。
+        # 未结束的「正在做」段落必须活过这次刷新；全部 done 的则随刷新清掉。
+        entry = _doing_entry(existing)
+        doing = entry["lines"] if entry is not None and not entry["finished"] else None
         dsh_tasks, dsh_label = _read_dsh_todos(tag) if tag else (None, "")
         text = None
         if dsh_tasks and _dashboard_task_source(existing) != "manual":
             text = _dashboard_render(
                 goal or _dashboard_goal_text(existing), dsh_tasks, note,
-                width=width, height=height, who=owner, source=dsh_label)
+                width=width, height=height, who=owner, source=dsh_label,
+                doing=doing)
         else:
-            text = _dashboard_patch_footer(existing, note, width=width)
+            base = existing if doing else _dashboard_strip_doing(existing)
+            text = _dashboard_patch_footer(base, note, width=width)
         if text is None:
-            text = _dashboard_render(
-                goal, [], None, width=width, height=height, who=owner,
-                stage=stage or ("正在执行远程命令" if goal else None),
-                activity=[note] if note else None)
+            if doing:
+                # 没有子任务段可保留（例如只有目标 + 段落的旧面板）：重绘目标与段落，
+                # 命令摘要进最近一行，不额外塞预备期内容。
+                text = _dashboard_render(
+                    goal or _dashboard_goal_text(existing), [], note,
+                    width=width, height=height, who=owner, doing=doing)
+            else:
+                text = _dashboard_render(
+                    goal or _dashboard_goal_text(existing), [], None,
+                    width=width, height=height, who=owner,
+                    stage=stage or ("正在执行远程命令" if goal else None),
+                    activity=[note] if note else None)
         wrote, err = await _tmux_dash_write(
             p, s, tm, dash, text, owner, window_name)
         if not wrote:
@@ -6538,6 +6551,11 @@ def _tmux_reclaim_plan(windows: list[dict], panes: list[dict], now: float,
 
 PROGRESS_ICONS = {"done": "✅", "doing": "▶", "todo": "⬜"}
 PROGRESS_STATUSES = ("done", "doing", "todo")
+PROGRESS_BY_ICON = {icon: status for status, icon in PROGRESS_ICONS.items()}
+DOING_PREFIX = "正在做: "
+DOING_STEP_RE = re.compile(r"^\s+\d+\.\s+([✅▶⬜])\s")
+TASK_ROW_RE = re.compile(r"^(\s+)\d+\.\s+([✅▶⬜])\s")
+FOLDED_TASKS_RE = re.compile(r"^  … 另有 (\d+) 个已完成子任务（见最近记录）$")
 
 # A finished panel carries this marker on its own line. The render loop prints the file
 # with that line filtered out and then *stops*, which hands the pane back to the shell:
@@ -6874,17 +6892,266 @@ def _task_lines(index: int, task: dict, width: int, number_w: int,
     return wrapped
 
 
+def _doing_section_lines(title: str, steps: list[dict], width: int) -> list[str]:
+    """The `正在做:` paragraph: a titled block of numbered, icon-led steps.
+
+    The step marker mirrors `_task_lines` exactly (right-aligned number, padded icon,
+    indented wrap and `↳` note continuation), so a section step looks like a subtask
+    step."""
+    width = max(1, int(width))
+    out = _wrap_display(DOING_PREFIX + _progress_text(title, 300), width,
+                        subsequent_indent="  ")
+    if not steps:
+        return out
+    number_w = len(str(len(steps)))
+    icon_w = max(_disp_width(v) for v in PROGRESS_ICONS.values())
+    note_col = min(width, max(24, width // 2))
+    for index, step in enumerate(steps, 1):
+        icon = PROGRESS_ICONS[step["status"]]
+        marker = f"{index:>{number_w}}. {icon}"
+        marker += " " * max(0, icon_w + 1 - _disp_width(icon))
+        right = marker.lstrip()
+        indent = "  " + " " * (_disp_width(marker) - _disp_width(right))
+        indent_w = _disp_width(indent)
+        body = indent + right + step["text"]
+        wrapped = [indent + line for line in _wrap_display(
+            right + step["text"], max(1, width - indent_w),
+            " " * _disp_width(right))]
+        note_text = ("备注: " + step["note"]) if step.get("note") else ""
+        if note_text and len(wrapped) == 1 \
+                and _disp_width(body) < note_col \
+                and note_col + _disp_width(note_text) <= width:
+            wrapped[0] = _pad_display(body, note_col) + note_text
+        elif note_text:
+            nindent = " " * _disp_width(body[:len(body) - len(step["text"])])
+            wrapped.extend(nindent + line for line in _wrap_display(
+                "↳ " + note_text,
+                max(8, width - _disp_width(nindent)), "  "))
+        out.extend(wrapped)
+    return out
+
+
+def _short_form_finished(steps: list[dict]) -> bool:
+    """True only when the short form carries steps and every one is done. A title with
+    no steps is still running work and stays visible."""
+    return bool(steps) and all(step["status"] == "done" for step in steps)
+
+
+def _doing_entry(text: str) -> dict | None:
+    """The first `正在做:` paragraph in a rendered panel.
+
+    Returns `{"title", "finished", "lines"}`; `lines` is the raw block so an automatic
+    refresh can carry it verbatim. The block ends at the first line that is neither
+    blank nor indented — the footer (`最近:` / `更新:`) is never indented."""
+    lines = (text or "").replace("\r\n", "\n").splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith(DOING_PREFIX):
+            continue
+        end = index + 1
+        while end < len(lines) and (not lines[end].strip()
+                                    or lines[end][:1].isspace()):
+            end += 1
+        block = lines[index:end]
+        statuses = []
+        for ln in block[1:]:
+            m = DOING_STEP_RE.match(ln)
+            if m:
+                statuses.append(PROGRESS_BY_ICON[m.group(1)])
+        return {"title": line[len(DOING_PREFIX):].strip(),
+                "finished": bool(statuses)
+                            and all(status == "done" for status in statuses),
+                "lines": block}
+    return None
+
+
+def _strip_doing_sections(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].startswith(DOING_PREFIX):
+            index += 1
+            while index < len(lines) and (not lines[index].strip()
+                                          or lines[index][:1].isspace()):
+                index += 1
+            continue
+        out.append(lines[index])
+        index += 1
+    return out
+
+
+def _dashboard_strip_doing(text: str) -> str:
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    return "\n".join(_strip_doing_sections(lines))
+
+
+def _dashboard_body_footer(text: str) -> tuple[list[str], list[str]] | None:
+    """Split a rendered panel into (body, footer) at the `最近:`/`更新:` boundary.
+
+    The same walk as `_dashboard_patch_footer`: every wrapped note line is non-indented
+    and every task/step line is indented, so the first indented line above the footer is
+    where the body ends. A `正在做:` header also ends the walk — a section with no steps
+    has no indented line under it."""
+    lines = [line.rstrip() for line in (text or "").replace("\r\n", "\n").split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    if len(lines) < 2 or not lines[-1].startswith("更新: "):
+        return None
+    index = len(lines) - 1
+    while index > 0 and lines[index - 1].strip() \
+            and not lines[index - 1][0].isspace() \
+            and not lines[index - 1].startswith(DOING_PREFIX):
+        index -= 1
+    if index <= 0:
+        return None
+    return lines[:index], lines[index:]
+
+
+def _dashboard_footer(note: str | None, width: int,
+                      updated: str | None = None) -> list[str]:
+    tail: list[str] = []
+    if note:
+        tail.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
+    tail.append("更新: " + (updated or time.strftime("%Y-%m-%d %H:%M:%S")))
+    return tail
+
+
+def _task_section_end(lines: list[str], header: int) -> int:
+    """First line after the `子任务…` header that is not part of its body.
+
+    The subtask body is entirely indented; a `正在做:` header (and the footer) is not,
+    so the section must stop there — otherwise folding could swallow the new section."""
+    for index in range(header + 1, len(lines)):
+        if lines[index].startswith(DOING_PREFIX) \
+                or (lines[index].strip() and not lines[index][0].isspace()):
+            return index
+    return len(lines)
+
+
+def _task_rows(lines: list[str], header: int) -> list[tuple[int, str]]:
+    """(line index, icon) for every subtask row after `子任务…`.
+
+    Step rows use the same `N. icon` shape but are indented deeper; the shallowest
+    indentation inside the subtask body is the subtask level."""
+    rows: list[tuple[int, int, str]] = []
+    for index in range(header + 1, _task_section_end(lines, header)):
+        m = TASK_ROW_RE.match(lines[index])
+        if m:
+            rows.append((index, _disp_width(m.group(1)), m.group(2)))
+    if not rows:
+        return []
+    task_indent = min(indent for _, indent, _ in rows)
+    return [(index, icon) for index, indent, icon in rows if indent == task_indent]
+
+
+def _fold_done_task_blocks(lines: list[str], budget: int) -> list[str]:
+    """Fold finished subtask blocks until the body fits, never touching a `正在做:` block.
+
+    The dashboard state file is rendered text, so a short-form update that keeps an
+    existing task list has to fold at the text level. Done blocks go first — the running
+    ones and the new section always win — the same rule `_dashboard_render` uses."""
+    lines = list(lines)
+    header = next((i for i, line in enumerate(lines)
+                   if line.startswith("子任务")), None)
+    if header is None:
+        return lines
+    folded = 0
+    note_at = None
+    for i in range(header + 1, len(lines)):
+        m = FOLDED_TASKS_RE.match(lines[i])
+        if m:
+            folded = int(m.group(1))
+            note_at = i
+            break
+    while len(lines) > budget:
+        section_end = _task_section_end(lines, header)
+        rows = _task_rows(lines, header)
+        done_icon = PROGRESS_ICONS["done"]
+        victim = next(((i, icon) for i, icon in rows if icon == done_icon), None)
+        if victim is None:
+            break
+        start = victim[0]
+        end = next((i for i, _ in rows if i > start), section_end)
+        del lines[start:end]
+        folded += 1
+        line = f"  … 另有 {folded} 个已完成子任务（见最近记录）"
+        if note_at is None:
+            note_at = header + 1
+            lines.insert(note_at, line)
+        else:
+            lines[note_at] = line
+    return lines
+
+
+def _dashboard_patch_doing(text: str, block: list[str], *, width: int = 80,
+                           height: int | None = None, note: str | None = None,
+                           updated: str | None = None) -> str | None:
+    """Keep an existing panel's body verbatim and put `block` (a `正在做:` section, or
+    nothing) in front of a freshly rendered footer.
+
+    Every old section is removed first, so repeated short forms replace instead of
+    stacking. `block=[]` is how an all-done short form deletes the section without
+    touching the goal or the task list. Returns None when `text` is not a panel."""
+    body_only = _dashboard_body_footer(text)
+    if body_only is None:
+        return None
+    body, _footer = body_only
+    body = _strip_doing_sections(body)
+    tail = _dashboard_footer(note, width, updated)
+    lines = body + list(block)
+    if height:
+        lines = _fold_done_task_blocks(lines, max(6, int(height) - len(tail) - 1))
+    return "\n".join(line.rstrip() for line in lines + tail).rstrip() + "\n"
+
+
+def _short_form_panel(existing: str | None, title: str, steps: list[dict],
+                      goal: str | None, note: str | None, *, width: int,
+                      height: int, who: str) -> str:
+    """The short form (`title` + `steps`) against whatever panel is already on screen.
+
+    A live panel that has a goal or a subtask list is patched: its body is kept exactly
+    as rendered and the `正在做:` section is added at the end of the body (or removed
+    when every step is done). A panel already finished by the previous round
+    (`DASH_END_MARK`) starts a new round and falls back to the historical single-task
+    render; so does the first call, when no usable panel exists."""
+    block = [] if _short_form_finished(steps) else \
+        _doing_section_lines(title, steps, width)
+    old_round = False
+    if existing:
+        old_round = any(line in (DASH_END_MARK, DASH_STOP_MARK)
+                        for line in existing.splitlines())
+        if not old_round:
+            goal_in_panel = _dashboard_goal_text(existing)
+            if _dashboard_task_source(existing) is not None:
+                patched = _dashboard_patch_doing(
+                    existing, block, width=width, height=height, note=note)
+                if patched is not None:
+                    return patched
+            elif goal_in_panel or goal:
+                return _dashboard_render(
+                    goal or goal_in_panel, [], note, width=width, height=height,
+                    who=who, doing=block or None)
+    # Historical form: the short form is one doing subtask, never a recovered goal.
+    keep_goal = goal or (None if old_round or not existing
+                         else _dashboard_goal_text(existing))
+    return _dashboard_render(
+        keep_goal,
+        [{"title": title, "status": "doing", "summary": "", "steps": steps}],
+        note, width=width, height=height, who=who)
+
+
 def _dashboard_render_prep(goal: str | None, stage: str, activity: list[str],
                            note: str | None, *, width: int, updated: str,
-                           who: str, height: int | None) -> str:
+                           who: str, height: int | None,
+                           doing: list[str] | None = None) -> str:
     """The preliminary panel: what the agent is doing before a task list exists.
 
     There is deliberately no `子任务:` section and no DASH_END_MARK: the job is not
     decomposed yet, so "every subtask is done" cannot be true. The last line says the
     task list is still being prepared. `height` folds the *oldest* actions first; the
-    goal, stage and footer are never folded."""
+    goal, stage, the `正在做:` section and footer are never folded."""
     width = max(1, int(width))
     activity = list(activity)
+    doing_block = list(doing) if doing else []
     head = [_truncate_display("任务总览" + (f" · {who}" if who else ""), width)]
     head.append("-" * max(1, min(width, _disp_width(head[0]))))
     if goal:
@@ -6913,14 +7180,15 @@ def _dashboard_render_prep(goal: str | None, stage: str, activity: list[str],
     tail.append("任务清单尚未生成，正在梳理中…")
 
     if height:
-        budget = max(6, int(height) - len(head) - len(tail) - 1)
+        budget = max(6, int(height) - len(head) - len(tail)
+                     - len(doing_block) - 1)
         folded = 0
         while activity and len(body) > budget:
             activity = activity[1:]
             folded += 1
             body = activity_body(activity, folded)
 
-    lines = head + body + tail
+    lines = head + body + doing_block + tail
     return "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
 
 
@@ -6954,10 +7222,16 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
                       who: str = "", height: int | None = None,
                       stage: str | None = None,
                       activity: list[str] | None = None,
-                      source: str = "") -> str:
+                      source: str = "",
+                      doing: list[str] | None = None) -> str:
     """Render the human-readable panel: the overall goal, the subtask list (done ones
     collapsed to a one-line takeaway), the steps of whatever is running, and one recent
     note.
+
+    `doing` is an already-rendered `正在做:` section (see `_doing_section_lines`) placed
+    after the subtask list — or after the goal when there is no list — and before the
+    footer. It is never folded, and an unfinished one prevents DASH_END_MARK even when
+    every subtask is done: the panel must not hand the pane back while work is visible.
 
     `source` labels where the subtasks came from, e.g. `DSH todo · 3 分钟前`; it is
     rendered as `子任务 (DSH todo · 3 分钟前)`. The manual path leaves it empty and
@@ -6971,12 +7245,14 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
 
     Everything is measured with _disp_width and wrapped to `width`, so a narrow pane
     never overflows. When `height` is known the panel is capped to it by folding the
-    *earliest finished* subtasks first — the running ones and their steps always win.
+    *earliest finished* subtasks first — the running ones, their steps and the `doing`
+    section always win.
 
     A panel whose subtasks are all done gets `DASH_END_MARK` appended: the render loop
     prints without it and then exits, returning the pane to the shell."""
     width = max(1, int(width))
     updated = updated or time.strftime("%Y-%m-%d %H:%M:%S")
+    doing_block = list(doing) if doing else []
     head = [_truncate_display("任务总览" + (f" · {who}" if who else ""), width)]
     head.append("-" * max(1, min(width, _disp_width(head[0]))))
     if goal:
@@ -6987,13 +7263,14 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
         if stage_text or actions:
             return _dashboard_render_prep(
                 goal, stage_text or "正在梳理任务", actions, note,
-                width=width, updated=updated, who=who, height=height)
-        head.append("子任务: (等待 progress 更新…)")
-        tail = []
+                width=width, updated=updated, who=who, height=height,
+                doing=doing_block)
+        tail: list[str] = []
         if note:
             tail.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
         tail.append("更新: " + updated)
-        return "\n".join(head + tail).rstrip() + "\n"
+        body = doing_block or ["子任务: (等待 progress 更新…)"]
+        return "\n".join(head + body + tail).rstrip() + "\n"
 
     number_w = len(str(len(tasks)))
     icon_w = max(_disp_width(v) for v in PROGRESS_ICONS.values())
@@ -7004,20 +7281,23 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
     for index, task in enumerate(tasks, 1):
         blocks.append(_task_lines(index, task, width, number_w, icon_w, note_col))
 
-    tail: list[str] = []
+    tail = []
     if note:
         tail.extend(_wrap_display("最近: " + _progress_text(note, 300), width))
     tail.append("更新: " + updated)
 
-    all_done = bool(tasks) and all(task["status"] == "done" for task in tasks)
+    all_done = bool(tasks) and all(task["status"] == "done" for task in tasks) \
+        and not doing_block
 
     # Fold the earliest *finished* subtask blocks first when the pane is too short.
     # A single "… 另有 N 个已完成子任务" replacement line stands in for each fold.
     # blocks[0] is the header and blocks[i + 1] belongs to tasks[i]; folding drops
-    # the block and its task together so the two stay aligned.
+    # the block and its task together so the two stay aligned. The `doing` section is
+    # appended after the blocks and never folded.
     body = [line for block in blocks for line in block]
     if height:
-        budget = max(6, int(height) - len(head) - len(tail) - 1)
+        budget = max(6, int(height) - len(head) - len(tail)
+                     - len(doing_block) - 1)
         folded = 0
         while len(body) > budget:
             victim = next((i for i, task in enumerate(tasks)
@@ -7031,7 +7311,7 @@ def _dashboard_render(goal: str | None, tasks: list[dict], note: str | None, *,
         if folded:
             body.insert(1, f"  … 另有 {folded} 个已完成子任务（见最近记录）")
 
-    lines = head + body + tail
+    lines = head + body + doing_block + tail
     if all_done:
         lines.append(DASH_END_MARK)
     return "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
@@ -7066,9 +7346,12 @@ def _dashboard_patch_footer(text: str, note: str | None, *,
     if not any(line.startswith("子任务") for line in lines):
         return None
     i = len(lines) - 1
-    while i > 0 and lines[i - 1].strip() and not lines[i - 1][0].isspace():
+    while i > 0 and lines[i - 1].strip() and not lines[i - 1][0].isspace() \
+            and not lines[i - 1].startswith(DOING_PREFIX):
         i -= 1
-    if not (i > 0 and lines[i - 1].strip() and lines[i - 1][0].isspace()):
+    if not (i > 0 and lines[i - 1].strip()
+            and (lines[i - 1][0].isspace()
+                 or lines[i - 1].startswith(DOING_PREFIX))):
         return None
     tail = (lines[i:-1] if note is None
             else _wrap_display("最近: " + _progress_text(note, 300), width))
@@ -11709,8 +11992,11 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
 
     `steps` is a list of objects: `{"text": "...", "status": "done|doing|todo",
     "note": "..."}` (a plain string is accepted as a todo step; `note` is optional).
-    Passing `title` + `steps` without `tasks` is the short form for a single running
-    subtask and stays supported; it takes precedence over `stage`/`activity`.
+    Passing `title` + `steps` without `tasks` is the short form: it adds a `正在做:`
+    section under the existing goal and subtask list (replacing any previous section),
+    and removes that section once every step is done. On the first call, when no panel
+    exists, the historical single doing-subtask form is kept. It takes precedence over
+    `stage`/`activity`.
     `note` is one short recent-information line, e.g. `699 passed / 7 failed`.
 
     When every subtask is `done` the render loop stops on purpose and the pane returns
@@ -11750,6 +12036,8 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
     source = ""
     dsh_note = ""
     clean_title = _progress_text(title, 300)
+    short_form = tasks is None and bool(clean_title)
+    short_steps = _progress_steps(steps) if short_form else []
     if tasks is None and not clean_title:
         dsh_tasks, dsh_label = _read_dsh_todos(tag)
         if dsh_tasks:
@@ -11761,17 +12049,14 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
         # A task list ends the preliminary phase: never carry stage/activity into it.
         stage_text, activity_lines = "", []
     else:
-        if clean_title:
-            # 兼容旧形态：title + steps 就是「一个正在做的子任务」，title 不当总目标用。
-            parsed = [{"title": clean_title, "status": "doing", "summary": "",
-                       "steps": _progress_steps(steps)}]
-            goal_text = ""
+        if short_form:
+            # 短格式优先于预备期；如果面板上已有总目标/清单，保留它们，只加段落。
             stage_text, activity_lines = "", []
         elif not (stage_text or activity_lines):
             raise ValueError("progress 需要 tasks 数组（子任务列表），或 title+steps，"
                              "或 stage/activity（预备期）"
                              + (f"（{dsh_note}）" if dsh_note else ""))
-    prep_mode = not parsed and bool(stage_text or activity_lines)
+    prep_mode = not parsed and not short_form and bool(stage_text or activity_lines)
     async with _tag_lock(tag):
         async with Page() as p:
             s, target_err = await _dash_target(p, session, tag)
@@ -11803,14 +12088,22 @@ async def progress(title: str | None = None, steps: list[dict] | None = None,
                         "（创建可能失败）。任务不受影响；请把这一行报告给用户。")
             borrowed = dash["state"] == TMUX_CONTROL_STATE
             width = max(1, int(dash.get("width") or 80) - 1)
-            text = _dashboard_render(goal_text, parsed, note, width=width,
-                                     height=int(dash.get("height") or 24),
-                                     who=owner, stage=stage_text,
-                                     activity=activity_lines, source=source)
+            height = int(dash.get("height") or 24)
             dash_window = next((w for w in windows if w["id"] == dash["window"]), None)
+            window_name = dash_window["name"] if dash_window else None
+            if short_form:
+                existing = await _tmux_dash_read(
+                    p, s, tm, dash, owner, window_name)
+                text = _short_form_panel(existing, clean_title, short_steps,
+                                         goal_text, note, width=width,
+                                         height=height, who=owner)
+            else:
+                text = _dashboard_render(goal_text, parsed, note, width=width,
+                                         height=height, who=owner,
+                                         stage=stage_text,
+                                         activity=activity_lines, source=source)
             wrote, why = await _tmux_dash_write(
-                p, s, tm, dash, text, owner,
-                dash_window["name"] if dash_window else None)
+                p, s, tm, dash, text, owner, window_name)
             if not wrote:
                 return (f"[{s['name']}] 面板失效：{why}。任务不受影响，但这块 dashboard "
                         "已经不会再更新了；请把这一行报告给用户。最可能的原因是带外通道"
