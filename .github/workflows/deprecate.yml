@@ -96,6 +96,21 @@ jobs:
                 continue
               fi
               echo "   当前元数据：$(printf '%s' "$meta" | tr '\n' ' ')"
+              # registry 对「已经废弃且文案与本次相同」的版本会拒绝整包 PUT 并返回 422，
+              # 所以这里先比对现有 deprecated 值，一致就当成已完成直接跳过 —— 重跑本工作流
+              # 因此可以重复执行而不报错。
+              current="$(printf '%s' "$meta" | node -e '
+                let s = ""
+                process.stdin.on("data", d => { s += d })
+                process.stdin.on("end", () => {
+                  try { process.stdout.write(String(JSON.parse(s).deprecated || "")) }
+                  catch { process.stdout.write("") }
+                })
+              ')"
+              if [ "$current" = "$INPUT_MESSAGE" ]; then
+                echo "   已废弃且文案一致，跳过"
+                continue
+              fi
               if out="$(npm deprecate "${name}@${v}" "$INPUT_MESSAGE" --loglevel=http 2>&1)"; then
                 echo "   已标记废弃"
               else
