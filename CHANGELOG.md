@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.14 - 2026-12-15
+
+### Changed
+- **The tmux version-gate question is now asked inside the tab, with a countdown, and
+  the window is brought to that tab first.** A host whose `tmux` is missing or older
+  than the required version used to get a plain text note that scrolled away; it now
+  gets a live prompt in the tab: the verdict first, then one line the user can type or
+  paste, then an in-place countdown. Only `y` upgrades or installs — Enter, any other
+  input, or the countdown running out cancels and keeps plain mode, so nothing is
+  installed without a deliberate yes. The prompt is a real interactive read
+  (`read -t 1` inside a subshell), not a fixed sleep, so an answer is acted on
+  immediately. The decision is remembered per host for 24 hours in
+  `LOCK_DIR/<host>.tmuxdecision` (keyed by address, or `local` for local tabs), so a
+  new tab, a different `session_tag` or a temporary connection does not re-ask.
+  `TERMIUS_TMUX_ASK=always` re-asks on the next attempt, `off` stops asking entirely,
+  and `TERMIUS_TMUX_ASK_SECONDS` changes the countdown (default 60).
+- **Asking switches Termius to that tab, wherever the user currently is.** Dispatching
+  `ACTIVATE_TAB` alone only moves the Redux field and leaves the visible route behind,
+  so `bridge.js` dispatches `OPEN_TAB` — the local action the tab bar's own click goes
+  through — and waits until both `state.terminal.activeTabId` and
+  `navigation.localPath` point at the tab before reporting success. A tab in another
+  Termius main window, an unknown tab, or a bridge without the method degrades to one
+  spoken sentence naming the reason; the question itself still runs, and the reason is
+  still reported when the install succeeds. The ordinary task-to-pane allocation
+  (`_tmux_focus_follow`) is unchanged, and the question bytes still go to the pane that
+  asked.
+
 ## 0.5.13 - 2026-12-15
 
 ### Fixed
