@@ -80,6 +80,19 @@ test('plugin.json 声明与目录结构一致', () => {
   assert.ok(manifest.skills.includes('./'), 'skills 需要包含 ./ 才会扫描 skills/ 目录')
 })
 
+// Claude Code 判定插件版本时只看 .claude-plugin/plugin.json 的 version，
+// 不看 marketplace.json 也不看 package.json。这份清单与 package.json 一旦漂移，
+// 每次更新都会因为「清单说还是旧版本」而被静默丢弃，用户端始终停在老代码上。
+test('插件清单版本与 package.json 同步（Claude Code 按此判定是否需要更新）', () => {
+  const pkg = readJson(join(PACKAGE_ROOT, 'package.json'))
+  const manifest = readJson(join(PACKAGE_ROOT, '.claude-plugin', 'plugin.json'))
+  assert.equal(
+    manifest.version,
+    pkg.version,
+    'plugin.json 的 version 必须等于 package.json 的 version，否则 Claude Code 会把新包当成旧版本丢弃',
+  )
+})
+
 test('.mcp.json 指向插件内的启动器，且不硬编码绝对路径', () => {
   const config = readJson(join(PACKAGE_ROOT, '.mcp.json'))
   const server = config.mcpServers.termius
