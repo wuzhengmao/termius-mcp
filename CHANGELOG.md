@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.5.12 - 2026-12-15
+
+### Fixed
+- **The short form no longer wipes the goal and the subtask list.** `progress` called
+  with `title` + `steps` and no `tasks` used to re-render the whole panel: the goal
+  line was cleared and the entire subtask list replaced by that single entry, so one
+  short-form call destroyed a list that could not be recovered. The panel body is now
+  kept byte for byte and the short form becomes its own `正在做: <title>` section,
+  placed after the subtask section and before the footer. Repeated short forms replace
+  that section rather than stacking, and once every step is done only the section is
+  removed -- the goal and the subtask list stay untouched. The automatic refresh path
+  carries an unfinished section across a refresh and drops a finished one. With no
+  existing panel, or a panel already finished by the previous round (`DASH_END_MARK`),
+  the historical single-doing-subtask render is unchanged. Height folding is confined
+  to the subtask section, so section steps are never folded away as subtasks.
+
+## 0.5.11 - 2026-12-15
+
+### Added
+- **The dashboard subtask list can come from DSH `todo_write`.** When the DeepSeek
+  Harness plugin spawns the server it now injects `TERMIUS_TODO_DIR` and writes the
+  session's todo table to `dsh-todo-<tag>.json` (atomic temp file + rename) by
+  listening to `tools/result`. A `progress` call without `tasks` reads that file
+  (6 h TTL, 256 KB / 40 item caps; a corrupt, oversized or invalid file degrades
+  silently to "cannot parse", and an expired one is ignored but never deleted), and
+  automatic refresh rebuilds the subtask section from it. A manually supplied list
+  still wins: the refresh only replaces the footer in that case. The panel labels the
+  source `子任务 (DSH todo · N 分钟前)` while a manual list keeps the plain
+  `子任务:` header. An explicit `tasks` argument remains highest priority. The
+  claude-code plugin sets no such variable and behaves as before.
+
+### Fixed
+- **The plugin `apply()` failed on every load.** Cordis `Context` is inject-only, so
+  reading `ctx.sessions` threw `cannot get property "sessions" without inject` while
+  the listener arguments were being evaluated, and no listener was ever attached. It
+  now reads `ctx.get('sessions')` and treats an absent registry as "skip the check"
+  instead of refusing to write.
+- **The todo file was never written.** `exec.agent.session.cwd` does not exist on a
+  real DSH session (it carries `log` / `header` / `derived` event fields), so the tag
+  was always empty. The authoritative source is now
+  `workingDirectory.get(session)`, falling back to `session.cwd`, and to a silent
+  "no tag" only when neither yields a directory.
+
 ## 0.5.10 - 2026-12-14
 
 ### Added
