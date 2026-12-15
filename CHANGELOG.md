@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.13 - 2026-12-15
+
+### Fixed
+- **The tmux version-gate upgrade note now reaches `run_on_host` and
+  `run_script(host=...)` callers.** `_connect_tab(..., tmux=True)` already probed and
+  produced the gate note, but both paths dropped the `tmux` part of the result: an old
+  or unreadable `tmux -V` stayed invisible until the caller happened to run
+  `connect_host`. The note now travels with the tmux info into the per-host result
+  block of `run_on_host` (tagged and temporary tabs) and into the `run_script` result.
+  A supported version still adds no line at all. The verdict is recorded per tab in
+  `LOCK_DIR/<tab>.tmuxgate` (separate from `.tmux`, which only exists after a real
+  attach), so the same tab is told the same old/unknown verdict once; a different tab
+  is announced on its own first run. The record is removed with the tab, alongside the
+  other per-tab state files.
+
 ## 0.5.12 - 2026-12-15
 
 ### Fixed

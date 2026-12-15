@@ -47,7 +47,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.12"
+__version__ = "0.5.13"
 
 
 def _server_banner() -> str:
@@ -1065,7 +1065,8 @@ def _forget_tab(tab_id: str) -> None:
     """Remove the per-tab state files after a successful close, so a later connect_host
     cannot reuse a dead tab or inherit its claim/shell/dirty state."""
     for path in (_opened_path(tab_id), _claim_path(tab_id), _dirty_path(tab_id),
-                 _shell_path(tab_id), _tmux_path(tab_id), _shared_path(tab_id)):
+                 _shell_path(tab_id), _tmux_path(tab_id), _shared_path(tab_id),
+                 _tmux_gate_path(tab_id)):
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
     with contextlib.suppress(OSError):
@@ -1566,7 +1567,7 @@ def _sweep_markers(sessions: list[dict], partial: bool = False,
         live = {s["id"] for s in sessions}
         stale = [f for f in LOCK_DIR.iterdir()
                  if f.suffix in (".opened", ".claim", ".lock", ".dirty", ".shell",
-                                 ".tmux", ".shared")
+                                 ".tmux", ".shared", ".tmuxgate")
                  and TAB_STEM.match(f.stem) and f.stem not in live]
     except OSError:
         return
@@ -2696,6 +2697,11 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                 _require_claim(live, tag)
                 out = await _exec(p, live, command, timeout, sudo=sudo)
                 _touch_claim(live, tag)
+    # 连接时探测到的版本门控提示不能跟着 r 一起丢掉：放到 out 上带出去，由
+    # _run_on_host_tagged 拼进该 host 自己的输出块。
+    gate_note = _tmux_gate_broadcast(s["id"], r.get("tmux"))
+    if gate_note:
+        out["tmux_gate_note"] = gate_note
     return out, s, dash_note
 
 
@@ -2728,6 +2734,9 @@ async def _run_one_temp_host(name: str, command: str, timeout: int,
             else:
                 async with _tab_lock(live):
                     out = await _exec(p, live, command, timeout, sudo=sudo)
+            gate_note = _tmux_gate_broadcast(live["id"], r.get("tmux"))
+            if gate_note:
+                out["tmux_gate_note"] = gate_note
         except Exception as e:
             err = e
         finally:
@@ -2836,8 +2845,9 @@ async def _run_on_host_temp(names: list[str], command: str, timeout: int, sudo: 
                 continue
             ok += 1
             body = _cap(out["body"], cap) if out["body"] else "(no output)"
+            gate_note = out.get("tmux_gate_note") or ""
             blocks.append(f"=== {label} [{s['id'][:8]}]" + _rc_bit(out) + f"; {note}\n"
-                          + body)
+                          + body + (f"\n{gate_note}" if gate_note else ""))
     head = f"{len(names)} host(s), {ok} ok, {failed} failed"
     if repeat > 1:
         head += f", {repeat} rounds {interval}s apart"
@@ -2880,8 +2890,10 @@ async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo
                     blocks.append(f"=== {label} FAILED: {e}")
                     continue
                 ok += 1
+                gate_note = out.get("tmux_gate_note") or ""
                 blocks.append(f"=== {label} [{s['id'][:8]}]" + _rc_bit(out) + "\n"
                               + (_cap(out["body"], cap) if out["body"] else "(no output)")
+                              + (f"\n{gate_note}" if gate_note else "")
                               + (f"\n{dash_note}" if dash_note else ""))
     finally:
         if not keep:
@@ -2940,14 +2952,18 @@ def _one_line(value: str | None, what: str) -> str | None:
 async def _target(host: str | None, session: str | None, timeout: int, keep: bool = False,
                   tag: str | None = None, temp: bool = False,
                   create_local: bool = False, ready: bool = False,
-                  tmux: bool = False):
+                  tmux: bool = False, gate_sink: list | None = None):
     """Yield (page, tab) for a saved host, a tab this tag claimed, or a tag's own idle
     tab when neither is named.
 
     `temp=True` opens a one-shot tab (host required, or local when create_local) and
     closes it in this context's finally, even on failure. `tag` scopes every lookup and
     claim. The tab lock is held throughout, so a multi-step transfer cannot be
-    interleaved with another caller's command."""
+    interleaved with another caller's command.
+
+    `gate_sink`, when given, collects (tab id, tmux info) from a host connection so the
+    caller can broadcast the version-gate note after its own work has succeeded; a
+    probe result must not be recorded as told when the result never reaches the user."""
     if (host is None) == (session is None):
         if not (create_local and host is None and session is None):
             raise ValueError("pass exactly one of host= (a saved Termius host, connected "
@@ -2962,6 +2978,8 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                                        wait=min(CONNECT_WAIT_MAX, max(10, timeout)),
                                        tmux=tmux)
                 s = r["s"]
+                if gate_sink is not None:
+                    gate_sink.append((s["id"], r.get("tmux")))
                 if not s["connected"] or r.get("prompt_error"):
                     reason = (r.get("trouble") if not s["connected"] else None) \
                         or r.get("prompt_error") or "read_terminal to see why"
@@ -3007,6 +3025,8 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
             r = await _connect_tab(host, probe=False, tag=tag,
                                    wait=min(CONNECT_WAIT_MAX, max(10, timeout)),
                                    tmux=tmux)
+            if gate_sink is not None:
+                gate_sink.append((r["s"]["id"], r.get("tmux")))
             # Same rule as run_on_host: release only a claim this call created. Set
             # before the connected check, so a tab that never comes up does not leave
             # this call's claim sitting on it for the next quarter of an hour.
@@ -3680,9 +3700,12 @@ async def run_script(script: str | None = None, local_path: str | None = None,
             raise ValueError("interpreter is empty")
         runner = " ".join(shlex.quote(w) for w in words) + f" {q}"
     dash_note = ""
+    gate_infos: list = []
+    gate_note = ""
     async with _tag_lock(tag):
         async with _target(host, session, timeout, keep, tag=tag, temp=not tag,
-                           create_local=True, ready=True, tmux=True) as (p, s):
+                           create_local=True, ready=True, tmux=True,
+                           gate_sink=gate_infos) as (p, s):
             tm = _read_tmux(s["id"], tag)
             dash_note = ""
             if tm is not None and tag is not None:
@@ -3737,9 +3760,15 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                     raise ValueError(f"run_script runs POSIX scripts on a POSIX shell and "
                                      f"PowerShell scripts on a local PowerShell tab; this tab is "
                                      f"{_shell_name(shell)}")
+            # 脚本已经成功执行，提示才算送到；在这里播报，临时 tab 尚未关闭，去重
+            # 记录不会写在一个随即被 _forget_tab 清掉的 tab 上。
+            gate_note = "\n".join(
+                n for n in (_tmux_gate_broadcast(tid, info)
+                            for tid, info in gate_infos) if n)
     note = _temp_note(s, not tag)
     return (_fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
-            + (f"\n{dash_note}" if dash_note else ""))
+            + (f"\n{dash_note}" if dash_note else "")
+            + (f"\n{gate_note}" if gate_note else ""))
 
 
 @mcp.tool(annotations=READ)
@@ -5850,6 +5879,46 @@ def _tmux_stamp(out: dict, tm: dict) -> dict:
 
 def _tmux_path(tab_id: str) -> Path:
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".tmux")
+
+
+def _tmux_gate_path(tab_id: str) -> Path:
+    """这个 tab 上一次已播报过的版本门控判定。与 `.tmux` 分开：`.tmux` 只在真正
+    承载后才写，门控失败时没有任何会话状态可记，判定却仍然需要去重。"""
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".tmuxgate")
+
+
+def _tmux_gate_broadcast(tab_id: str, info: dict | None) -> str:
+    """把一次探测得到的版本门控升级提示交给调用方；同一 tab 同一判定只给一次。
+
+    只有 `_tmux_enter_mode` 在门控失败时写下的 `gate` 才算判定：复用 tab 的
+    “不重复探测” 之类提示没有探测过版本，不能拿去和门控文案混为一谈。判定按
+    tab 记录，不按 session_tag 记录——共享 tab 上的多个身份看到的是同一份版本。
+    写入失败只放弃去重，绝不吞掉这次提示。"""
+    gate = info.get("gate") if isinstance(info, dict) else None
+    if not isinstance(gate, dict):
+        # 也认旧形状：探测到了版本、没有承载状态、也没有错误，只可能是门控失败
+        # （复用 tab 的提示没有版本；已在 tmux 模式一定带 state；异常一定带 error）。
+        version = info.get("version") if isinstance(info, dict) else None
+        gate = (_tmux_host_gate(version)
+                if version is not None and not info.get("state")
+                and not info.get("error") else None)
+    if not isinstance(gate, dict) or gate.get("kind") not in ("old", "unknown"):
+        return ""
+    record = {"kind": gate["kind"], "version": gate.get("version"), "at": time.time()}
+    path = _tmux_gate_path(tab_id)
+    try:
+        last = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        last = None
+    if isinstance(last, dict) and last.get("kind") == record["kind"] \
+            and last.get("version") == record["version"]:
+        return ""
+    try:
+        LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _write_json(path, record, ".gtmp")
+    except OSError:
+        pass
+    return str(gate.get("note") or "").strip()
 
 
 # 会话级字段跟着 tab 走；其余字段属于某个客户端身份，存在 `work` 分节里。多个客户端
@@ -8640,7 +8709,9 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
     if not gate["ok"]:
         # 未安装 / 版本过低 / 无法识别都在这里回退 plain。低于 3.0 与缺失的提示
         # 必须分开（见 _tmux_host_gate），绝不能让旧版本静默进入 tmux 模式。
-        return {"version": gate["version"], "state": None, "note": gate["note"]}
+        # `gate` 原样带出去：run_on_host / run_script 要靠它判断是否值得播报升级提示。
+        return {"version": gate["version"], "state": None, "note": gate["note"],
+                "gate": gate}
     # 主机是不是 WSL 得从执行端再确认一次：Windows 上 shell 本身就是 WSL bash 的
     # local tab 会让探测报"原生 Linux"，而本进程的 PATH 里没有 tmux。
     host_wsl = _tmux_host_wsl(s, shell, info)

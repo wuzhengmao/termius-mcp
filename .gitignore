@@ -14,3 +14,6 @@ plugins/claude-code/skills/termius-remote-ops/SKILL.md
 
 # DSH 内部实现取证用的临时提取目录（本地参考，不随仓库走）
 .tmp-dshdoc/
+
+# 本机构建 tmux RPM 的脚手架与源码包（体积大，产物另行分发）
+.build-cache/
