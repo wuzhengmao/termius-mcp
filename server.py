@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
-import gzip
 import hashlib
 import json
 import math
@@ -48,7 +47,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.15"
+__version__ = "0.5.18"
 
 
 def _server_banner() -> str:
@@ -5403,30 +5402,33 @@ TMUX_PROBE_TIMEOUT = 12
 TMUX_HOST_MIN_VERSION = (3, 0)
 TMUX_HOST_MIN_VERSION_TEXT = "3.0"
 # 源码编译安装 tmux 的固定版本与下载地址：升级时只改这一段，不要散进命令字符串。
-# tmux 3.3a 的发布包自带 configure，不需要 autoconf/bison（它们在依赖里只为兼容
+# tmux 3.8a 的发布包自带 configure，不需要 autoconf/bison（它们在依赖里只为兼容
 # 其他发行版，缺了也能编译）。
-TMUX_SRC_VERSION = "3.3a"
+TMUX_SRC_VERSION = "3.8a"
 TMUX_SRC_URL = ("https://github.com/tmux/tmux/releases/download/"
                 + TMUX_SRC_VERSION + "/tmux-" + TMUX_SRC_VERSION + ".tar.gz")
 # libevent 是 tmux 的硬依赖。发行版没有开发包（或版本过老、configure 不认）时
-# 自己编译；2.1.12-stable 同时满足 tmux 3.x 各版本的下限。
-LIBEVENT_SRC_VERSION = "2.1.12-stable"
+# 自己编译；2.1.13-stable 同时满足 tmux 3.x 各版本的下限。
+LIBEVENT_SRC_VERSION = "2.1.13-stable"
 LIBEVENT_SRC_URL = ("https://github.com/libevent/libevent/releases/download/"
                     "release-" + LIBEVENT_SRC_VERSION + "/libevent-"
                     + LIBEVENT_SRC_VERSION + ".tar.gz")
 TMUX_LIBEVENT_MIN_TEXT = "2.0.10"
 # ncurses 同理：没有 curses.h / -lncurses 时自己编译（关掉 widec，产出 tmux 认的
 # libncurses.so；--with-termlib 顺带产出 libtinfo）。
-NCURSES_SRC_VERSION = "6.4"
+NCURSES_SRC_VERSION = "6.5"
 NCURSES_SRC_URL = ("https://ftp.gnu.org/gnu/ncurses/ncurses-"
                    + NCURSES_SRC_VERSION + ".tar.gz")
 TMUX_SRC_PREFIX = "/usr/local"
 TMUX_SRC_BUILD_DIR = "/tmp/kc-tmux-build"
 # 三个源码包的官方 SHA256。源码编译会把内容直接跑成 root 权限的构建脚本，必须
 # 校验；镜像 / 预置目录里的文件同样按它核对。
-LIBEVENT_SRC_SHA256 = "92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb"
-TMUX_SRC_SHA256 = "e4fd347843bd0772c4f48d6dde625b0b109b7a380ff15db21e97c11a4dcdf93f"
-NCURSES_SRC_SHA256 = "6931283d9ac87c5073f30b6290c4c75f21632bb4fc3603ac8100812bed248159"
+LIBEVENT_SRC_SHA256 = "f7e9383b8c0baa81b687e5b5eecc01beefaf1b19b64151d95ed61647fe7a315c"
+TMUX_SRC_SHA256 = "fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9"
+NCURSES_SRC_SHA256 = "136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6"
+# 本机（MCP server 所在机器）的源码包缓存。装离线目标机时先缓存、再经 SFTP
+# 投递；KC_TMUX_CACHE_DIR 可整体重定向，删掉该目录即可清理缓存。
+TMUX_SRC_CACHE_ENV = "KC_TMUX_CACHE_DIR"
 # 直连 GitHub 资产在部分网络（含本机实测的 Kylin 主机）会被截断；只在直连失败后
 # 才用镜像前缀 + 完整 URL 重试一次，并且同样做 SHA256 校验。KC_TMUX_MIRROR 可覆盖，
 # 设为空串即禁用。内网/离线环境也可以把三个 tar.gz 预置到 KC_TMUX_SRC_DIR 指向的
@@ -12813,7 +12815,7 @@ async def install_tmux(host: str | None = None, session: str | None = None,
 
     Default is a layered installer run as root: the distro package manager first; if it
     cannot provide tmux >= 3.0, the build dependencies are installed and tmux is built
-    from source (tmux 3.3a), compiling libevent 2.1.12-stable and/or ncurses 6.4 as well
+    from source (tmux 3.8a), compiling libevent 2.1.13-stable and/or ncurses 6.5 as well
     when the distro has no development headers for them. Every layer re-probes the real
     `tmux -V`, and the install only counts as successful when the probed version is
     >= 3.0 -- an installer that exits 0 while tmux is still 2.9 is reported as a failure
@@ -12821,6 +12823,14 @@ async def install_tmux(host: str | None = None, session: str | None = None,
     used for `sudo`; without a saved password or with passwordless sudo unavailable the
     failure is reported, not hidden. On Windows the install runs inside WSL, never
     natively.
+    The source tarballs are downloaded and cached on THIS machine first (see
+    KC_TMUX_CACHE_DIR; delete that directory to clear it), then delivered over Termius'
+    SFTP channel -- so a target with no outside network still installs. Only when this
+    machine cannot fetch them either does the target download for itself.
+    Environment overrides are read on this machine and forwarded to the installer:
+    KC_TMUX_SRC_VERSION / KC_TMUX_LIBEVENT_VERSION / KC_TMUX_NCURSES_VERSION (and the
+    matching _URL / _SHA256), KC_TMUX_MIRROR, KC_TMUX_HEARTBEAT and KC_TMUX_VERBOSE=1
+    (full raw build log).
     Offline: pass `package_path` (a local .deb/.rpm/.tar.gz) or `package_url` (fetched on
     the host), and it is uploaded/installed instead of the layered installer; it is held
     to the same >= 3.0 check afterwards.
@@ -12941,33 +12951,101 @@ _TMUX_INSTALLER_TEMPLATE = r'''#!/bin/sh
 set -u
 MIN_MAJOR=@MIN_MAJOR@
 MIN_MINOR=@MIN_MINOR@
-TMUX_SRC_VER='@TMUX_SRC_VER@'
-TMUX_SRC_URL='@TMUX_SRC_URL@'
-LIBEVENT_VER='@LIBEVENT_VER@'
-LIBEVENT_URL='@LIBEVENT_URL@'
+# 版本 / URL / 校验和都可以用环境变量覆盖；只覆盖版本时按上游命名规则推导 URL，
+# 并且因为内置 SHA256 不再适用而默认跳过校验（显式传 _SHA256 才校验）。
+TMUX_SRC_VER="${KC_TMUX_SRC_VERSION:-@TMUX_SRC_VER@}"
+if [ -n "${KC_TMUX_SRC_URL:-}" ]; then
+  TMUX_SRC_URL=$KC_TMUX_SRC_URL
+elif [ "$TMUX_SRC_VER" = '@TMUX_SRC_VER@' ]; then
+  TMUX_SRC_URL='@TMUX_SRC_URL@'
+else
+  TMUX_SRC_URL="https://github.com/tmux/tmux/releases/download/$TMUX_SRC_VER/tmux-$TMUX_SRC_VER.tar.gz"
+fi
+LIBEVENT_VER="${KC_TMUX_LIBEVENT_VERSION:-@LIBEVENT_VER@}"
+if [ -n "${KC_TMUX_LIBEVENT_URL:-}" ]; then
+  LIBEVENT_URL=$KC_TMUX_LIBEVENT_URL
+elif [ "$LIBEVENT_VER" = '@LIBEVENT_VER@' ]; then
+  LIBEVENT_URL='@LIBEVENT_URL@'
+else
+  LIBEVENT_URL="https://github.com/libevent/libevent/releases/download/release-$LIBEVENT_VER/libevent-$LIBEVENT_VER.tar.gz"
+fi
 LIBEVENT_MIN='@LIBEVENT_MIN@'
-NCURSES_VER='@NCURSES_VER@'
-NCURSES_URL='@NCURSES_URL@'
+NCURSES_VER="${KC_TMUX_NCURSES_VERSION:-@NCURSES_VER@}"
+if [ -n "${KC_TMUX_NCURSES_URL:-}" ]; then
+  NCURSES_URL=$KC_TMUX_NCURSES_URL
+elif [ "$NCURSES_VER" = '@NCURSES_VER@' ]; then
+  NCURSES_URL='@NCURSES_URL@'
+else
+  NCURSES_URL="https://ftp.gnu.org/gnu/ncurses/ncurses-$NCURSES_VER.tar.gz"
+fi
 MIRROR='@MIRROR@'
-LIBEVENT_SHA='@LIBEVENT_SHA@'
-TMUX_SHA='@TMUX_SHA@'
-NCURSES_SHA='@NCURSES_SHA@'
+LIBEVENT_SHA="${KC_TMUX_LIBEVENT_SHA256-@LIBEVENT_SHA@}"
+TMUX_SHA="${KC_TMUX_SRC_SHA256-@TMUX_SHA@}"
+NCURSES_SHA="${KC_TMUX_NCURSES_SHA256-@NCURSES_SHA@}"
+[ "$TMUX_SRC_VER" != '@TMUX_SRC_VER@' ] && [ -z "${KC_TMUX_SRC_SHA256+x}" ] && TMUX_SHA=''
+[ "$LIBEVENT_VER" != '@LIBEVENT_VER@' ] && [ -z "${KC_TMUX_LIBEVENT_SHA256+x}" ] && LIBEVENT_SHA=''
+[ "$NCURSES_VER" != '@NCURSES_VER@' ] && [ -z "${KC_TMUX_NCURSES_SHA256+x}" ] && NCURSES_SHA=''
 PREFIX="${KC_TMUX_PREFIX:-@PREFIX@}"
 BD="${KC_TMUX_BUILD_DIR:-@BUILD_DIR@}"
 SRC_DIR="${KC_TMUX_SRC_DIR:-}"
-MIRROR="${KC_TMUX_MIRROR:-$MIRROR}"
+MIRROR="${KC_TMUX_MIRROR-$MIRROR}"
+# KC_TMUX_VERBOSE=1 输出全量原始构建日志（默认只显示编译单元摘要 + 心跳）。
+VERBOSE="${KC_TMUX_VERBOSE:-0}"
+# 源码包已由 MCP server 投递时置 1：目标机不允许再联网下载，离线安装因此可验证。
+FORCE_OFFLINE="${KC_TMUX_FORCE_OFFLINE:-0}"
+# 连续无输出超过这么多秒就打印一行心跳（验收要求 <= 20 秒，默认 10）。
+HEARTBEAT="${KC_TMUX_HEARTBEAT:-10}"
+case $HEARTBEAT in ''|*[!0-9]*) HEARTBEAT=10 ;; esac
+[ "$HEARTBEAT" -lt 1 ] && HEARTBEAT=1
 say() { printf '[termius-mcp] %s\n' "$*"; }
 mark() { printf 'KCSTAGE|%s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
+now() { date +%s 2>/dev/null || echo 0; }
+fmt_dur() {
+  _s=${1:-0}
+  case $_s in ''|*[!0-9]*) _s=0 ;; esac
+  if [ "$_s" -ge 60 ]; then printf '%dm%02ds' $((_s / 60)) $((_s % 60))
+  else printf '%ds' "$_s"; fi
+}
+human_size() {
+  _b=${1:-0}
+  case $_b in ''|*[!0-9]*) _b=0 ;; esac
+  if have awk; then
+    awk -v b="$_b" 'BEGIN { if (b >= 1048576) printf "%.1f MB", b / 1048576;
+      else if (b >= 1024) printf "%.1f KB", b / 1024; else printf "%d B", b }'
+  else printf '%s B' "$_b"; fi
+}
+pct() {
+  _g=${1:-0}; _t=${2:-0}
+  case $_g in ''|*[!0-9]*) _g=0 ;; esac
+  case $_t in ''|*[!0-9]*) _t=0 ;; esac
+  if [ "$_t" -gt 0 ]; then printf '%s' $((_g * 100 / _t)); else printf '?'; fi
+}
 JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 case $JOBS in ''|*[!0-9]*) JOBS=2 ;; esac
 [ "$JOBS" -gt 8 ] && JOBS=8
 TO=''
 have timeout && TO='timeout 300'
-cleanup() { rm -rf "$BD"; }
+BUILD_PID=''
+cleanup() {
+  [ -n "$BUILD_PID" ] && kill "$BUILD_PID" 2>/dev/null
+  rm -rf "$BD"
+}
+T_START=$(now)
+S_NAME=''
+S_T0=$T_START
+stage_begin() { S_NAME=$1; S_T0=$(now); }
+stage_end() {
+  S_SECS=$(( $(now) - S_T0 ))
+  say "阶段完成：$S_NAME，耗时 $(fmt_dur "$S_SECS")"
+  mark "time|$S_NAME|$S_SECS"
+}
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 say "安装器启动：目标 tmux >= $MIN_MAJOR.$MIN_MINOR；构建目录 $BD"
+[ -z "$TMUX_SHA" ] && say "tmux $TMUX_SRC_VER：没有内置/指定的 SHA256，跳过源码包校验"
+[ -z "$LIBEVENT_SHA" ] && say "libevent $LIBEVENT_VER：没有内置/指定的 SHA256，跳过源码包校验"
+[ -z "$NCURSES_SHA" ] && say "ncurses $NCURSES_VER：没有内置/指定的 SHA256，跳过源码包校验"
 mkdir -p "$BD" || { say "无法创建构建目录 $BD"; mark 'result|failed|setup'; exit 1; }
 
 vraw() {
@@ -12977,16 +13055,26 @@ vraw() {
   if [ $# -ge 2 ]; then printf '%s' "$2"; else printf 'none'; fi
 }
 vnum() {
-  printf '%s\n' "$1" | sed -n 's/^next-//; s/^[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1.\2/p' | head -1
+  # 任意段数：2.1.13-stable / 6.5 / 3.8a / next-3.4 -> 2.1.13 / 6.5 / 3.8 / 3.4
+  printf '%s\n' "$1" | sed -n 's/^[^0-9]*\([0-9][0-9]*\)\.\([0-9][0-9]*\)\(\.[0-9][0-9]*\)\?.*/\1.\2\3/p' | head -1
+}
+vge() {
+  # 版本比较：$1 >= $2。缺字段按 0 处理；解析不出来一律当不满足。
+  _a=$(vnum "$1")
+  _b=$(vnum "$2")
+  [ -n "$_a" ] && [ -n "$_b" ] || return 1
+  awk -v a="$_a" -v b="$_b" 'BEGIN {
+    split(a, A, "."); split(b, B, ".")
+    for (i = 1; i <= 3; i++) {
+      x = A[i] + 0; y = B[i] + 0
+      if (x > y) exit 0
+      if (x < y) exit 1
+    }
+    exit 0
+  }'
 }
 vok() {
-  _n=$(vnum "$1")
-  [ -n "$_n" ] || return 1
-  _M=${_n%%.*}
-  _m=${_n#*.}
-  [ "$_M" -gt "$MIN_MAJOR" ] && return 0
-  [ "$_M" -eq "$MIN_MAJOR" ] && [ "$_m" -ge "$MIN_MINOR" ] && return 0
-  return 1
+  vge "$1" "$MIN_MAJOR.$MIN_MINOR"
 }
 probe() { vraw; }
 
@@ -13033,19 +13121,114 @@ pm_deps() {
   esac
 }
 
-fetch() {
-  _url=$1; _name=$2; _dst=$3; _sha=$4
-  if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/$_name" ]; then
-    say "使用预置源码 $SRC_DIR/$_name"
-    cp "$SRC_DIR/$_name" "$_dst" || return 1
+content_length() {
+  _url=$1
+  if have curl; then
+    _cl=$($TO curl -fsSIL --connect-timeout 10 "$_url" 2>/dev/null | tr -d '\r' |
+          awk 'tolower($1) == "content-length:" { v = $2 } END { if (v != "") print v }')
+  elif have wget; then
+    _cl=$($TO wget -qS --spider --timeout=10 "$_url" 2>&1 | tr -d '\r' |
+          awk 'tolower($1) == "content-length:" { v = $2 } END { if (v != "") print v }')
   else
-    say "下载 $_url"
-    if ! dl "$_url" "$_dst"; then
+    _cl=''
+  fi
+  case $_cl in ''|*[!0-9]*) _cl=0 ;; esac
+  printf '%s' "$_cl"
+}
+monitor_download() {
+  # $1 名字, $2 正在写的 .part 文件, $3 完成标记文件, $4 总字节, $5 开始时间
+  _label=$1; _file=$2; _rcf=$3; _total=$4; _t0=$5
+  _last=0; _lt=$_t0
+  while [ ! -s "$_rcf" ]; do
+    sleep 1
+    # 重定向失败由 shell 报错，`2>/dev/null` 挡不住；先确认文件存在再读。
+    _cur=0
+    [ -f "$_file" ] && _cur=$(wc -c < "$_file" 2>/dev/null | tr -d ' ')
+    case $_cur in ''|*[!0-9]*) _cur=0 ;; esac
+    _tn=$(now)
+    _dt=$((_tn - _lt))
+    if [ "$_dt" -ge 2 ]; then
+      _rate=$(( (_cur - _last) / _dt ))
+      [ "$_rate" -lt 0 ] && _rate=0
+      if [ "$_total" -gt 0 ]; then
+        say "下载 $_label：$(human_size "$_cur")/$(human_size "$_total")（$(pct "$_cur" "$_total")%），$(human_size "$_rate")/s"
+      else
+        say "下载 $_label：已下载 $(human_size "$_cur")，$(human_size "$_rate")/s"
+      fi
+      _last=$_cur; _lt=$_tn
+    fi
+  done
+}
+dl() {
+  # $1 url, $2 目标文件, $3 显示名。下载过程每秒看一次文件大小，至少每两秒
+  # 打印一行「已下载/总量（百分比），速度」；换镜像由 fetch 负责提示。
+  _url=$1; _dst=$2; _label=$3
+  if [ "$FORCE_OFFLINE" = 1 ]; then
+    say "目标机下载已禁用（KC_TMUX_FORCE_OFFLINE=1），而 $SRC_DIR 里没有 $_label"
+    return 1
+  fi
+  _total=$(content_length "$_url")
+  _t0=$(now)
+  _rcf="$_dst.rc"
+  rm -f "$_dst.part" "$_rcf"
+  if have curl; then
+    ( $TO curl -fL --retry 1 --connect-timeout 20 --max-time 600 \
+        --speed-limit 1024 --speed-time 20 -o "$_dst.part" "$_url" \
+        >"$BD/download.log" 2>&1; printf '%s\n' "$?" > "$_rcf" ) &
+  elif have wget; then
+    ( $TO wget -O "$_dst.part" "$_url" >"$BD/download.log" 2>&1
+      printf '%s\n' "$?" > "$_rcf" ) &
+  else
+    say "没有 curl / wget，无法下载 $_url"
+    return 1
+  fi
+  BUILD_PID=$!
+  monitor_download "$_label" "$_dst.part" "$_rcf" "$_total" "$_t0"
+  wait "$BUILD_PID" 2>/dev/null || true
+  BUILD_PID=''
+  _rc=$(cat "$_rcf" 2>/dev/null || echo 1)
+  rm -f "$_rcf"
+  if [ "$_rc" -ne 0 ]; then
+    _why=$(tail -n 1 "$BD/download.log" 2>/dev/null | tr -d '\r' | cut -c1-120)
+    say "下载失败（rc=$_rc）：${_why:-没有输出}"
+    rm -f "$_dst.part"
+    return 1
+  fi
+  _got=0
+  [ -f "$_dst.part" ] && _got=$(wc -c < "$_dst.part" 2>/dev/null | tr -d ' ')
+  case $_got in ''|*[!0-9]*) _got=0 ;; esac
+  if [ "$_total" -gt 0 ] && [ "$_got" -ne "$_total" ]; then
+    say "下载不完整：$_got/$_total 字节"
+    rm -f "$_dst.part"
+    return 1
+  fi
+  mv "$_dst.part" "$_dst" || return 1
+  _secs=$(( $(now) - _t0 ))
+  [ "$_secs" -lt 1 ] && _secs=1
+  say "下载完成：$_label，$(human_size "$_got")，用时 $(fmt_dur "$_secs")，平均 $(human_size $((_got / _secs)))/s"
+  return 0
+}
+fetch() {
+  # $1 url, $2 规范文件名（安装器在 SRC_DIR 里找的名字）, $3 版本化文件名
+  # （本机缓存用的名字）, $4 目标文件, $5 SHA256
+  _url=$1; _name=$2; _alt=$3; _dst=$4; _sha=$5
+  if [ -n "$SRC_DIR" ]; then
+    _src=''
+    if [ -f "$SRC_DIR/$_name" ]; then _src="$SRC_DIR/$_name"
+    elif [ -n "$_alt" ] && [ -f "$SRC_DIR/$_alt" ]; then _src="$SRC_DIR/$_alt"; fi
+    if [ -n "$_src" ]; then
+      say "使用预置源码 $_src（$(human_size $(wc -c < "$_src" 2>/dev/null | tr -d ' '))）"
+      cp "$_src" "$_dst" || return 1
+    fi
+  fi
+  if [ ! -f "$_dst" ]; then
+    say "目标机下载 $_url"
+    if ! dl "$_url" "$_dst" "$_name"; then
       case $_url in
         https://github.com/*)
-          if [ -n "$MIRROR" ]; then
+          if [ -n "$MIRROR" ] && [ "$FORCE_OFFLINE" != 1 ]; then
             say "直连下载失败，改用镜像 $MIRROR"
-            dl "$MIRROR$_url" "$_dst" || return 1
+            dl "$MIRROR$_url" "$_dst" "$_name" || return 1
           else
             return 1
           fi ;;
@@ -13057,12 +13240,6 @@ fetch() {
   say "SHA256 校验失败：下载到的文件与官方校验和不符，已删除"
   rm -f "$_dst"
   return 1
-}
-dl() {
-  if have curl; then $TO curl -fsSL --retry 2 -o "$2" "$1"
-  elif have wget; then $TO wget -q -O "$2" "$1"
-  else say "没有 curl / wget，无法下载 $1"; return 1
-  fi
 }
 sha_ok() {
   [ -n "$2" ] || return 0
@@ -13078,6 +13255,8 @@ sha_ok() {
 }
 SRCDIR=''
 unpack() {
+  _pkg=$1
+  say "解压 $_pkg（$(human_size $(wc -c < "$_pkg" 2>/dev/null | tr -d ' '))）"
   rm -rf "$BD/src"
   mkdir -p "$BD/src" || return 1
   case $1 in
@@ -13087,36 +13266,81 @@ unpack() {
   esac || { say "解压 $1 失败"; return 1; }
   SRCDIR=$(ls -d "$BD"/src/*/ 2>/dev/null | head -1)
   [ -n "$SRCDIR" ] || { say "$1 里没有源码目录"; return 1; }
+  say "解压完成：$(basename "$SRCDIR")"
   return 0
 }
 
-libevent_ok() {
-  if [ -n "$PC" ] && "$PC" --atleast-version="$LIBEVENT_MIN" libevent >/dev/null 2>&1; then
-    _c=$("$PC" --cflags libevent 2>/dev/null)
-    _l=$("$PC" --libs libevent 2>/dev/null)
+libevent_version_at() {
+  # $1 前缀；空串表示编译器/链接器的默认搜索路径。优先编译并运行一个打印
+  # event_get_version() 的小程序，拿不到再退回 pkg-config；两条都失败就返回 1
+  # （调用方按「不可用」处理，宁可多编一次也不误判为够新）。
+  _pfx=${1:-}
+  if [ -n "$_pfx" ]; then
+    { [ -f "$_pfx/include/event.h" ] || [ -f "$_pfx/include/event2/event.h" ]; } || return 1
+    ls "$_pfx"/lib/libevent* >/dev/null 2>&1 || return 1
+    _inc="-I$_pfx/include"
+    _lib="-L$_pfx/lib -Wl,-rpath,$_pfx/lib -levent"
   else
-    # 之前这一层自己编译过（安装在 $PREFIX）时，pkg-config 默认看不到它；直接
-    # 用头文件 + 库做一次编译链接测试，避免每次重跑都重编 libevent。
-    _c="-I$PREFIX/include"
-    _l="-L$PREFIX/lib -levent"
+    _inc=''
+    _lib='-levent'
   fi
-  printf '#include <event.h>\nint main(void){return 0;}\n' > "$BD/t.c" || return 1
-  $CC $_c "$BD/t.c" $_l -o "$BD/t" >/dev/null 2>&1
+  printf '#include <event.h>\n#include <stdio.h>\nint main(void){puts(event_get_version());return 0;}\n' > "$BD/lv.c" || return 1
+  _v=$($CC $_inc "$BD/lv.c" -o "$BD/lv" $_lib >/dev/null 2>&1 && "$BD/lv" 2>/dev/null)
+  if [ -n "$_v" ]; then printf '%s' "$_v"; return 0; fi
+  if [ -n "$PC" ]; then
+    if [ -n "$_pfx" ]; then
+      [ -f "$_pfx/lib/pkgconfig/libevent.pc" ] || return 1
+      _v=$(PKG_CONFIG_LIBDIR="$_pfx/lib/pkgconfig" "$PC" --modversion libevent 2>/dev/null)
+    else
+      _v=$("$PC" --modversion libevent 2>/dev/null)
+    fi
+    if [ -n "$_v" ]; then printf '%s' "$_v"; return 0; fi
+  fi
+  return 1
 }
-ncurses_ok() {
-  printf '#include <curses.h>\nint main(void){return 0;}\n' > "$BD/tc.c" || return 1
-  $CC -I"$PREFIX/include" "$BD/tc.c" -o "$BD/tc" -L"$PREFIX/lib" -lncurses -ltinfo >/dev/null 2>&1 && return 0
-  $CC -I"$PREFIX/include" "$BD/tc.c" -o "$BD/tc" -L"$PREFIX/lib" -ltinfo >/dev/null 2>&1 && return 0
-  $CC "$BD/tc.c" -o "$BD/tc" -lncurses -ltinfo >/dev/null 2>&1 && return 0
-  $CC "$BD/tc.c" -o "$BD/tc" -lncurses >/dev/null 2>&1
+ncurses_version_at() {
+  # 同 libevent_version_at：编译并运行一个打印 NCURSES_VERSION 的小程序，覆盖
+  # 系统与 $PREFIX 两条来源；库链接方式沿用发行版常见的几种组合。
+  _pfx=${1:-}
+  if [ -n "$_pfx" ]; then
+    [ -f "$_pfx/include/curses.h" ] || return 1
+    ls "$_pfx"/lib/libncurses* >/dev/null 2>&1 || return 1
+    _inc="-I$_pfx/include"
+    _base="-L$_pfx/lib -Wl,-rpath,$_pfx/lib"
+  else
+    _inc=''
+    _base=''
+  fi
+  printf '#include <curses.h>\n#include <stdio.h>\nint main(void){\n#ifdef NCURSES_VERSION\nputs(NCURSES_VERSION);\n#else\nputs("unknown");\n#endif\nreturn 0;}\n' > "$BD/nv.c" || return 1
+  for _link in "$_base -lncurses -ltinfo" "$_base -ltinfo" "$_base -lncurses"; do
+    _v=$($CC $_inc "$BD/nv.c" -o "$BD/nv" $_link >/dev/null 2>&1 && "$BD/nv" 2>/dev/null)
+    if [ -n "$_v" ] && [ "$_v" != unknown ]; then printf '%s' "$_v"; return 0; fi
+  done
+  if [ -n "$PC" ]; then
+    if [ -n "$_pfx" ]; then
+      _v=''
+      for _pcname in ncurses ncursesw; do
+        [ -f "$_pfx/lib/pkgconfig/$_pcname.pc" ] || continue
+        _v=$(PKG_CONFIG_LIBDIR="$_pfx/lib/pkgconfig" "$PC" --modversion "$_pcname" 2>/dev/null)
+        [ -n "$_v" ] && break
+      done
+    else
+      _v=$("$PC" --modversion ncurses 2>/dev/null)
+      [ -n "$_v" ] || _v=$("$PC" --modversion ncursesw 2>/dev/null)
+    fi
+    if [ -n "$_v" ]; then printf '%s' "$_v"; return 0; fi
+  fi
+  return 1
 }
 fail_libevent() {
   mark 'libevent|failed'
+  say "libevent 需要 >= $(vnum "$LIBEVENT_VER")；当前检测到：${LEV_PFX:-${LEV_SYS:-未检测到}}"
   say "下一步：装 libevent 开发包（yum/dnf install -y libevent-devel，apt-get install -y libevent-dev），或把官方源码包预置到 \$KC_TMUX_SRC_DIR（文件名 libevent.tar.gz）。下载地址 $LIBEVENT_URL"
   return 1
 }
 fail_ncurses() {
   mark 'ncurses|failed'
+  say "ncurses 需要 >= $(vnum "$NCURSES_VER")；当前检测到：${NCV_PFX:-${NCV_SYS:-未检测到}}"
   say "下一步：装 ncurses 开发包（yum/dnf install -y ncurses-devel，apt-get install -y libncurses-dev），或把官方源码包预置到 \$KC_TMUX_SRC_DIR（文件名 ncurses.tar.gz）。下载地址 $NCURSES_URL"
   return 1
 }
@@ -13126,45 +13350,199 @@ fail_tmux() {
   return 1
 }
 
-build_libevent() {
-  say "阶段 3/5：源码编译 libevent $LIBEVENT_VER（发行版没有可用的开发包）"
-  fetch "$LIBEVENT_URL" libevent.tar.gz "$BD/libevent.tar.gz" "$LIBEVENT_SHA" || { fail_libevent; return 1; }
-  unpack "$BD/libevent.tar.gz" || { fail_libevent; return 1; }
-  _log=$BD/build-libevent.log
-  if ( cd "$SRCDIR" && ./configure --prefix="$PREFIX" --disable-openssl --disable-samples --disable-libevent-regress && $MAKE -j"$JOBS" && $MAKE install ) >"$_log" 2>&1; then
-    if [ -f "$PREFIX/include/event.h" ]; then
-      mark 'libevent|built'
-      say "libevent $LIBEVENT_VER 编译安装完成（$PREFIX）"
-      return 0
+_interesting_build_line() {
+  # 只挑编译单元级摘要，避免几千行原始编译命令糊屏。libevent / tmux 的 automake
+  # 输出是 `  CC foo.o`、`  CCLD ...`；ncurses 自己那套会直接打印 gcc 命令行，
+  # 这里把它压成 `CC ../foo/bar.c`。
+  awk '
+    /^[[:space:]]*(CC|CCLD|CXX|CXXLD|AR|RANLIB|GEN|SHLIB|LINK|INSTALL)[[:space:]]/ { print; next }
+    /(^|[[:space:]/])(cc|gcc|clang|ccache|g\+\+)([[:space:]]|$)/ {
+      if ($0 ~ /(^|[[:space:]])-c([[:space:]]|$)/) {
+        for (i = NF; i > 0; i--) if ($i ~ /\.[cC]$/) { print "  CC       " $i; next }
+      }
+      if ($0 ~ /(^|[[:space:]])-o[[:space:]]/) {
+        for (i = 1; i < NF; i++) if ($i == "-o") { print "  CCLD     " $(i + 1); next }
+      }
+    }
+    /(^|[[:space:]])-c[[:space:]]+[^ ]+\.[cC]([[:space:]]|$)/ {
+      line = $0
+      sub(/.*[[:space:]]-c[[:space:]]+/, "", line)
+      sub(/[[:space:]].*/, "", line)
+      print "  CC       " line
+      next
+    }
+    /^(making|building|compiling)[[:space:]]/ { print; next }
+  ' | head -n 6
+}
+watch_build() {
+  # $1 标签（组件 + 当前阶段）, $2 日志, $3 完成标记, $4 开始时间
+  _label=$1; _clog=$2; _rcf=$3; _bt0=$4
+  _seen=0; _last=$(now)
+  while [ ! -s "$_rcf" ]; do
+    sleep 1
+    _lines=$(wc -l < "$_clog" 2>/dev/null | tr -d ' ')
+    case $_lines in ''|*[!0-9]*) _lines=0 ;; esac
+    if [ "$_lines" -gt "$_seen" ]; then
+      _new=$(tail -n +$((_seen + 1)) "$_clog" 2>/dev/null)
+      _seen=$_lines
+      if [ "$VERBOSE" = 1 ]; then
+        printf '%s\n' "$_new"
+      else
+        _shown=$(printf '%s\n' "$_new" | _interesting_build_line)
+        [ -n "$_shown" ] && printf '%s\n' "$_shown"
+      fi
+      _last=$(now)
+    fi
+    if [ $(( $(now) - _last )) -ge "$HEARTBEAT" ]; then
+      _tail=$(tail -n 1 "$_clog" 2>/dev/null | tr -d '\r' | cut -c1-80)
+      say "$_label 进行中：已用 $(fmt_dur $(( $(now) - _bt0 )))，最近输出：${_tail:-（暂无）}"
+      _last=$(now)
+    fi
+  done
+  # 构建可能正好在最后一次 sleep 里结束：把剩下的输出补完，别丢最后几行。
+  _lines=$(wc -l < "$_clog" 2>/dev/null | tr -d ' ')
+  case $_lines in ''|*[!0-9]*) _lines=0 ;; esac
+  if [ "$_lines" -gt "$_seen" ]; then
+    _new=$(tail -n +$((_seen + 1)) "$_clog" 2>/dev/null)
+    if [ "$VERBOSE" = 1 ]; then
+      printf '%s\n' "$_new"
+    else
+      _shown=$(printf '%s\n' "$_new" | _interesting_build_line)
+      [ -n "$_shown" ] && printf '%s\n' "$_shown"
     fi
   fi
-  say "libevent 编译/安装失败；日志最后 12 行："
-  tail -12 "$_log" 2>/dev/null
+}
+run_watched() {
+  # $1 标签, $2 日志, $3 完成标记, $4 要运行的函数
+  _label=$1; _log=$2; _rcf=$3; _fn=$4
+  : > "$_log"; rm -f "$_rcf"
+  _bt0=$(now)
+  (
+    "$_fn"
+    printf '%s\n' "$?" > "$_rcf"
+  ) >"$_log" 2>&1 &
+  BUILD_PID=$!
+  watch_build "$_label" "$_log" "$_rcf" "$_bt0"
+  wait "$BUILD_PID" 2>/dev/null || true
+  BUILD_PID=''
+  _rc=$(cat "$_rcf" 2>/dev/null || echo 1)
+  case $_rc in ''|*[!0-9]*) _rc=1 ;; esac
+  return "$_rc"
+}
+
+libevent_configure() {
+  cd "$SRCDIR" && ./configure --prefix="$PREFIX" --disable-openssl \
+    --disable-samples --disable-libevent-regress
+}
+libevent_make() {
+  cd "$SRCDIR" && $MAKE -j"$JOBS" && $MAKE install
+}
+build_libevent() {
+  say "阶段 3/5：源码编译 libevent $LIBEVENT_VER（发行版没有可用的开发包）"
+  _t=$(now)
+  fetch "$LIBEVENT_URL" libevent.tar.gz "libevent-$LIBEVENT_VER.tar.gz" \
+    "$BD/libevent.tar.gz" "$LIBEVENT_SHA" || { fail_libevent; return 1; }
+  say "libevent 源码包准备完成，耗时 $(fmt_dur $(( $(now) - _t )))"
+  unpack "$BD/libevent.tar.gz" || { fail_libevent; return 1; }
+  _c0=$(now)
+  run_watched "libevent 配置" "$BD/build-libevent-configure.log" \
+        "$BD/libevent-configure.rc" libevent_configure
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    say "libevent configure 失败；日志最后 12 行："
+    tail -12 "$BD/build-libevent-configure.log" 2>/dev/null
+    fail_libevent
+    return 1
+  fi
+  say "libevent 配置完成，耗时 $(fmt_dur $(( $(now) - _c0 )))"
+  _m0=$(now)
+  run_watched "libevent 编译" "$BD/build-libevent.log" \
+        "$BD/libevent-make.rc" libevent_make
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    say "libevent 编译/安装失败；日志最后 12 行："
+    tail -12 "$BD/build-libevent.log" 2>/dev/null
+    fail_libevent
+    return 1
+  fi
+  say "libevent 编译安装完成，耗时 $(fmt_dur $(( $(now) - _m0 )))"
+  _v=$(libevent_version_at "$PREFIX" || true)
+  if [ -n "$_v" ] && vge "$_v" "$LIBEVENT_VER"; then
+    mark 'libevent|built'
+    mark "dver|libevent|$_v"
+    say "libevent $_v 编译安装完成（$PREFIX，要求 >= $(vnum "$LIBEVENT_VER")）"
+    return 0
+  fi
+  say "libevent 安装后版本检测：${_v:-不可用}，仍低于目标 $(vnum "$LIBEVENT_VER")"
   fail_libevent
   return 1
 }
-build_ncurses() {
-  say "阶段 4/5：源码编译 ncurses $NCURSES_VER（缺少 curses.h / -lncurses）"
-  fetch "$NCURSES_URL" ncurses.tar.gz "$BD/ncurses.tar.gz" "$NCURSES_SHA" || { fail_ncurses; return 1; }
-  unpack "$BD/ncurses.tar.gz" || { fail_ncurses; return 1; }
-  _log=$BD/build-ncurses.log
+ncurses_configure() {
   # tmux 只需要 ncurses 的 C 接口；C++ 绑定在 GCC 15 上编译不过（type_traits 里
   # __is_integral_helper 重复定义），而且编它纯属浪费，所以显式关掉。
-  if ( cd "$SRCDIR" && ./configure --prefix="$PREFIX" --disable-widec --with-shared --without-debug --without-ada --without-manpages --with-termlib --without-cxx --without-cxx-binding --enable-overwrite && $MAKE -j"$JOBS" && $MAKE install ) >"$_log" 2>&1; then
-    if [ -f "$PREFIX/include/curses.h" ]; then
-      mark 'ncurses|built'
-      say "ncurses $NCURSES_VER 编译安装完成（$PREFIX）"
-      return 0
-    fi
+  cd "$SRCDIR" && ./configure --prefix="$PREFIX" --disable-widec --with-shared \
+    --without-debug --without-ada --without-manpages --with-termlib \
+    --without-cxx --without-cxx-binding --enable-overwrite
+}
+ncurses_make() {
+  cd "$SRCDIR" && $MAKE -j"$JOBS" && $MAKE install
+}
+build_ncurses() {
+  say "阶段 4/5：源码编译 ncurses $NCURSES_VER（缺少 curses.h / -lncurses）"
+  _t=$(now)
+  fetch "$NCURSES_URL" ncurses.tar.gz "ncurses-$NCURSES_VER.tar.gz" \
+    "$BD/ncurses.tar.gz" "$NCURSES_SHA" || { fail_ncurses; return 1; }
+  say "ncurses 源码包准备完成，耗时 $(fmt_dur $(( $(now) - _t )))"
+  unpack "$BD/ncurses.tar.gz" || { fail_ncurses; return 1; }
+  _c0=$(now)
+  run_watched "ncurses 配置" "$BD/build-ncurses-configure.log" \
+        "$BD/ncurses-configure.rc" ncurses_configure
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    say "ncurses configure 失败；日志最后 12 行："
+    tail -12 "$BD/build-ncurses-configure.log" 2>/dev/null
+    fail_ncurses
+    return 1
   fi
-  say "ncurses 编译/安装失败；日志最后 12 行："
-  tail -12 "$_log" 2>/dev/null
+  say "ncurses 配置完成，耗时 $(fmt_dur $(( $(now) - _c0 )))"
+  _m0=$(now)
+  run_watched "ncurses 编译" "$BD/build-ncurses.log" \
+        "$BD/ncurses-make.rc" ncurses_make
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    say "ncurses 编译/安装失败；日志最后 12 行："
+    tail -12 "$BD/build-ncurses.log" 2>/dev/null
+    fail_ncurses
+    return 1
+  fi
+  say "ncurses 编译安装完成，耗时 $(fmt_dur $(( $(now) - _m0 )))"
+  _v=$(ncurses_version_at "$PREFIX" || true)
+  if [ -n "$_v" ] && vge "$_v" "$NCURSES_VER"; then
+    mark 'ncurses|built'
+    mark "dver|ncurses|$_v"
+    say "ncurses $_v 编译安装完成（$PREFIX，要求 >= $(vnum "$NCURSES_VER")）"
+    return 0
+  fi
+  say "ncurses 安装后版本检测：${_v:-不可用}，仍低于目标 $(vnum "$NCURSES_VER")"
   fail_ncurses
   return 1
 }
+tmux_configure() {
+  cd "$SRCDIR" && ./configure --prefix="$PREFIX" \
+    CPPFLAGS="-I$PREFIX/include ${CPPFLAGS:-}" \
+    LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib ${LDFLAGS:-}" \
+    LIBEVENT_CFLAGS="$_le_cf" LIBEVENT_LIBS="$_le_libs" \
+    PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+}
+tmux_make() {
+  cd "$SRCDIR" && $MAKE -j"$JOBS" && $MAKE install
+}
 build_tmux() {
   say "阶段 5/5：源码编译 tmux $TMUX_SRC_VER（目标 $PREFIX）"
-  fetch "$TMUX_SRC_URL" tmux.tar.gz "$BD/tmux.tar.gz" "$TMUX_SHA" || { fail_tmux; return 1; }
+  _t=$(now)
+  fetch "$TMUX_SRC_URL" tmux.tar.gz "tmux-$TMUX_SRC_VER.tar.gz" \
+    "$BD/tmux.tar.gz" "$TMUX_SHA" || { fail_tmux; return 1; }
+  say "tmux 源码包准备完成，耗时 $(fmt_dur $(( $(now) - _t )))"
   unpack "$BD/tmux.tar.gz" || { fail_tmux; return 1; }
   _le_cf="-I$PREFIX/include -I/usr/include"
   _le_libs="-L$PREFIX/lib -L/usr/lib64 -L/usr/lib -levent"
@@ -13172,23 +13550,33 @@ build_tmux() {
     _le_cf=''
     _le_libs=''
   fi
-  _log=$BD/build-tmux.log
-  if ( cd "$SRCDIR" && ./configure --prefix="$PREFIX" \
-        CPPFLAGS="-I$PREFIX/include ${CPPFLAGS:-}" \
-        LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib ${LDFLAGS:-}" \
-        LIBEVENT_CFLAGS="$_le_cf" LIBEVENT_LIBS="$_le_libs" \
-        PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
-      && $MAKE -j"$JOBS" && $MAKE install ) >"$_log" 2>&1; then
-    mark 'tmux|built'
-    say "tmux $TMUX_SRC_VER 编译安装完成（$PREFIX/bin/tmux）"
-    return 0
+  _c0=$(now)
+  run_watched "tmux 配置" "$BD/build-tmux-configure.log" \
+        "$BD/tmux-configure.rc" tmux_configure
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    say "tmux configure 失败；日志最后 12 行："
+    tail -12 "$BD/build-tmux-configure.log" 2>/dev/null
+    fail_tmux
+    return 1
   fi
-  say "tmux 编译/安装失败；日志最后 12 行："
-  tail -12 "$_log" 2>/dev/null
-  fail_tmux
-  return 1
+  say "tmux 配置完成，耗时 $(fmt_dur $(( $(now) - _c0 )))"
+  _m0=$(now)
+  run_watched "tmux 编译" "$BD/build-tmux.log" "$BD/tmux-make.rc" tmux_make
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    say "tmux 编译/安装失败；日志最后 12 行："
+    tail -12 "$BD/build-tmux.log" 2>/dev/null
+    fail_tmux
+    return 1
+  fi
+  say "tmux 编译安装完成，耗时 $(fmt_dur $(( $(now) - _m0 )))"
+  mark 'tmux|built'
+  say "tmux $TMUX_SRC_VER 编译安装完成（$PREFIX/bin/tmux）"
+  return 0
 }
 
+stage_begin "阶段 1/5 包管理器（$PM）"
 say "阶段 1/5：用包管理器（$PM）安装 tmux"
 if [ "$PM" = none ]; then
   mark 'pkg|127'
@@ -13199,6 +13587,7 @@ else
   mark "pkg|$_rc"
   [ "$_rc" -eq 0 ] || say "包管理器安装 tmux 没有成功（rc=$_rc），继续下一层"
 fi
+stage_end
 V=$(probe)
 mark "ver|$V"
 if vok "$V"; then
@@ -13208,6 +13597,7 @@ if vok "$V"; then
 fi
 if [ "$V" = none ]; then say "当前没有 tmux，继续"; else say "当前 tmux $V 未达标，继续"; fi
 
+stage_begin "阶段 2/5 构建依赖（$PM）"
 say "阶段 2/5：安装构建依赖（$PM）"
 if [ "$PM" = none ]; then
   mark 'deps|127'
@@ -13217,6 +13607,7 @@ else
   mark "deps|$_rc"
   [ "$_rc" -eq 0 ] || say "依赖安装失败或部分缺失（rc=$_rc），继续检查实际可用的工具与头文件"
 fi
+stage_end
 # 依赖装完再探一次：某些发行版的元包会顺带把 tmux 拉进来，不能只看阶段一的结果。
 V=$(probe)
 mark "ver|$V"
@@ -13226,6 +13617,7 @@ if vok "$V"; then
   exit 0
 fi
 
+stage_begin "阶段 3/5 检查工具链与 libevent"
 say "阶段 3/5：检查编译工具链与 libevent / ncurses"
 CC=$(command -v cc 2>/dev/null || command -v gcc 2>/dev/null || true)
 MAKE=$(command -v make 2>/dev/null || true)
@@ -13248,21 +13640,50 @@ else
   say "没有 pkg-config：tmux 配置时改用显式 LIBEVENT_CFLAGS / LIBEVENT_LIBS"
 fi
 
-if libevent_ok; then
+LEV_PFX=$(libevent_version_at "$PREFIX" || true)
+LEV_SYS=$(libevent_version_at '' || true)
+if [ -n "$LEV_PFX" ] && vge "$LEV_PFX" "$LIBEVENT_VER"; then
   mark 'libevent|have'
-  say "libevent 开发头文件可用（编译链接测试通过），跳过编译"
+  mark "dver|libevent|$LEV_PFX"
+  say "libevent $LEV_PFX（$PREFIX）满足 >= $(vnum "$LIBEVENT_VER")，跳过编译"
+elif [ -z "$LEV_PFX" ] && [ -n "$LEV_SYS" ] && vge "$LEV_SYS" "$LIBEVENT_VER"; then
+  mark 'libevent|have'
+  mark "dver|libevent|$LEV_SYS"
+  say "libevent $LEV_SYS（系统）满足 >= $(vnum "$LIBEVENT_VER")，跳过编译"
 else
-  say "libevent 开发包不可用（缺少 event.h 或版本低于 $LIBEVENT_MIN）"
+  if [ -n "$LEV_PFX" ]; then
+    say "libevent $LEV_PFX（$PREFIX）低于目标 $(vnum "$LIBEVENT_VER")，重新编译升级"
+  elif [ -n "$LEV_SYS" ]; then
+    say "libevent $LEV_SYS（系统）低于目标 $(vnum "$LIBEVENT_VER")，源码编译到 $PREFIX"
+  else
+    say "libevent 开发包不可用或版本无法识别（要求 >= $(vnum "$LIBEVENT_VER")），源码编译到 $PREFIX"
+  fi
   build_libevent || { mark 'result|failed|libevent'; exit 1; }
 fi
-if ncurses_ok; then
+stage_end
+stage_begin "阶段 4/5 ncurses"
+NCV_PFX=$(ncurses_version_at "$PREFIX" || true)
+NCV_SYS=$(ncurses_version_at '' || true)
+if [ -n "$NCV_PFX" ] && vge "$NCV_PFX" "$NCURSES_VER"; then
   mark 'ncurses|have'
-  say "ncurses 开发头文件可用，跳过编译"
+  mark "dver|ncurses|$NCV_PFX"
+  say "ncurses $NCV_PFX（$PREFIX）满足 >= $(vnum "$NCURSES_VER")，跳过编译"
+elif [ -z "$NCV_PFX" ] && [ -n "$NCV_SYS" ] && vge "$NCV_SYS" "$NCURSES_VER"; then
+  mark 'ncurses|have'
+  mark "dver|ncurses|$NCV_SYS"
+  say "ncurses $NCV_SYS（系统）满足 >= $(vnum "$NCURSES_VER")，跳过编译"
 else
-  say "ncurses 开发包不可用（缺少 curses.h 或 -lncurses）"
+  if [ -n "$NCV_PFX" ]; then
+    say "ncurses $NCV_PFX（$PREFIX）低于目标 $(vnum "$NCURSES_VER")，重新编译升级"
+  elif [ -n "$NCV_SYS" ]; then
+    say "ncurses $NCV_SYS（系统）低于目标 $(vnum "$NCURSES_VER")，源码编译到 $PREFIX"
+  else
+    say "ncurses 开发包不可用或版本无法识别（要求 >= $(vnum "$NCURSES_VER")），源码编译到 $PREFIX"
+  fi
   build_ncurses || { mark 'result|failed|ncurses'; exit 1; }
 fi
-
+stage_end
+stage_begin "阶段 5/5 tmux"
 if ! build_tmux; then
   if [ ! -f "$PREFIX/include/event.h" ] && grep -qi 'libevent' "$BD/build-tmux.log" 2>/dev/null; then
     say "tmux 配置报告 libevent 不可用；改为源码编译 libevent 后重试一次"
@@ -13277,6 +13698,7 @@ if ! build_tmux; then
     exit 1
   fi
 fi
+stage_end
 
 _nv=none
 if [ -x "$PREFIX/bin/tmux" ]; then
@@ -13290,7 +13712,7 @@ else
   mark "ver|$V"
 fi
 if vok "$V"; then
-  say "安装完成：tmux $V（>= $MIN_MAJOR.$MIN_MINOR）"
+  say "安装完成：tmux $V（>= $MIN_MAJOR.$MIN_MINOR），总耗时 $(fmt_dur $(( $(now) - T_START )))"
   mark "result|ok|$V"
   exit 0
 fi
@@ -13302,7 +13724,7 @@ if [ -x "$PREFIX/bin/tmux" ]; then
     V=$(probe)
     mark "ver|$V"
     if vok "$V"; then
-      say "链接后 tmux -V = $V"
+      say "链接后 tmux -V = $V，总耗时 $(fmt_dur $(( $(now) - T_START )))"
       mark "result|ok|$V"
       exit 0
     fi
@@ -13340,23 +13762,365 @@ def _tmux_installer_script() -> str:
     return script
 
 
-def _tmux_installer_cmd() -> str:
-    """一条可整行键入的命令：解码并解压安装器到临时文件，以 root 执行后删掉。
+def _tmux_installer_run_cmd(run_path: str, env: dict[str, str] | None = None) -> str:
+    """在目标机上按路径执行已落盘的安装器，结束后删掉脚本。
 
-    base64 字母表里没有引号和控制字符，整段脚本因此不依赖目标 shell 的引号规则；
-    安装器正文有 10 KB 左右，先 gzip 再 base64 压到 5 KB 以内，屏幕上的一行才
-    稳定（更长的行会等不到回显稳定窗口）。脚本本身也能原样导出，方便人工检查或
-    在目标机上复跑。"""
-    script = _tmux_installer_script()
-    blob = base64.b64encode(gzip.compress(script.encode("utf-8"), 9)).decode("ascii")
-    path = "/tmp/.kc-tmux-install.sh"
-    return (
-        "command -v base64 >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 || "
-        "{ printf 'KCSTAGE|result|failed|base64\\n'; "
-        "printf '[termius-mcp] 主机上没有 base64/gzip，无法投递安装脚本\\n'; exit 3; }; "
-        f"printf %s '{blob}' | base64 -d | gzip -d > {path} && sh {path}; rc=$?; "
-        f"rm -f {path}; exit $rc"
-    )
+    安装器正文已增长到 20 KB 以上，不再适合用一行 base64 灌进终端：SSH 目标经
+    SFTP 落盘，本机 / WSL 目标写本机临时文件（WSL 路径由调用方转换）。`env` 里的
+    变量以赋值前缀挂在 `sh <脚本>` 前面，`sudo -n -- sh -c '...'` 下同样生效。"""
+    q = shlex.quote(run_path)
+    assigns = ""
+    if env:
+        assigns = " ".join(f"{key}={shlex.quote(value)}"
+                           for key, value in env.items()) + " "
+    return f"{assigns}sh {q}; rc=$?; rm -f {q}; exit $rc"
+
+
+async def _tmux_stage_installer_target(p: Page, s: dict, skind: str,
+                                       timeout: int, wsl: bool
+                                       ) -> tuple[str, Path, str | None]:
+    """把安装器放到目标机可读的位置，返回 (执行路径, 本机文件, 远端文件)。
+
+    - 本机 tab（含本机 WSL）：写本机临时文件，按路径执行；
+    - SSH 目标：经 SFTP 上传；Windows + WSL 目标上传到 Windows 临时目录，返回
+      WSL 侧 /mnt/... 路径。
+    """
+    local = _tmux_stage_script(_tmux_installer_script())
+    remote: str | None = None
+    try:
+        if (s.get("protocol") or "").lower() != "ssh":
+            run_path = _wsl_path(local) if wsl else str(local.resolve())
+            return run_path, local, remote
+        if wsl:
+            spots = await _tmux_windows_temp_dirs(p, s, skind, timeout)
+            if spots is None:
+                raise RuntimeError(
+                    "这台 Windows 主机的 WSL 临时目录没能确定，安装器无处落盘；"
+                    "没有执行安装。")
+            win_dir, wsl_dir = spots
+            remote = f"{win_dir}/{local.name}"
+            run_path = f"{wsl_dir}/{local.name}"
+        else:
+            remote = f"/tmp/.kc-tmux-install-{uuid.uuid4().hex[:8]}.sh"
+            run_path = remote
+        size = local.stat().st_size
+        got = await _sftp_call(
+            p, s, "sftpPut", (str(local.resolve()), remote, 0o700, size, timeout),
+            timeout, "SFTP upload of the tmux installer")
+        if got.get("size") != size:
+            raise RuntimeError("安装器上传不完整；没有执行安装。")
+        return run_path, local, remote
+    except BaseException:
+        with contextlib.suppress(OSError):
+            local.unlink(missing_ok=True)
+        raise
+
+
+# ---------- 源码包：本机缓存 + SFTP 投递 ------------------------------------
+# 目标机常是离线或连不上 GitHub 的。三个 tar 包优先在 MCP server 所在机器下载
+# （纯 Python urllib，不依赖任何 shell，Windows / Linux / macOS 同一套代码），
+# 校验 SHA256 后缓存；安装某台主机时经 Termius 的 SFTP 通道投递过去。本机也拿
+# 不到包时才回退到目标机自行下载（安装器里保留了直连 + 镜像 + 进度显示）。
+def _tmux_env(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def _tmux_src_specs() -> list[dict]:
+    """三个源码包的版本 / URL / SHA256；与安装器读的是同一组环境变量。
+
+    只覆盖版本时按上游命名规则推导 URL；没有显式 SHA256 时留空（安装器会跳过
+    校验并明确提示），避免拿旧版本的内置校验和去卡新下载的包。
+    """
+    tmux_ver = _tmux_env("KC_TMUX_SRC_VERSION") or TMUX_SRC_VERSION
+    lib_ver = (_tmux_env("KC_TMUX_LIBEVENT_VERSION")
+               or LIBEVENT_SRC_VERSION)
+    nc_ver = _tmux_env("KC_TMUX_NCURSES_VERSION") or NCURSES_SRC_VERSION
+    tmux_url = _tmux_env("KC_TMUX_SRC_URL") or (
+        TMUX_SRC_URL if tmux_ver == TMUX_SRC_VERSION else
+        "https://github.com/tmux/tmux/releases/download/"
+        f"{tmux_ver}/tmux-{tmux_ver}.tar.gz")
+    lib_url = _tmux_env("KC_TMUX_LIBEVENT_URL") or (
+        LIBEVENT_SRC_URL if lib_ver == LIBEVENT_SRC_VERSION else
+        "https://github.com/libevent/libevent/releases/download/"
+        f"release-{lib_ver}/libevent-{lib_ver}.tar.gz")
+    nc_url = _tmux_env("KC_TMUX_NCURSES_URL") or (
+        NCURSES_SRC_URL if nc_ver == NCURSES_SRC_VERSION else
+        "https://ftp.gnu.org/gnu/ncurses/ncurses-"
+        f"{nc_ver}.tar.gz")
+    tmux_sha = _tmux_env("KC_TMUX_SRC_SHA256").lower() or (
+        TMUX_SRC_SHA256 if tmux_ver == TMUX_SRC_VERSION else "")
+    lib_sha = _tmux_env("KC_TMUX_LIBEVENT_SHA256").lower() or (
+        LIBEVENT_SRC_SHA256 if lib_ver == LIBEVENT_SRC_VERSION else "")
+    nc_sha = _tmux_env("KC_TMUX_NCURSES_SHA256").lower() or (
+        NCURSES_SRC_SHA256 if nc_ver == NCURSES_SRC_VERSION else "")
+    return [
+        {"key": "tmux", "file": "tmux.tar.gz", "version": tmux_ver,
+         "url": tmux_url, "sha256": tmux_sha, "mirror": True},
+        {"key": "libevent", "file": "libevent.tar.gz",
+         "version": lib_ver, "url": lib_url, "sha256": lib_sha,
+         "mirror": True},
+        {"key": "ncurses", "file": "ncurses.tar.gz",
+         "version": nc_ver, "url": nc_url, "sha256": nc_sha,
+         "mirror": False},
+    ]
+
+
+# 这些变量从 MCP server 的环境透传给目标机上的安装器。sudo -n sh -c 会重置
+# 环境，所以不能指望目标 shell 里 export 过就自动生效；这里的值显式写在命令行上。
+_TMUX_FORWARD_ENV = (
+    "KC_TMUX_SRC_VERSION", "KC_TMUX_LIBEVENT_VERSION",
+    "KC_TMUX_NCURSES_VERSION", "KC_TMUX_SRC_URL", "KC_TMUX_LIBEVENT_URL",
+    "KC_TMUX_NCURSES_URL", "KC_TMUX_SRC_SHA256", "KC_TMUX_LIBEVENT_SHA256",
+    "KC_TMUX_NCURSES_SHA256", "KC_TMUX_VERBOSE", "KC_TMUX_MIRROR",
+    "KC_TMUX_HEARTBEAT",
+)
+
+
+def _tmux_forward_env() -> dict[str, str]:
+    return {name: os.environ[name] for name in _TMUX_FORWARD_ENV
+            if name in os.environ}
+
+
+def _tmux_src_cache_dir() -> Path:
+    """可见、可复用、可清理的本机缓存目录；KC_TMUX_CACHE_DIR 可整体重定向。"""
+    custom = os.environ.get(TMUX_SRC_CACHE_ENV)
+    if custom:
+        return Path(custom).expanduser()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Local"
+        return root / "termius-mcp" / "tmux-src"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "termius-mcp" / "tmux-src"
+    base = os.environ.get("XDG_CACHE_HOME")
+    root = Path(base) if base else Path.home() / ".cache"
+    return root / "termius-mcp" / "tmux-src"
+
+
+def _tmux_cached_name(spec: dict) -> str:
+    return f"{spec['key']}-{spec['version']}.tar.gz"
+
+
+def _tmux_fmt_size(n: int | float) -> str:
+    n = int(max(n, 0))
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def _tmux_sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tmux_download_sync(url: str, dest: Path, sha256: str, state: dict) -> dict:
+    """下载到 `<dest>.part` 再原子改名；边写边算 SHA256，进度写进 state。"""
+    part = dest.with_name(dest.name + ".part")
+    digest = hashlib.sha256()
+    got = max(state.get("got", 0), 0)
+    total = max(state.get("total", 0), 0)
+    started = time.time()
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"termius-mcp/{__version__}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            state["total"] = total
+            with part.open("wb") as f:
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    digest.update(chunk)
+                    got += len(chunk)
+                    state["got"] = got
+        if total and got != total:
+            raise RuntimeError(f"下载不完整：{got}/{total} 字节")
+        actual = digest.hexdigest()
+        if sha256 and actual != sha256:
+            raise RuntimeError(f"SHA256 不符（得到 {actual}）")
+        os.replace(part, dest)
+        secs = max(time.time() - started, 0.001)
+        return {"bytes": got, "secs": secs, "rate": got / secs}
+    finally:
+        with contextlib.suppress(OSError):
+            part.unlink()
+
+
+async def _tmux_download_with_progress(url: str, dest: Path, spec: dict, notes) -> dict:
+    """线程里下载，当前协程每两秒把「字节/总量（百分比）/速度」写进目标 tab。"""
+    state = {"got": 0, "total": 0}
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(
+        None, _tmux_download_sync, url, dest, spec["sha256"], state)
+    started = last_t = time.time()
+    last_bytes = 0
+    while True:
+        done, _ = await asyncio.wait({fut}, timeout=1.0)
+        if done:
+            break
+        now = time.time()
+        if now - last_t >= 2.0:
+            got, total = state["got"], state["total"]
+            rate = int(max(got - last_bytes, 0) / max(now - last_t, 0.001))
+            if total:
+                await notes(f"本机下载 {dest.name}：{_tmux_fmt_size(got)}/"
+                            f"{_tmux_fmt_size(total)}（{got * 100 // total}%），"
+                            f"{_tmux_fmt_size(rate)}/s")
+            else:
+                await notes(f"本机下载 {dest.name}：已下载 {_tmux_fmt_size(got)}，"
+                            f"{_tmux_fmt_size(rate)}/s")
+            last_t, last_bytes = now, got
+    return await fut
+
+
+async def _tmux_download_source(spec: dict, dest: Path, notes) -> None:
+    """直连 -> 直连重试 -> 镜像 -> 镜像重试；每次失败都写成一行可见提示。"""
+    attempts: list[tuple[str, str, bool]] = [
+        ("直连第 1 次", spec["url"], False),
+        ("直连重试", spec["url"], False),
+    ]
+    mirror = os.environ.get("KC_TMUX_MIRROR", TMUX_SRC_MIRROR)
+    if spec.get("mirror") and mirror:
+        mirrored = mirror + spec["url"]
+        attempts.append(("镜像第 1 次", mirrored, True))
+        attempts.append(("镜像重试", mirrored, True))
+    last = ""
+    for i, (label, url, via_mirror) in enumerate(attempts):
+        try:
+            info = await _tmux_download_with_progress(url, dest, spec, notes)
+            await notes(f"本机下载完成：{dest.name}（{_tmux_fmt_size(info['bytes'])}，"
+                        f"用时 {info['secs']:.1f}s，平均 "
+                        f"{_tmux_fmt_size(int(info['rate']))}/s"
+                        f"{'，来自镜像' if via_mirror else ''}）")
+            return
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            if i + 1 >= len(attempts):
+                break
+            nxt = attempts[i + 1]
+            if nxt[2] and not via_mirror:
+                await notes(f"{label}失败（{last[:180]}）；改用镜像 {mirror}")
+            else:
+                await notes(f"{label}失败（{last[:180]}）；重试")
+    raise RuntimeError(last or "下载失败")
+
+
+async def _tmux_fetch_sources_local(notes) -> list[tuple[dict, Path]] | None:
+    """本机下载/校验三个源码包；任何一个拿不到就整体返回 None，让调用方回退。"""
+    try:
+        cache = _tmux_src_cache_dir()
+        cache.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        await notes(f"本机缓存目录不可用（{e}）；回退到目标机自行下载")
+        return None
+    out: list[tuple[dict, Path]] = []
+    for spec in _tmux_src_specs():
+        dest = cache / _tmux_cached_name(spec)
+        if dest.is_file():
+            if not spec["sha256"]:
+                # 自定义版本没有官方校验和：只要有内容就复用，不再每次重下。
+                good = dest.stat().st_size > 0
+            else:
+                try:
+                    good = (await asyncio.to_thread(_tmux_sha256_file, dest)
+                            == spec["sha256"])
+                except OSError:
+                    good = False
+            if good:
+                await notes(f"本机缓存命中 {dest.name}（"
+                            f"{_tmux_fmt_size(dest.stat().st_size)}，"
+                            + ("未提供校验和，跳过校验）" if not spec["sha256"]
+                               else "SHA256 校验通过）"))
+                out.append((spec, dest))
+                continue
+            await notes(f"本机缓存 {dest.name} 校验不符，重新下载")
+            with contextlib.suppress(OSError):
+                dest.unlink()
+        try:
+            await _tmux_download_source(spec, dest, notes)
+        except Exception as e:
+            await notes(f"本机下载 {spec['key']} 失败（{e}）；回退到目标机自行下载")
+            return None
+        out.append((spec, dest))
+    return out
+
+
+async def _tmux_tab_note(p: Page, s: dict, shell: dict | None, text: str) -> None:
+    """把一行进度写进目标 tab。进度只给人看：写不进去也不影响安装本身。"""
+    kind = (shell or {}).get("kind") or "posix"
+    text = text.replace("\r", " ").replace("\n", " ")
+    if kind == "powershell":
+        cmd = "Write-Output " + _ps_quote(text)
+    elif kind == "cmd":
+        cmd = "echo " + re.sub(r"[&|<>^%]", "-", text)
+    else:
+        cmd = "printf '%s\\n' " + shlex.quote(text)
+    try:
+        await _run_one(p, s, cmd, 20, shell=shell)
+    except Exception:
+        return
+
+
+async def _tmux_prepare_sources(p: Page, s: dict, shell: dict | None, tag: str | None,
+                                timeout: int, wsl: bool) -> tuple[dict[str, str], str | None]:
+    """准备好目标机的预置源码，返回 (环境变量, 需要清理的远端目录)。
+
+    - SSH 目标：本机缓存 -> SFTP 投递到 /tmp/kc-tmux-src-*；
+    - 本机 / WSL：直接把本机缓存目录交给安装器（路径按 WSL 语法转换），不复制。
+    全部源码都就位时置 KC_TMUX_FORCE_OFFLINE=1：安装器里任何下载尝试都会失败，
+    离线安装因此是可验证的。任何一个包拿不到就返回空，让安装器按老路自行下载。
+    """
+    async def notes(text: str) -> None:
+        await _tmux_tab_note(p, s, shell, text)
+
+    if wsl and (s.get("protocol") or "").lower() == "ssh":
+        # SSH 到 Windows、tmux 在 WSL 里：本机缓存与目标机不在同一个文件系统，
+        # 源码包没有可用的落点；让目标机按自己的网络能力下载（安装器里仍有进度）。
+        await notes("目标机是 SSH 到的 Windows/WSL：本机缓存无法直接投递源码包，"
+                    "改由目标机自行下载")
+        return {}, None
+    got = await _tmux_fetch_sources_local(notes)
+    if not got:
+        return {}, None
+    if wsl or (s.get("protocol") or "").lower() != "ssh":
+        cache = _tmux_src_cache_dir()
+        src = _wsl_path(cache) if wsl else str(cache.resolve())
+        await notes(f"源码包由本机缓存直接提供（{src}）；目标机不会再联网下载")
+        return {"KC_TMUX_SRC_DIR": src, "KC_TMUX_FORCE_OFFLINE": "1"}, None
+    remote = f"/tmp/kc-tmux-src-{uuid.uuid4().hex[:8]}"
+    try:
+        # 目录必须由 SFTP 的登录用户建：上传走的是这个身份，root 建的 0755 目录
+        # 会直接拒绝写入。安装器以 root 读取，用户拥有的文件同样能读。
+        await _exec(p, s, f"mkdir -p {shlex.quote(remote)}", 30, tag=tag)
+        for i, (spec, path) in enumerate(got, 1):
+            size = path.stat().st_size
+            name = spec["file"]
+            await notes(f"投递源码 {i}/{len(got)}：{path.name}（{_tmux_fmt_size(size)}）"
+                        f" → {remote}/{name}")
+            started = time.time()
+            res = await _sftp_call(
+                p, s, "sftpPut",
+                (str(path.resolve()), f"{remote}/{name}", None, size, timeout),
+                timeout, f"SFTP upload of {path.name}")
+            if res.get("size") != size:
+                raise RuntimeError(f"{name} 投递不完整：{res.get('size')} != {size} 字节")
+            secs = max(time.time() - started, 0.001)
+            await notes(f"投递完成：{name} {_tmux_fmt_size(size)}，用时 {secs:.1f}s，"
+                        f"平均 {_tmux_fmt_size(int(size / secs))}/s")
+    except Exception as e:
+        await notes(f"源码包投递失败（{e}）；回退到目标机自行下载")
+        with contextlib.suppress(Exception):
+            await _exec(p, s, f"rm -rf {shlex.quote(remote)}", 20, tag=tag)
+        return {}, None
+    await notes(f"源码包已全部投递到 {remote}；安装器不会再访问网络")
+    return {"KC_TMUX_SRC_DIR": remote, "KC_TMUX_FORCE_OFFLINE": "1"}, remote
 
 
 def _tmux_install_marks(lines: list[str]) -> list[tuple[str, list[str]]]:
@@ -13381,7 +14145,6 @@ def _tmux_install_value(marks: list[tuple[str, list[str]]], key: str) -> list[st
 
 _TMUX_INSTALL_STAGE_LABELS = {
     "setup": "准备构建目录",
-    "base64": "投递安装脚本",
     "toolchain": "检查编译工具链",
     "libevent": f"编译 libevent {LIBEVENT_SRC_VERSION}",
     "ncurses": f"编译 ncurses {NCURSES_SRC_VERSION}",
@@ -13391,8 +14154,6 @@ _TMUX_INSTALL_STAGE_LABELS = {
 
 _TMUX_INSTALL_STAGE_HINTS = {
     "setup": "检查 /tmp 是否可写、磁盘是否已满。",
-    "base64": "安装 coreutils（yum install -y coreutils / apt-get install -y coreutils）"
-              "后重试，或改用 package_path 传离线安装包。",
     "toolchain": "先装编译器与 make（yum/dnf install -y gcc make，"
                  "apt-get install -y build-essential），再重试；没有工具链就无法源码编译。",
     "libevent": f"安装 libevent 开发包（yum/dnf install -y libevent-devel，"
@@ -13417,9 +14178,16 @@ def _tmux_install_summary(marks: list[tuple[str, list[str]]]) -> list[str]:
         value = _tmux_install_value(marks, key)
         return value[0] if value else default
 
+    def dep_version(name: str):
+        for mark_name, rest in marks:
+            if mark_name == "dver" and len(rest) >= 2 and rest[0] == name:
+                return rest[1]
+        return None
+
     versions = [rest[0] for name, rest in marks if name == "ver" and rest]
     pm, pkg, deps = first("pm"), first("pkg"), first("deps")
     libev, ncurs = first("libevent"), first("ncurses")
+    levv, ncurv = dep_version("libevent"), dep_version("ncurses")
     out: list[str] = []
     if pm is not None:
         if pm == "none":
@@ -13434,13 +14202,17 @@ def _tmux_install_summary(marks: list[tuple[str, list[str]]]) -> list[str]:
         out.append("构建依赖：安装完成" if deps == "0"
                    else "构建依赖：安装失败或部分缺失（继续用系统已有工具）")
     if libev is not None:
-        out.append({"have": "libevent：系统开发包可用",
-                    "built": f"libevent：已从源码编译安装 {LIBEVENT_SRC_VERSION}",
+        out.append({"have": ("libevent：系统开发包可用"
+                             + (f"（{levv}）" if levv else "")),
+                    "built": (f"libevent：已从源码编译安装 "
+                              f"{levv or LIBEVENT_SRC_VERSION}"),
                     "failed": "libevent：源码编译失败"}.get(libev,
                                                            f"libevent：{libev}"))
     if ncurs is not None:
-        out.append({"have": "ncurses：系统开发头文件可用",
-                    "built": f"ncurses：已从源码编译安装 {NCURSES_SRC_VERSION}",
+        out.append({"have": ("ncurses：系统开发头文件可用"
+                             + (f"（{ncurv}）" if ncurv else "")),
+                    "built": (f"ncurses：已从源码编译安装 "
+                              f"{ncurv or NCURSES_SRC_VERSION}"),
                     "failed": "ncurses：源码编译失败"}.get(ncurs,
                                                            f"ncurses：{ncurs}"))
     if first("tool") == "ok":
@@ -13448,7 +14220,8 @@ def _tmux_install_summary(marks: list[tuple[str, list[str]]]) -> list[str]:
                    ("/pkg-config）" if first("pc") == "ok" else "）"))
     tmux = first("tmux")
     if tmux is not None:
-        out.append(f"tmux：已从源码编译安装 {TMUX_SRC_VERSION}" if tmux == "built"
+        final = versions[-1] if versions else TMUX_SRC_VERSION
+        out.append(f"tmux：已从源码编译安装 {final}" if tmux == "built"
                    else f"tmux：{tmux}")
     return out
 
@@ -13505,56 +14278,58 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
     in_wsl = await _tmux_needs_wsl(p, s, skind)
     if in_wsl:
         return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
-                                          timeout, where="WSL", wsl=True)
+                                          timeout, where="WSL", wsl=True, shell=shell)
     if skind == "fish":
         # fish 标签不能用 _exec(sudo=True)。走与 WSL 相同的 NOPASSWD 路径：
         # 脚本经 sh -c 执行，tmux 自己也支持 fish 作为控制 pane shell。
         return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
-                                          timeout, where="当前 fish shell")
+                                          timeout, where="当前 fish shell", shell=shell)
     cleanup: list[str] = []
+    remote_src: str | None = None
+    inst_local: Path | None = None
+    inst_remote: str | None = None
     try:
-        if package_path:
-            src = Path(package_path)
-            if not src.is_file():
-                raise ValueError(f"package_path is not a file: {package_path}")
-            suffix = "".join(src.suffixes) or ".bin"
-            remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
-            if (s.get("protocol") or "").lower() == "ssh":
-                size = src.stat().st_size
-                got = await _sftp_call(
-                    p, s, "sftpPut", (str(src.resolve()), remote, None, size, timeout),
-                    timeout, "uploading the tmux package")
-                if got.get("size") != size:
-                    raise RuntimeError("安装包上传不完整；没有执行安装。")
-            else:
-                remote = str(src.resolve())
-            cleanup.append(remote)
-            install = _tmux_package_install_cmd(remote)
-        elif package_url:
-            suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(package_url).suffix) or ".bin"
-            remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
-            got = await _exec(p, s, f"curl -fsSL -o {shlex.quote(remote)} "
-                                    f"{shlex.quote(package_url)}", timeout, tag=tag)
-            if got["status"] != "done" or got["rc"] != 0:
-                raise RuntimeError("下载安装包失败："
-                                   + (" / ".join(got["body"][-2:]) or "no output"))
-            cleanup.append(remote)
-            install = _tmux_package_install_cmd(remote)
-        else:
-            install = _tmux_installer_cmd()
         async with _tab_lock(s):
-            if not package_path and not package_url:
-                # 安装器先落盘再执行：一行几 KB 的 gzip+base64 在屏幕上既难排查，
-                # 也不好原样复用；落盘后出错时用户能直接看脚本本身。
-                pre = await _exec(p, s, "command -v base64 >/dev/null 2>&1 && "
-                                       "command -v gzip >/dev/null 2>&1", 15, tag=tag)
-                if pre["rc"] != 0:
-                    raise RuntimeError("主机上没有 base64/gzip，无法投递安装脚本；"
-                                       "请改用 package_path 离线安装包。")
+            if package_path:
+                src = Path(package_path)
+                if not src.is_file():
+                    raise ValueError(f"package_path is not a file: {package_path}")
+                suffix = "".join(src.suffixes) or ".bin"
+                remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
+                if (s.get("protocol") or "").lower() == "ssh":
+                    size = src.stat().st_size
+                    got = await _sftp_call(
+                        p, s, "sftpPut", (str(src.resolve()), remote, None, size, timeout),
+                        timeout, "uploading the tmux package")
+                    if got.get("size") != size:
+                        raise RuntimeError("安装包上传不完整；没有执行安装。")
+                else:
+                    remote = str(src.resolve())
+                cleanup.append(remote)
+                install = _tmux_package_install_cmd(remote)
+                run_timeout = int(timeout)
+            elif package_url:
+                suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(package_url).suffix) or ".bin"
+                remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
+                got = await _exec(p, s, f"curl -fsSL -o {shlex.quote(remote)} "
+                                        f"{shlex.quote(package_url)}", timeout, tag=tag)
+                if got["status"] != "done" or got["rc"] != 0:
+                    raise RuntimeError("下载安装包失败："
+                                       + (" / ".join(got["body"][-2:]) or "no output"))
+                cleanup.append(remote)
+                install = _tmux_package_install_cmd(remote)
+                run_timeout = int(timeout)
+            else:
+                # 源码包先在本机下载缓存，再经 SFTP 投递；目标机因此可以完全离线。
+                env, remote_src = await _tmux_prepare_sources(
+                    p, s, shell, tag, timeout, wsl=False)
+                env = {**_tmux_forward_env(), **env}
+                # 安装器本身也落盘执行：SSH 目标走 SFTP，本机 tab 用本机临时文件。
+                run_path, inst_local, inst_remote = await _tmux_stage_installer_target(
+                    p, s, skind, timeout, wsl=False)
+                install = _tmux_installer_run_cmd(run_path, env)
                 # 源码编译（可能连 libevent / ncurses 一起）比装包慢得多，给足时间。
                 run_timeout = max(int(timeout), TMUX_SRC_BUILD_TIMEOUT)
-            else:
-                run_timeout = int(timeout)
             try:
                 out = await _exec(p, s, install, run_timeout, sudo=True, tag=tag)
             except SudoRefused as e:
@@ -13585,6 +14360,17 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
         _TMUX_INSTALL_SUMMARY[s["id"]] = _tmux_install_summary(marks)
         return version
     finally:
+        if remote_src:
+            with contextlib.suppress(Exception):
+                # 目录和文件都是 SFTP 登录用户的，无需（也不应该）再触发一次 sudo。
+                await _exec(p, s, f"rm -rf {shlex.quote(remote_src)}", 20, tag=tag)
+        if inst_local is not None:
+            with contextlib.suppress(OSError):
+                inst_local.unlink(missing_ok=True)
+        if inst_remote:
+            with contextlib.suppress(Exception):
+                await _sftp_call(p, s, "sftpUnlink", (inst_remote, 30), 30,
+                                 "removing the tmux installer")
         for path in cleanup:
             with contextlib.suppress(Exception):
                 await _exec(p, s, f"rm -f {shlex.quote(path)}", 20, tag=tag)
@@ -13609,13 +14395,16 @@ async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
 
 async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str | None,
                                package_url: str | None, timeout: int,
-                               where: str, wsl: bool = False) -> str:
+                               where: str, wsl: bool = False,
+                               shell: dict | None = None) -> str:
     """没有 Termius sudo 预授权的目标（WSL、fish 标签）：要求 sudo 免密。
     Windows 只装进 WSL，不装原生 tmux。
 
     `wsl` 说的是「要装的东西在 WSL 里」，而不是「tab 是 PowerShell」：SSH 到 Windows
     时 Termius 的默认 shell 是 Git Bash，它是 POSIX，可 tmux 仍然只能装进 WSL。"""
     in_wsl = wsl or skind in ("powershell", "cmd")
+    inst_local: Path | None = None
+    inst_remote: str | None = None
     if package_path:
         src = Path(package_path)
         if not src.is_file():
@@ -13629,13 +14418,26 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
                    f"{shlex.quote(package_url)} && "
                    + _tmux_package_install_cmd(remote))
     else:
-        install = _tmux_installer_cmd()
+        env, _ = await _tmux_prepare_sources(p, s, shell, None, timeout, wsl=in_wsl)
+        env = {**_tmux_forward_env(), **env}
+        run_path, inst_local, inst_remote = await _tmux_stage_installer_target(
+            p, s, skind, timeout, wsl=in_wsl)
+        install = _tmux_installer_run_cmd(run_path, env)
         timeout = max(int(timeout), TMUX_SRC_BUILD_TIMEOUT)
     # 安装步骤统一以 root 运行（要求 NOPASSWD）；否则脚本内部再 sudo
     # 会在这里非交互地卡住。
     script = ("sudo -n true || { echo KCSUDOFAIL; exit 1; }; "
               "sudo -n -- sh -c " + shlex.quote(install))
-    out = await _tmux_install_script(p, s, skind, script, timeout, wsl=in_wsl)
+    try:
+        out = await _tmux_install_script(p, s, skind, script, timeout, wsl=in_wsl)
+    finally:
+        if inst_local is not None:
+            with contextlib.suppress(OSError):
+                inst_local.unlink(missing_ok=True)
+        if inst_remote:
+            with contextlib.suppress(Exception):
+                await _sftp_call(p, s, "sftpUnlink", (inst_remote, 30), 30,
+                                 "removing the tmux installer")
     body = "\n".join(out["body"])
     if "KCSUDOFAIL" in body:
         raise RuntimeError(f"{where} 里的 sudo 需要密码，安装器无法非交互运行；"

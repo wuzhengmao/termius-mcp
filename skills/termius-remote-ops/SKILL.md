@@ -52,7 +52,7 @@ netstat -ano | grep 9222          # 有监听就正常
 | 看 tmux pane 池 | `tmux_status`：会话、`control-mode`（借用 dashboard / 独立控制窗 / 无）、每个 pane 的状态/前台命令/空闲时长 |
 | 更新任务总览面板 | `progress(title, steps, note, session_tag)`：开工、每完成一步、拿到重要结果时调用；只写状态文件，不打扰任务 pane |
 | 立即回收空闲 pane | `tmux_reclaim`：只杀空闲、非 copy-mode、非用户手开的 pane；busy 的一律留下 |
-| 装 tmux | `install_tmux`：**先征得用户同意**再调用；默认分层安装器（包管理器 → 源码编译 tmux 3.3a，缺头文件时连 libevent/ncurses 一起编），支持离线包；只有重探到 `>= 3.0` 才算装成；Windows 装进 WSL |
+| 装 tmux | `install_tmux`：**先征得用户同意**再调用；默认分层安装器（包管理器 → 源码编译 tmux 3.8a，缺头文件时连 libevent 2.1.13-stable / ncurses 6.5 一起编），源码包先缓存在本机再经 SFTP 投递，支持离线包；只有重探到 `>= 3.0` 才算装成；Windows 装进 WSL。版本可用 `KC_TMUX_SRC_VERSION` 等覆盖，`KC_TMUX_VERBOSE=1` 输出全量构建日志 |
 | 自己开本地 tab | `open_local_tab()`：默认**复用本会话空闲的** Local Terminal；忙/脏时等一小会再新开，绝不打断；`new_tab=true` 强制新开。自动命名 `<客户端前缀>-<session_tag>`（`dsh-` / `cc-` / `agent-`），可 `run_command` / `shell_info` / `rename_tab` / `close_tab`；不碰用户的 tab |
 | 给 tab 改名 | `rename_tab(session, name)`，只能改本会话自己开的 tab |
 
@@ -89,7 +89,7 @@ netstat -ano | grep 9222          # 有监听就正常
   走屏幕通道（直接报错让你用 `new_tab=true` 单独开），因为往一块多人共用的屏里键入没法
   靠轮流来保证安全。
 - **没有 tmux**：不报错，照常 plain 模式，返回值里会说明。需要安装时**先问用户**，再调用
-  `install_tmux`（分层安装器会自己编 tmux 3.3a，必要时连 libevent/ncurses 一起编；也可传离线安装包；Windows 只装进 WSL）。它只认重探到的 `tmux -V >= 3.0`，装不成会说明卡在哪一层。
+  `install_tmux`（分层安装器会自己编 tmux 3.8a，必要时连 libevent 2.1.13-stable / ncurses 6.5 一起编；源码包先缓存在本机、再经 SFTP 投递，目标机没有外网也能装；也可传离线安装包；Windows 只装进 WSL）。它只认重探到的 `tmux -V >= 3.0`，装不成会说明卡在哪一层。
 
 ### Windows 主机：tmux 一律走 WSL
 

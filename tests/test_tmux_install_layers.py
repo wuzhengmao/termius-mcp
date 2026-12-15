@@ -8,8 +8,7 @@
   安装器，覆盖主路径（包管理器版本不够 → 编译依赖 → 源码编译）和 libevent /
   ncurses 兜底路径；fixture 里的「源码包」是本地生成的小 tar.gz，不联网。
 """
-import base64
-import gzip
+import asyncio
 import hashlib
 import io
 import os
@@ -69,9 +68,12 @@ class FakeHost:
         self.ver_file = root / "tmux.version"
         for d in (self.bin, self.prefix, self.fixtures):
             d.mkdir(parents=True)
-        _fixture_tar(self.fixtures / "libevent.tar.gz", "libevent-2.1.12-stable")
-        _fixture_tar(self.fixtures / "ncurses.tar.gz", "ncurses-6.4")
-        _fixture_tar(self.fixtures / "tmux.tar.gz", "tmux-3.3a")
+        _fixture_tar(self.fixtures / "libevent.tar.gz",
+                     "libevent-" + server.LIBEVENT_SRC_VERSION)
+        _fixture_tar(self.fixtures / "ncurses.tar.gz",
+                     "ncurses-" + server.NCURSES_SRC_VERSION)
+        _fixture_tar(self.fixtures / "tmux.tar.gz",
+                     "tmux-" + server.TMUX_SRC_VERSION)
         self.sha = {name: hashlib.sha256((self.fixtures / name).read_bytes()).hexdigest()
                     for name in ("libevent.tar.gz", "ncurses.tar.gz", "tmux.tar.gz")}
         self.ver_file.write_text("2.9a\n", encoding="utf-8")
@@ -95,16 +97,36 @@ class FakeHost:
         _exe(self.bin / "cc", """\
             #!/bin/sh
             printf 'cc %s\\n' "$*" >> "$KC_LOG"
+            out=''
+            prev=''
+            for a in "$@"; do
+              [ "$prev" = -o ] && out=$a
+              prev=$a
+            done
             case "$*" in
-              */tc.c*) want=curses ;;
-              */t.c*) want=event ;;
-              *) want= ;;
+              *lv.c*)
+                case " $* " in
+                  *" -I$KC_PREFIX/include "*)
+                    [ -f "$KC_PREFIX/include/event.h" ] || exit 1
+                    ver=$(cat "$KC_PREFIX/.libevent-ver" 2>/dev/null || echo "@LIBEVENT_VER@") ;;
+                  *) ver=${KC_FAKE_SYS_LIBEVENT_VER:-} ;;
+                esac ;;
+              *nv.c*)
+                case " $* " in
+                  *" -I$KC_PREFIX/include "*)
+                    [ -f "$KC_PREFIX/include/curses.h" ] || exit 1
+                    ver=$(cat "$KC_PREFIX/.ncurses-ver" 2>/dev/null || echo "@NCURSES_VER@") ;;
+                  *) ver=${KC_FAKE_SYS_NCURSES_VER:-} ;;
+                esac ;;
+              *) exit "${KC_CC_RC:-1}" ;;
             esac
-            if [ -n "$want" ] && [ -f "$KC_PREFIX/include/$want.h" ]; then
-              exit 0
-            fi
-            exit "${KC_CC_RC:-1}"
-            """)
+            [ -n "$ver" ] || exit 1
+            [ -n "$out" ] || exit 1
+            { printf '#!/bin/sh\\n'; printf 'printf "%%s\\\\n" "%s"\\n' "$ver"; } > "$out"
+            chmod 755 "$out"
+            exit 0
+            """.replace("@LIBEVENT_VER@", server.LIBEVENT_SRC_VERSION)
+                .replace("@NCURSES_VER@", server.NCURSES_SRC_VERSION))
         _exe(self.bin / "pkg-config", """\
             #!/bin/sh
             exit "${KC_PKGCONFIG_RC:-1}"
@@ -127,24 +149,33 @@ class FakeHost:
               case $comp in
                 libevent)
                   mkdir -p "$KC_PREFIX/include" "$KC_PREFIX/lib"
-                  : > "$KC_PREFIX/include/event.h" ;;
+                  : > "$KC_PREFIX/include/event.h"
+                  : > "$KC_PREFIX/lib/libevent.so"
+                  printf '%s\\n' "${KC_NEW_LIBEVENT_VER:-@LIBEVENT_VER@}" > "$KC_PREFIX/.libevent-ver" ;;
                 ncurses)
                   mkdir -p "$KC_PREFIX/include" "$KC_PREFIX/lib"
-                  : > "$KC_PREFIX/include/curses.h" ;;
+                  : > "$KC_PREFIX/include/curses.h"
+                  : > "$KC_PREFIX/lib/libncurses.so"
+                  : > "$KC_PREFIX/lib/libtinfo.so"
+                  printf '%s\\n' "${KC_NEW_NCURSES_VER:-@NCURSES_VER@}" > "$KC_PREFIX/.ncurses-ver" ;;
                 tmux)
                   mkdir -p "$KC_PREFIX/bin"
-                  { printf '#!/bin/sh\\n'; printf 'printf "tmux %s\\\\n"\\n' "${KC_NEW_TMUX_VER:-3.3a}"; } > "$KC_PREFIX/bin/tmux"
+                  { printf '#!/bin/sh\\n'; printf 'printf "tmux %s\\\\n"\\n' "${KC_NEW_TMUX_VER:-@TMUX_VER@}"; } > "$KC_PREFIX/bin/tmux"
                   chmod +x "$KC_PREFIX/bin/tmux"
-                  printf '%s\\n' "${KC_NEW_TMUX_VER:-3.3a}" > "$KC_TMUX_VER_FILE" ;;
+                  printf '%s\\n' "${KC_NEW_TMUX_VER:-@TMUX_VER@}" > "$KC_TMUX_VER_FILE" ;;
               esac
               exit 0
             fi
+            printf '  CC fake-%s.o\\n' "$comp"
+            [ -n "${KC_FAKE_MAKE_SLEEP:-}" ] && sleep "$KC_FAKE_MAKE_SLEEP"
             if [ "${KC_MAKE_FAIL_FOR:-}" = "$comp" ]; then
               printf 'make: *** [%s] Error 1\\n' "$comp" >&2
               exit 2
             fi
             exit 0
-            """)
+            """.replace("@TMUX_VER@", server.TMUX_SRC_VERSION)
+                .replace("@LIBEVENT_VER@", server.LIBEVENT_SRC_VERSION)
+                .replace("@NCURSES_VER@", server.NCURSES_SRC_VERSION))
 
     def _install_pm(self) -> None:
         _exe(self.bin / "dnf", """\
@@ -165,11 +196,28 @@ class FakeHost:
             printf 'curl %s\\n' "$*" >> "$KC_LOG"
             dest=''
             url=''
+            for a in "$@"; do
+              case $a in
+                https://*|http://*) url=$a ;;
+              esac
+            done
+            case " $* " in
+              *" -fsSIL "*)
+                case $url in
+                  *libevent*) n=$(wc -c < "$KC_FIXTURES/libevent.tar.gz") ;;
+                  *ncurses*) n=$(wc -c < "$KC_FIXTURES/ncurses.tar.gz") ;;
+                  *tmux*) n=$(wc -c < "$KC_FIXTURES/tmux.tar.gz") ;;
+                  *) exit 6 ;;
+                esac
+                printf 'HTTP/1.1 200 OK\\r\\nContent-Length: %s\\r\\n\\r\\n' "$n"
+                exit 0 ;;
+            esac
             while [ $# -gt 0 ]; do
               case $1 in
                 -o) dest=$2; shift 2 ;;
                 --retry) shift 2 ;;
-                *) url=$1; shift ;;
+                --connect-timeout) shift 2 ;;
+                *) shift ;;
               esac
             done
             case $url in
@@ -180,11 +228,22 @@ class FakeHost:
                 fi ;;
             esac
             case $url in
-              *libevent*) cp "$KC_FIXTURES/libevent.tar.gz" "$dest" ;;
-              *ncurses*) cp "$KC_FIXTURES/ncurses.tar.gz" "$dest" ;;
-              *tmux*) cp "$KC_FIXTURES/tmux.tar.gz" "$dest" ;;
+              *libevent*) src="$KC_FIXTURES/libevent.tar.gz" ;;
+              *ncurses*) src="$KC_FIXTURES/ncurses.tar.gz" ;;
+              *tmux*) src="$KC_FIXTURES/tmux.tar.gz" ;;
               *) exit 22 ;;
             esac
+            if [ -n "${KC_CURL_SLEEP:-}" ]; then
+              n=$(wc -c < "$src")
+              third=$(( n / 3 + 1 ))
+              head -c "$third" "$src" > "$dest"
+              sleep 1
+              tail -c +$(( third + 1 )) "$src" | head -c "$third" >> "$dest"
+              sleep 1
+              tail -c +$(( third * 2 + 1 )) "$src" >> "$dest"
+            else
+              cp "$src" "$dest"
+            fi
             """)
         _exe(self.bin / "tmux", """\
             #!/bin/sh
@@ -261,14 +320,255 @@ def test_the_installer_uses_the_declared_versions_and_no_upstream_script():
     assert "KC_TMUX_PREFIX" in script          # 测试可重定向安装前缀
 
 
-def test_the_delivery_line_is_small_enough_and_round_trips():
-    cmd = server._tmux_installer_cmd()
-    blob = re.search(r"printf %s '([A-Za-z0-9+/=]+)' \| base64 -d \| gzip -d",
-                     cmd).group(1)
-    decoded = gzip.decompress(base64.b64decode(blob)).decode("utf-8")
-    assert decoded == server._tmux_installer_script()
-    # 屏幕通道一行太长会等不到回显稳定窗口；安装器正文 gzip+base64 后应远小于 8 KB。
-    assert len(cmd) < 8000, len(cmd)
+def test_the_installer_runs_from_a_staged_file():
+    cmd = server._tmux_installer_run_cmd(
+        "/tmp/.kc-tmux-install-abcd.sh",
+        {"KC_TMUX_SRC_DIR": "/tmp/kc-tmux-src-abcd",
+         "KC_TMUX_FORCE_OFFLINE": "1"})
+    assert "sh /tmp/.kc-tmux-install-abcd.sh" in cmd
+    assert "KC_TMUX_SRC_DIR=/tmp/kc-tmux-src-abcd" in cmd
+    assert "KC_TMUX_FORCE_OFFLINE=1" in cmd
+    assert "rm -f /tmp/.kc-tmux-install-abcd.sh" in cmd
+    assert "base64" not in cmd
+
+
+class _FakeSftpPage:
+    def __init__(self, short: bool = False):
+        self.puts: list[tuple[str, int, bytes]] = []
+        self.short = short
+
+    async def call(self, method, sid, *args):
+        assert method == "sftpPut"
+        src, remote, mode, size, _timeout = args
+        data = Path(src).read_bytes()
+        assert len(data) == size
+        self.puts.append((remote, mode, data))
+        return {"size": size - 1 if self.short else size, "md5": None}
+
+
+def test_the_installer_is_staged_locally_for_a_local_tab():
+    s = {"id": "e94836de", "name": "local", "protocol": "local"}
+    run_path, local, remote = asyncio.run(
+        server._tmux_stage_installer_target(None, s, "posix", 30, wsl=False))
+    try:
+        assert remote is None
+        assert Path(run_path) == local.resolve()
+        assert local.read_text(encoding="utf-8") == server._tmux_installer_script()
+    finally:
+        local.unlink(missing_ok=True)
+
+
+def test_the_installer_is_uploaded_over_sftp_for_an_ssh_target():
+    s = {"id": "e94836de", "name": "host", "protocol": "ssh"}
+    page = _FakeSftpPage()
+    run_path, local, remote = asyncio.run(
+        server._tmux_stage_installer_target(page, s, "posix", 30, wsl=False))
+    try:
+        assert remote == run_path
+        assert remote.startswith("/tmp/.kc-tmux-install-")
+        assert page.puts and page.puts[0][0] == remote
+        assert page.puts[0][1] == 0o700
+        assert page.puts[0][2] == server._tmux_installer_script().encode()
+    finally:
+        local.unlink(missing_ok=True)
+
+
+def test_an_incomplete_installer_upload_is_refused():
+    s = {"id": "e94836de", "name": "host", "protocol": "ssh"}
+    with pytest.raises(RuntimeError, match="上传不完整"):
+        asyncio.run(server._tmux_stage_installer_target(
+            _FakeSftpPage(short=True), s, "posix", 30, wsl=False))
+
+
+def test_the_source_versions_are_the_current_stable_releases():
+    assert server.TMUX_SRC_VERSION == "3.8a"
+    assert server.LIBEVENT_SRC_VERSION == "2.1.13-stable"
+    assert server.NCURSES_SRC_VERSION == "6.5"
+    assert server.TMUX_SRC_URL.endswith("/3.8a/tmux-3.8a.tar.gz")
+    assert server.LIBEVENT_SRC_URL.endswith(
+        "/release-2.1.13-stable/libevent-2.1.13-stable.tar.gz")
+    assert server.NCURSES_SRC_URL.endswith("/ncurses-6.5.tar.gz")
+    for sha in (server.TMUX_SRC_SHA256, server.LIBEVENT_SRC_SHA256,
+                server.NCURSES_SRC_SHA256):
+        assert re.fullmatch(r"[0-9a-f]{64}", sha)
+
+
+def test_version_and_verbose_overrides_reach_both_sides(monkeypatch):
+    monkeypatch.setenv("KC_TMUX_SRC_VERSION", "3.9")
+    monkeypatch.setenv("KC_TMUX_SRC_SHA256", "A" * 64)
+    monkeypatch.setenv("KC_TMUX_VERBOSE", "1")
+    tmux = server._tmux_src_specs()[0]
+    assert tmux["version"] == "3.9"
+    assert tmux["url"].endswith("/3.9/tmux-3.9.tar.gz")
+    assert tmux["sha256"] == "a" * 64
+    monkeypatch.delenv("KC_TMUX_SRC_SHA256")
+    assert server._tmux_src_specs()[0]["sha256"] == ""   # 未提供就不拿旧校验和卡它
+    script = server._tmux_installer_script()
+    assert "KC_TMUX_SRC_VERSION" in script
+    assert "KC_TMUX_VERBOSE" in script
+    forward = server._tmux_forward_env()
+    assert forward["KC_TMUX_SRC_VERSION"] == "3.9"
+    assert forward["KC_TMUX_VERBOSE"] == "1"
+
+
+def test_the_local_cache_dir_is_visible_and_redirectable(monkeypatch, tmp_path):
+    redirect = tmp_path / "cache"
+    monkeypatch.setenv(server.TMUX_SRC_CACHE_ENV, str(redirect))
+    assert server._tmux_src_cache_dir() == redirect
+    monkeypatch.delenv(server.TMUX_SRC_CACHE_ENV)
+    default = server._tmux_src_cache_dir()
+    assert default.name == "tmux-src" and "termius-mcp" in default.parts
+
+
+class _Notes:
+    def __init__(self):
+        self.lines: list[str] = []
+
+    async def __call__(self, text: str) -> None:
+        self.lines.append(str(text))
+
+
+def _file_spec(tmp_path: Path, payload: bytes = b"source tarball") -> dict:
+    path = tmp_path / "pkg.tar.gz"
+    path.write_bytes(payload)
+    return {"key": "tmux", "file": "tmux.tar.gz", "version": "test",
+            "url": path.as_uri(),
+            "sha256": hashlib.sha256(payload).hexdigest(), "mirror": False}
+
+
+def test_local_download_caches_and_reuses_the_source(monkeypatch, tmp_path):
+    monkeypatch.setenv(server.TMUX_SRC_CACHE_ENV, str(tmp_path / "cache"))
+    spec = _file_spec(tmp_path)
+    monkeypatch.setattr(server, "_tmux_src_specs", lambda: [spec])
+    notes = _Notes()
+    first = asyncio.run(server._tmux_fetch_sources_local(notes))
+    assert first is not None and first[0][1].is_file()
+    assert any("本机下载完成" in line for line in notes.lines)
+    notes2 = _Notes()
+    second = asyncio.run(server._tmux_fetch_sources_local(notes2))
+    assert second is not None
+    assert any("缓存命中" in line for line in notes2.lines)
+
+
+def test_a_local_download_with_a_bad_checksum_falls_back(monkeypatch, tmp_path):
+    monkeypatch.setenv(server.TMUX_SRC_CACHE_ENV, str(tmp_path / "cache"))
+    spec = _file_spec(tmp_path)
+    spec["sha256"] = "0" * 64
+    monkeypatch.setattr(server, "_tmux_src_specs", lambda: [spec])
+    notes = _Notes()
+    assert asyncio.run(server._tmux_fetch_sources_local(notes)) is None
+    assert any("回退到目标机自行下载" in line for line in notes.lines)
+
+
+def test_a_local_target_gets_the_cache_dir_and_forced_offline(monkeypatch, tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    cached = cache / "tmux-3.8a.tar.gz"
+    cached.write_bytes(b"x")
+    monkeypatch.setenv(server.TMUX_SRC_CACHE_ENV, str(cache))
+
+    async def fake_fetch(notes):
+        return [({"key": "tmux", "file": "tmux.tar.gz"}, cached)]
+
+    async def no_note(p, s, shell, text):
+        return None
+
+    monkeypatch.setattr(server, "_tmux_fetch_sources_local", fake_fetch)
+    monkeypatch.setattr(server, "_tmux_tab_note", no_note)
+    env, remote = asyncio.run(server._tmux_prepare_sources(
+        None, {"id": "x", "name": "local", "protocol": "local"},
+        {"kind": "posix"}, "tag", 30, wsl=False))
+    assert remote is None
+    assert env["KC_TMUX_SRC_DIR"] == str(cache.resolve())
+    assert env["KC_TMUX_FORCE_OFFLINE"] == "1"
+
+
+def test_sources_are_delivered_over_sftp_for_an_ssh_target(monkeypatch, tmp_path):
+    cached = tmp_path / "tmux-3.8a.tar.gz"
+    cached.write_bytes(b"tarball bytes")
+    spec = {"key": "tmux", "file": "tmux.tar.gz", "version": "3.8a",
+            "url": "https://example.invalid/tmux-3.8a.tar.gz",
+            "sha256": hashlib.sha256(cached.read_bytes()).hexdigest(),
+            "mirror": True}
+
+    async def fake_fetch(notes):
+        return [(spec, cached)]
+
+    calls: list[tuple[str, bool]] = []
+
+    async def fake_exec(p, s, command, timeout, sudo=False, tag=None):
+        calls.append((command, sudo))
+        return {"status": "done", "rc": 0, "body": []}
+
+    async def no_note(p, s, shell, text):
+        return None
+
+    monkeypatch.setattr(server, "_tmux_fetch_sources_local", fake_fetch)
+    monkeypatch.setattr(server, "_tmux_tab_note", no_note)
+    monkeypatch.setattr(server, "_exec", fake_exec)
+    page = _FakeSftpPage()
+    env, remote = asyncio.run(server._tmux_prepare_sources(
+        page, {"id": "x", "name": "host", "protocol": "ssh"},
+        {"kind": "posix"}, "tag", 30, wsl=False))
+    assert remote and remote.startswith("/tmp/kc-tmux-src-")
+    assert env["KC_TMUX_SRC_DIR"] == remote
+    assert env["KC_TMUX_FORCE_OFFLINE"] == "1"
+    assert page.puts and page.puts[0][0] == f"{remote}/tmux.tar.gz"
+    assert page.puts[0][2] == cached.read_bytes()
+    # 目录必须由 SFTP 用户创建；root 建的目录普通用户写不进去。
+    assert any("mkdir" in command and not sudo for command, sudo in calls)
+
+
+def test_a_failed_local_fetch_leaves_the_target_to_download(monkeypatch):
+    async def fake_fetch(notes):
+        return None
+
+    async def no_note(p, s, shell, text):
+        return None
+
+    monkeypatch.setattr(server, "_tmux_fetch_sources_local", fake_fetch)
+    monkeypatch.setattr(server, "_tmux_tab_note", no_note)
+    env, remote = asyncio.run(server._tmux_prepare_sources(
+        _FakeSftpPage(), {"id": "x", "name": "host", "protocol": "ssh"},
+        {"kind": "posix"}, "tag", 30, wsl=False))
+    assert env == {} and remote is None
+
+
+def _installer_function(name: str) -> str:
+    """从生成的安装器里原样抠出一个函数的定义。"""
+    script = server._tmux_installer_script()
+    m = re.search(rf"^{name}\(\) \{{\n(.*?)^\}}", script, re.M | re.S)
+    assert m, f"{name} not found in the generated installer"
+    return f"{name}() {{\n{m.group(1)}}}\n"
+
+
+def _run_installer_funcs(body: str) -> subprocess.CompletedProcess:
+    """只跑安装器里的版本函数，不执行安装流程。"""
+    funcs = "".join(_installer_function(n) for n in ("vnum", "vge", "vok"))
+    script = "MIN_MAJOR=3\nMIN_MINOR=0\n" + funcs + body
+    return subprocess.run([_posix_sh()], input=script, capture_output=True,
+                          encoding="utf-8", errors="replace")
+
+
+def test_the_version_parser_is_defined_once_and_handles_every_shape():
+    script = server._tmux_installer_script()
+    assert script.count("\nvnum() {") == 1, "vnum() 只能定义一次"
+    assert script.count("\nvge() {") == 1, "vge() 只能定义一次"
+    for raw, expected in (("2.1.13-stable", "2.1.13"),
+                          ("2.1.12-stable", "2.1.12"),
+                          ("6.5", "6.5"), ("3.8a", "3.8"),
+                          ("next-3.4", "3.4"), ("v3.8a", "3.8")):
+        proc = _run_installer_funcs(f'vnum "{raw}"\n')
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == expected, (raw, proc.stdout)
+
+
+def test_the_tmux_gate_accepts_two_and_three_segment_versions():
+    for raw, expected in (("3.8a", 0), ("3.0", 0), ("3.0.1", 0),
+                          ("next-3.4", 0), ("2.9a", 1), ("2.9.9", 1),
+                          ("none", 1), ("", 1)):
+        proc = _run_installer_funcs(f'vok "{raw}"\n')
+        assert proc.returncode == expected, (raw, proc.returncode, proc.stderr)
 
 
 # ---- 判定层 ------------------------------------------------------------------
@@ -301,8 +601,8 @@ def test_a_successful_layered_install_summarises_every_layer():
         "KCSTAGE|pm|dnf", "KCSTAGE|pkg|1", "KCSTAGE|ver|2.9a",
         "KCSTAGE|deps|1", "KCSTAGE|tool|ok",
         "KCSTAGE|libevent|built", "KCSTAGE|ncurses|built",
-        "KCSTAGE|tmux|built", "KCSTAGE|ver|3.3a",
-        "KCSTAGE|result|ok|3.3a"])
+        "KCSTAGE|tmux|built", f"KCSTAGE|ver|{server.TMUX_SRC_VERSION}",
+        f"KCSTAGE|result|ok|{server.TMUX_SRC_VERSION}"])
     summary = server._tmux_install_summary(marks)
     joined = "\n".join(summary)
     assert "libevent：已从源码编译安装" in joined
@@ -310,16 +610,30 @@ def test_a_successful_layered_install_summarises_every_layer():
     assert "tmux：已从源码编译安装" in joined
 
 
+def test_the_summary_reports_the_detected_dependency_versions():
+    marks = server._tmux_install_marks([
+        "KCSTAGE|dver|libevent|2.1.13-stable",
+        "KCSTAGE|libevent|built",
+        "KCSTAGE|dver|ncurses|6.5",
+        "KCSTAGE|ncurses|have",
+        "KCSTAGE|tmux|built", f"KCSTAGE|ver|{server.TMUX_SRC_VERSION}"])
+    joined = "\n".join(server._tmux_install_summary(marks))
+    assert "libevent：已从源码编译安装 2.1.13-stable" in joined
+    assert "ncurses：系统开发头文件可用（6.5）" in joined
+
+
 def test_the_default_apply_path_runs_the_layered_installer(monkeypatch):
     """默认路径必须投递本地安装器，而不是再回退到上游脚本。"""
     import inspect
     source = inspect.getsource(server._install_tmux_apply)
-    assert "_tmux_installer_cmd()" in source
+    assert "_tmux_stage_installer_target" in source
+    assert "_tmux_prepare_sources" in source
+    assert "_tmux_installer_run_cmd" in source
     assert "awslabs" not in source
 
 
 @pytest.mark.parametrize("version,ok", [
-    ("tmux 2.9a", False), ("tmux 3.0", True), ("tmux 3.3a", True),
+    ("tmux 2.9a", False), ("tmux 3.0", True), ("tmux 3.8a", True),
     ("tmux next-3.6", True), (None, False), ("", False)])
 def test_the_version_gate_is_numeric(version, ok):
     assert server._tmux_version_ok(version) is ok
@@ -348,10 +662,13 @@ def test_an_old_package_version_falls_through_to_source_builds(tmp_path):
     assert server._tmux_install_value(marks, "libevent") == ["built"]
     assert server._tmux_install_value(marks, "ncurses") == ["built"]
     assert server._tmux_install_value(marks, "tmux") == ["built"]
-    assert server._tmux_install_value(marks, "result") == ["ok", "3.3a"]
-    assert "阶段 3/5：源码编译 libevent 2.1.12-stable" in proc.stdout
-    assert "阶段 4/5：源码编译 ncurses 6.4" in proc.stdout
-    assert "阶段 5/5：源码编译 tmux 3.3a" in proc.stdout
+    assert server._tmux_install_value(marks, "result") == [
+        "ok", server.TMUX_SRC_VERSION]
+    assert (f"阶段 3/5：源码编译 libevent {server.LIBEVENT_SRC_VERSION}"
+            in proc.stdout)
+    assert (f"阶段 4/5：源码编译 ncurses {server.NCURSES_SRC_VERSION}"
+            in proc.stdout)
+    assert (f"阶段 5/5：源码编译 tmux {server.TMUX_SRC_VERSION}" in proc.stdout)
     assert not host.build.exists(), "构建目录失败后/成功后都要清掉"
 
 
@@ -372,7 +689,76 @@ def test_a_second_run_reuses_the_libraries_it_already_built(tmp_path):
     log = host.log.read_text(encoding="utf-8")
     assert "libevent.tar.gz" not in log
     assert "ncurses.tar.gz" not in log
-    assert "/ncurses-6.4" not in log
+    assert f"/ncurses-{server.NCURSES_SRC_VERSION}" not in log
+
+
+def _seed_prefix_libs(host: FakeHost, lev: str, ncur: str) -> None:
+    """模拟 $PREFIX 里已有的库：头文件 + 库文件 + 版本标记。"""
+    inc = host.prefix / "include"
+    lib = host.prefix / "lib"
+    inc.mkdir(parents=True, exist_ok=True)
+    lib.mkdir(parents=True, exist_ok=True)
+    (inc / "event.h").write_text("", encoding="utf-8")
+    (lib / "libevent.so").write_text("", encoding="utf-8")
+    (host.prefix / ".libevent-ver").write_text(lev + "\n", encoding="utf-8")
+    (inc / "curses.h").write_text("", encoding="utf-8")
+    (lib / "libncurses.so").write_text("", encoding="utf-8")
+    (host.prefix / ".ncurses-ver").write_text(ncur + "\n", encoding="utf-8")
+
+
+def test_old_dependency_versions_in_the_prefix_are_rebuilt(tmp_path):
+    """$PREFIX 里已有 libevent 2.1.12 / ncurses 6.4 时必须重编升级。"""
+    host = FakeHost(tmp_path)
+    _seed_prefix_libs(host, "2.1.12", "6.4")
+    proc = host.run()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "libevent 2.1.12" in proc.stdout
+    assert "重新编译升级" in proc.stdout
+    assert "ncurses 6.4" in proc.stdout
+    marks = marks_of(proc)
+    assert server._tmux_install_value(marks, "libevent") == ["built"]
+    assert server._tmux_install_value(marks, "ncurses") == ["built"]
+    assert f"libevent {server.LIBEVENT_SRC_VERSION} 编译安装完成" in proc.stdout
+    assert f"ncurses {server.NCURSES_SRC_VERSION} 编译安装完成" in proc.stdout
+
+
+def test_sufficient_dependency_versions_in_the_prefix_are_not_rebuilt(tmp_path):
+    host = FakeHost(tmp_path)
+    _seed_prefix_libs(host, server.LIBEVENT_SRC_VERSION,
+                      server.NCURSES_SRC_VERSION)
+    host.log.write_text("", encoding="utf-8")
+    proc = host.run()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    marks = marks_of(proc)
+    assert server._tmux_install_value(marks, "libevent") == ["have"]
+    assert server._tmux_install_value(marks, "ncurses") == ["have"]
+    log = host.log.read_text(encoding="utf-8")
+    assert "libevent.tar.gz" not in log
+    assert "ncurses.tar.gz" not in log
+
+
+def test_a_new_enough_system_library_is_used_without_rebuilding(tmp_path):
+    host = FakeHost(tmp_path)
+    host.log.write_text("", encoding="utf-8")
+    proc = host.run(KC_FAKE_SYS_LIBEVENT_VER=server.LIBEVENT_SRC_VERSION,
+                    KC_FAKE_SYS_NCURSES_VER=server.NCURSES_SRC_VERSION)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    marks = marks_of(proc)
+    assert server._tmux_install_value(marks, "libevent") == ["have"]
+    assert server._tmux_install_value(marks, "ncurses") == ["have"]
+    log = host.log.read_text(encoding="utf-8")
+    assert "libevent.tar.gz" not in log
+    assert "ncurses.tar.gz" not in log
+
+
+def test_unrecognizable_system_versions_are_treated_as_unusable(tmp_path):
+    """拿不到版本就按不可用处理：宁可编一次，也不误判为够新。"""
+    host = FakeHost(tmp_path)
+    proc = host.run()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    marks = marks_of(proc)
+    assert server._tmux_install_value(marks, "libevent") == ["built"]
+    assert server._tmux_install_value(marks, "ncurses") == ["built"]
 
 
 def test_a_missing_libevent_build_is_reported_as_that_layer(tmp_path):
@@ -385,7 +771,7 @@ def test_a_missing_libevent_build_is_reported_as_that_layer(tmp_path):
     assert not (host.prefix / "include" / "event.h").exists()
     text = server._tmux_install_failure(marks, proc.returncode, "2.9a",
                                         proc.stdout.splitlines())
-    assert "编译 libevent 2.1.12-stable" in text
+    assert f"编译 libevent {server.LIBEVENT_SRC_VERSION}" in text
     assert server.LIBEVENT_SRC_URL in text
 
 
@@ -399,7 +785,7 @@ def test_a_missing_ncurses_build_is_reported_as_that_layer(tmp_path):
     assert "ncurses 编译/安装失败" in proc.stdout
     text = server._tmux_install_failure(marks, proc.returncode, "2.9a",
                                         proc.stdout.splitlines())
-    assert "编译 ncurses 6.4" in text
+    assert f"编译 ncurses {server.NCURSES_SRC_VERSION}" in text
     assert server.NCURSES_SRC_URL in text
 
 
@@ -411,7 +797,7 @@ def test_a_tmux_build_failure_is_reported_as_that_layer(tmp_path):
     assert server._tmux_install_value(marks, "result") == ["failed", "tmux-src"]
     text = server._tmux_install_failure(marks, proc.returncode, "2.9a",
                                         proc.stdout.splitlines())
-    assert "编译 tmux 3.3a" in text
+    assert f"编译 tmux {server.TMUX_SRC_VERSION}" in text
     assert server.TMUX_SRC_URL in text
 
 
@@ -441,7 +827,8 @@ def test_a_preseeded_source_dir_skips_downloading_entirely(tmp_path):
                     KC_TMUX_SRC_DIR=host.posix(host.fixtures))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "使用预置源码" in proc.stdout
-    assert server._tmux_install_value(marks_of(proc), "result") == ["ok", "3.3a"]
+    assert server._tmux_install_value(marks_of(proc), "result") == [
+        "ok", server.TMUX_SRC_VERSION]
     assert "curl" not in host.log.read_text(encoding="utf-8")
 
 
@@ -452,6 +839,71 @@ def test_a_blocked_github_falls_back_to_the_mirror(tmp_path):
     log = host.log.read_text(encoding="utf-8")
     assert "ghproxy.net/https://github.com/libevent" in log
     assert "直连下载失败，改用镜像" in proc.stdout
+
+
+def test_force_offline_still_installs_from_preseeded_sources(tmp_path):
+    """目标机完全不能下载时，预置源码仍然要装成功（离线兜底的验收点）。"""
+    host = FakeHost(tmp_path)
+    proc = host.run(KC_CURL_BLOCK_GITHUB="1", KC_TMUX_FORCE_OFFLINE="1",
+                    KC_TMUX_SRC_DIR=host.posix(host.fixtures))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "使用预置源码" in proc.stdout
+    assert "目标机下载已禁用" not in proc.stdout
+    assert server._tmux_install_value(marks_of(proc), "result") == [
+        "ok", server.TMUX_SRC_VERSION]
+    assert "curl" not in host.log.read_text(encoding="utf-8")
+
+
+def test_force_offline_without_the_package_fails_where_it_is_needed(tmp_path):
+    host = FakeHost(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    proc = host.run(KC_TMUX_FORCE_OFFLINE="1", KC_TMUX_SRC_DIR=host.posix(empty))
+    assert proc.returncode != 0
+    assert "目标机下载已禁用" in proc.stdout
+    assert server._tmux_install_value(marks_of(proc), "result") == [
+        "failed", "libevent"]
+    assert "curl" not in host.log.read_text(encoding="utf-8")
+
+
+def test_builds_show_compile_unit_lines(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.run()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for comp in ("libevent", "ncurses", "tmux"):
+        assert f"  CC fake-{comp}.o" in proc.stdout
+
+
+def test_a_silent_build_prints_a_heartbeat(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.run(KC_FAKE_MAKE_SLEEP="2", KC_TMUX_HEARTBEAT="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "libevent 编译 进行中" in proc.stdout
+    assert "已用" in proc.stdout
+
+
+def test_verbose_mode_prints_the_raw_build_log(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.run(KC_TMUX_VERBOSE="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "fake-configure" in proc.stdout
+
+
+def test_every_executed_stage_reports_its_elapsed_time(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.run()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "阶段完成：" in proc.stdout and "耗时" in proc.stdout
+    assert any(name == "time" for name, _ in marks_of(proc))
+
+
+def test_a_download_reports_size_and_speed(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.run(KC_CURL_SLEEP="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "下载完成：libevent.tar.gz" in proc.stdout
+    assert "/s" in proc.stdout
+    assert "下载 libevent.tar.gz：" in proc.stdout
 
 
 def test_a_source_package_with_the_wrong_checksum_is_rejected(tmp_path):

@@ -11,10 +11,10 @@
       "source": {
         "source": "npm",
         "package": "cc-termius-mcp",
-        "version": "0.2.17"
+        "version": "0.2.20"
       },
       "description": "Drive the Termius tabs you already have open: registers the termius MCP server and the termius-remote-ops skill, provisioning the Python runtime on first run.",
-      "version": "0.2.17",
+      "version": "0.2.20",
       "author": {
         "name": "wuzhengmao"
       },

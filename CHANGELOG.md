@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.5.18 - 2026-12-16
+
+### Changed
+- **The installer's version parser now exists exactly once, and its behaviour is
+  pinned by tests.** The generated script used to contain two `vnum()` definitions
+  (the first kept only two version segments, the second supported three); the later
+  one happened to win, so it worked, but deleting or reordering them could have made
+  `2.1.12` and `2.1.13` compare equal and silently stop dependency upgrades. There is
+  now a single three-segment implementation, `vok()` compares through the same
+  `vge()` helper (so three-segment tmux versions are handled too), and tests assert
+  the single definition plus the exact parsing of `2.1.13-stable`, `6.5`, `3.8a`,
+  `next-3.4` and similar inputs.
+
+## 0.5.17 - 2026-12-16
+
+### Changed
+- **The tmux source build follows the latest stable release, 3.8a** (published
+  2026-12-09). Hosts that need a source build now get tmux 3.8a instead of 3.8; the
+  download URL and SHA-256 are updated together, and the `>= 3.0` acceptance gate is
+  unchanged.
+- **Existing libevent / ncurses are judged by version, not just by the presence of a
+  header.** Both the system and the install prefix are probed; if libevent is below
+  2.1.13-stable or ncurses is below 6.5, the installer rebuilds it into the prefix and
+  re-verifies the installed version. A version that cannot be read is treated as
+  "unusable", so the installer compiles once rather than wrongly trusting an old copy.
+  Re-running after the upgrade detects 2.1.13-stable / 6.5 and skips the rebuild.
+
+## 0.5.16 - 2026-12-16
+
+### Changed
+- **`install_tmux` no longer goes silent while it works.** Source downloads show
+  downloaded/total bytes, percent and speed, and a mirror switch or retry is called out;
+  extraction prints one line; configure/make print compile-unit summaries (`CC foo.o`,
+  `CCLD tmux`) instead of thousands of raw command lines, with a heartbeat every ~10
+  seconds (component + elapsed) whenever a build is quiet. Each stage reports its elapsed
+  time, and `KC_TMUX_VERBOSE=1` brings back the full raw build log.
+- **The source build now targets the current stable releases:** tmux 3.8, libevent
+  2.1.13-stable and ncurses 6.5 (was 3.3a / 2.1.12-stable / 6.4). The `>= 3.0` gate, the
+  SHA-256 checks and the existing `KC_TMUX_*` overrides are unchanged.
+- **The source tarballs are cached on the machine running the MCP server and delivered
+  over SFTP**, so a target with no outside network still installs. The cache is visible
+  and reusable (`%LOCALAPPDATA%\termius-mcp\tmux-src`, `~/Library/Caches/termius-mcp/tmux-src`
+  or `~/.cache/termius-mcp/tmux-src`; `KC_TMUX_CACHE_DIR` redirects it, deleting the
+  directory clears it). Delivery and download progress both appear in the target tab;
+  when this machine cannot fetch a package either, the target falls back to downloading
+  for itself exactly as before.
+
 ## 0.5.15 - 2026-12-15
 
 ### Changed
