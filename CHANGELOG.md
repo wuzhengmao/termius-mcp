@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.22 - 2026-12-16
+
+### Fixed
+- **A finished tmux upgrade could be reported as a failed one.** The installer compiles
+  tmux into `/usr/local/bin` and then verifies it by running `tmux -V` again. In a tab
+  shell that had already run `tmux` before the upgrade, bash had cached the *old* path
+  (`/usr/bin/tmux`), and changing the filesystem does not invalidate that cache — so the
+  fresh 3.8a binary sat in place while the verification read 2.9a and the tool gave up
+  with "stuck at install-time version check". Reproduced on 10.168.11.40 (Kylin V10,
+  aarch64, tmux 2.9a → 3.8a): every install layer succeeded, `tmux -V` still said 2.9a,
+  and `hash -r` immediately turned it into 3.8a. The probe script now clears the command
+  hash table first, and the installer's own version reader does the same so a package
+  manager swapping the binary mid-run is not masked by a stale entry either. After the
+  fix the same host attaches in tmux mode on reconnect and the gate reports 3.8a.
+
+### Tests
+- `tests/test_tmux.py::test_the_probe_sees_an_upgrade_that_landed_ahead_on_the_path`:
+  reproduces the real shape of the bug in a persistent shell — cache the old path, then
+  drop the new binary into a directory that is already earlier on `PATH` without
+  touching `PATH`, and require the probe to report the new version. Verified to fail
+  without the fix (`v=tmux_2.9a`) and pass with it (`v=tmux_3.8a`), so it pins the
+  behaviour instead of the source text.
+
 ## 0.5.21 - 2026-12-16
 
 ### Fixed

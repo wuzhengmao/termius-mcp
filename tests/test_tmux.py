@@ -74,6 +74,47 @@ def test_the_probe_script_is_one_line_and_does_not_depend_on_double_quotes():
     assert "KCTMUX v=%s|in=%s" in script and "${TMUX:+1}" in script
 
 
+def test_the_probe_sees_an_upgrade_that_landed_ahead_on_the_path(tmp_path):
+    """升级器把新版装到 /usr/local/bin 之后，同一个 tab shell 里的裸 `tmux` 仍会命中
+    hash 表里缓存的旧路径。真机上因此出现过「编译安装成功、安装后校验却是旧版本」的
+    误报（10.168.11.40：2.9a → 3.8a，报「安装失败」，hash -r 后立刻是 3.8a）。
+    这里用一个持久 shell 复现：先缓存旧路径，再把新目录插到 PATH 最前面，探测必须
+    拿到新版。"""
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("需要本机 POSIX sh")
+    fakebin = tmp_path / "fakebin"
+    old_dir = tmp_path / "usrbin"
+    new_dir = tmp_path / "localbin"
+    for d in (fakebin, old_dir, new_dir):
+        d.mkdir()
+    # 探测脚本在 MINGW/MSYS 上会转去问 wsl.exe；给一个只说 Linux 的 uname 稳住分支。
+    (fakebin / "uname").write_text("#!/bin/sh\necho Linux\n")
+    (old_dir / "tmux").write_text("#!/bin/sh\necho 'tmux 2.9a'\n")
+    (fakebin / "uname").chmod(0o755)
+    (old_dir / "tmux").chmod(0o755)
+
+    # MSYS 的 sh 把 `D:` 里的冒号当 PATH 分隔符，临时目录必须转成 /d/... 形式。
+    def msys(p):
+        s = Path(p).as_posix()
+        return "/" + s[0].lower() + s[2:]
+
+    script = (
+        # 1) 父 shell 直接执行一次（不走命令替换），把旧路径记进 hash 表
+        f"PATH={msys(fakebin)}:{msys(new_dir)}:{msys(old_dir)}:$PATH; "
+        f"tmux -V >/dev/null; "
+        # 2) 新版出现在 PATH 里更靠前的目录（/usr/local/bin）——PATH 本身没变，
+        #    bash 不知道文件系统变了，hash 表仍指向旧路径
+        f"cp {msys(old_dir)}/tmux {msys(new_dir)}/tmux; "
+        f"chmod +x {msys(new_dir)}/tmux; sed -i s/2.9a/3.8a/ {msys(new_dir)}/tmux; "
+        + server._tmux_probe_script()
+    )
+    r = subprocess.run([sh, "-c", script], capture_output=True, text=True,
+                       timeout=60)
+    assert "v=tmux_3.8a" in r.stdout, (
+        f"探测被 hash 表粘在旧路径上：{r.stdout.strip()!r} / {r.stderr.strip()!r}")
+
+
 def test_windows_goes_through_wsl_and_never_inlines_the_script():
     """PowerShell 5.1 的原生参数传递会在第一个内嵌双引号处截断，8 KB 的一行也等不到
     屏幕通道的回显稳定窗口；所以 Windows 的 tmux 脚本必须先落盘，命令行里只出现

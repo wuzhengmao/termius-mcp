@@ -48,7 +48,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.21"
+__version__ = "0.5.22"
 
 
 def _server_banner() -> str:
@@ -7004,6 +7004,11 @@ def _tmux_probe_script() -> str:
     全程不用双引号：这段脚本可能被 cmd 分支用双引号整段包住，里面的双引号会把命令
     截断。判断空值一律写 `x$var = x...`。"""
     return (
+        # 先清掉命令 hash 表。同一个 tab shell 里刚跑过 `tmux -V` 时，bash 会把
+        # PATH 解析结果缓存下来；安装器把新版装到 /usr/local/bin 之后，裸 `tmux`
+        # 仍然命中缓存里的旧路径（/usr/bin/tmux），于是「编译安装成功」被误判成
+        # 「安装后版本校验失败」。清缓存是幂等的，`hash` 不是内建时静默跳过。
+        "hash -r 2>/dev/null; "
         "v=$( { tmux -V 2>/dev/null || echo none; } | tr ' ' '_' ); "
         "case x$v in x) v=empty ;; esac; w=0; "
         "if [ x$v = xnone ]; then "
@@ -13639,6 +13644,9 @@ reap_old_tmux
 stage_end
 
 vraw() {
+  # 同一 shell 里先跑过一次 `tmux -V` 就会把旧路径缓存进 hash 表；阶段 1 用包管理器
+  # 换掉二进制后，裸 `tmux` 仍会命中缓存里的旧版本，检查因此失真。
+  hash -r 2>/dev/null
   _v=$(tmux -V 2>/dev/null) || { printf 'none'; return 0; }
   _v=$(printf '%s' "$_v" | tr -d '\r')
   set -- $_v
