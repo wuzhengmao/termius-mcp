@@ -49,7 +49,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.24"
+__version__ = "0.5.25"
 
 
 # ---------- 工具调用时间预算 -------------------------------------------------
@@ -965,8 +965,16 @@ PAGER_WAIT = 0.4
 PAGER_SCREEN_TAIL = 20
 
 
+# 同一任务已经持有的 tab 锁（(task id, lock path) -> 重入计数）。文件锁不认识
+# 「这是同一个调用自己又进来一次」：install_tmux 这类把整段操作放在一把 tab 锁里、
+# 内部却还会调用自带加锁的辅助函数（_install_tmux_apply / _tmux_after_connect）的
+# 路径。只有显式声明 `shared=True` 的内部辅助函数才享受这次重入；普通调用嵌套
+# `_tab_lock` 仍然必须报 busy（既有契约）。
+_TAB_LOCK_OWNERS: dict[tuple[int, str], int] = {}
+
+
 @contextlib.asynccontextmanager
-async def _tab_lock(s: dict, wait: float | None = None):
+async def _tab_lock(s: dict, wait: float | None = None, shared: bool = False):
     """One input call per tab at a time. Every KiroCrew session spawns its own MCP
     process, so an asyncio.Lock would only cover one of them: use flock on a file per
     tab id, which the kernel releases even if the process dies mid-call. Wait briefly
@@ -974,10 +982,26 @@ async def _tab_lock(s: dict, wait: float | None = None):
     Humans typing in Termius are not covered -- this only serialises MCP callers.
 
     `wait` overrides LOCK_WAIT for the few tmux orchestration bursts (pane allocation)
-    that legitimately take longer than a single typed command."""
+    that legitimately take longer than a single typed command.
+
+    `shared=True` is for helpers that may run inside a multi-step operation already
+    holding this tab (install_tmux): when the SAME asyncio task holds it, acquiring
+    again is a no-op instead of deadlocking against itself. An explicit nested
+    `_tab_lock` without `shared=True` still refuses with "busy", exactly as before."""
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", s["id"])
-    fd = os.open(LOCK_DIR / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    path = LOCK_DIR / f"{safe}.lock"
+    key = (id(asyncio.current_task()), str(path))
+    if shared and _TAB_LOCK_OWNERS.get(key):
+        _TAB_LOCK_OWNERS[key] += 1
+        try:
+            yield
+        finally:
+            _TAB_LOCK_OWNERS[key] -= 1
+            if not _TAB_LOCK_OWNERS[key]:
+                _TAB_LOCK_OWNERS.pop(key, None)
+        return
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (LOCK_WAIT if wait is None else wait)
@@ -991,9 +1015,11 @@ async def _tab_lock(s: dict, wait: float | None = None):
                                    "Check with read_terminal and retry.")
             await asyncio.sleep(delay)
             delay = min(0.1, delay * 2)
+        _TAB_LOCK_OWNERS[key] = 1
         try:
             yield
         finally:
+            _TAB_LOCK_OWNERS.pop(key, None)
             _unlock(fd)
     finally:
         os.close(fd)
@@ -1448,7 +1474,7 @@ def _forget_tab(tab_id: str) -> None:
     cannot reuse a dead tab or inherit its claim/shell/dirty state."""
     for path in (_opened_path(tab_id), _claim_path(tab_id), _dirty_path(tab_id),
                  _shell_path(tab_id), _tmux_path(tab_id), _shared_path(tab_id),
-                 _tmux_gate_path(tab_id)):
+                 _tmux_gate_path(tab_id), _tmux_plain_path(tab_id)):
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
     with contextlib.suppress(OSError):
@@ -1793,16 +1819,25 @@ def _describe(c: dict) -> str:
 
 
 async def _close_tab_now(p: Page, s: dict, tag: str | None = None,
-                         require_idle: bool = False) -> None:
+                         require_idle: bool = False,
+                         require_unclaimed: bool = False) -> None:
     """Close one tab through Termius' own tab-bar callback, then forget its state.
     A claim by another tag refuses the close. `tag=None` is the temporary-tab path: any
     claim at all refuses it, because a temporary tab belongs to no tag.
 
     `require_idle` re-checks, inside the tab lock, that nothing is running and the tab
     is not blocked; the automatic convergence uses it so a command that started between
-    the caller's look and this close is never pulled away."""
-    async with _tab_lock(s):
+    the caller's look and this close is never pulled away.
+
+    `require_unclaimed` refuses even a claim of the caller's own tag: `close_after`
+    uses it so a tab that a concurrent call has just reused is never closed under it."""
+    async with _tab_lock(s, shared=True):
         claim = _read_claim(s["id"])
+        if require_unclaimed and claim:
+            raise RuntimeError(
+                f"tab {s['name']} ({s['id'][:8]}) was claimed by {_describe(claim)} "
+                "after this call released it; a concurrent call is using it, so it was "
+                "left open")
         if claim and not _mine(claim, tag):
             raise RuntimeError(f"tab {s['name']} is claimed by {_describe(claim)}; refusing "
                                "to close it")
@@ -1831,12 +1866,15 @@ async def _close_tab_now(p: Page, s: dict, tag: str | None = None,
 
 
 async def _close_tabs(sessions: list[dict], p: Page | None = None,
-                      tag: str | None = None) -> tuple[int, list[str]]:
+                      tag: str | None = None,
+                      require_unclaimed: bool = False) -> tuple[int, list[str]]:
     """(closed count, errors) for tabs owned by `tag`. Non-owned tabs are never closed.
-    A tab that is already gone or claimed by another tag is an explicit error."""
+    A tab that is already gone or claimed by another tag is an explicit error.
+    `require_unclaimed` also refuses a tab a concurrent call of the same tag is using."""
     if p is None:
         async with Page() as page:
-            return await _close_tabs(sessions, page, tag)
+            return await _close_tabs(sessions, page, tag,
+                                     require_unclaimed=require_unclaimed)
     closed, errors = 0, []
     closed_ids: set[str] = set()
     for s in sessions:
@@ -1845,7 +1883,7 @@ async def _close_tabs(sessions: list[dict], p: Page | None = None,
                               f"(session_tag {tag!r})")
             continue
         try:
-            await _close_tab_now(p, s, tag)
+            await _close_tab_now(p, s, tag, require_unclaimed=require_unclaimed)
         except Exception as e:
             errors.append(f"{s['name']} ({s['id'][:8]}): {e}")
         else:
@@ -1928,9 +1966,37 @@ def _touch_claim(s: dict, tag: str | None = None) -> None:
 # connect.lock are not and must survive the sweep.
 TAB_STEM = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F-]{4,}$")
 
+# 调用方读完 tab 列表的时间点，供紧接着的 _sweep_markers 使用。走 ContextVar 而不是
+# 关键字参数：legacy 测试把 _sweep_markers 换成了只认 (sessions, partial, tag) 的包装。
+_SWEEP_SINCE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "kc_sweep_since", default=None)
+
+
+def _marker_before(path: Path, since: float | None) -> bool:
+    """Whether `path` existed before the caller's tab-list snapshot.
+
+    A file written after the snapshot belongs to a tab that appeared after the list was
+    read -- another caller is opening it right now. Its stat can race with that writer,
+    so a failure to stat means "not safely older"."""
+    if since is None:
+        return True
+    try:
+        return path.stat().st_mtime < since
+    except OSError:
+        return False
+
+
+def _claim_refreshed(claim: dict, since: float) -> bool:
+    """Whether a live claim was last touched after the snapshot.
+
+    Then the tab is being worked in right now (a same-tag call refreshes the claim's
+    `last` on every command), even if the tab appeared before the snapshot."""
+    last = claim.get("last")
+    return isinstance(last, (int, float)) and last > since
+
 
 def _sweep_markers(sessions: list[dict], partial: bool = False,
-                   tag: str | None = None) -> None:
+                   tag: str | None = None, since: float | None = None) -> None:
     """Delete markers for tabs Termius no longer has. Nothing expires these files on its
     own: a session that ends leaves its .opened and .lock behind, and they accumulate
     (63 files, some two days old, before this existed). Best effort -- a sweep must never
@@ -1942,15 +2008,22 @@ def _sweep_markers(sessions: list[dict], partial: bool = False,
 
     A live claim for a gone tab is left alone unless it carries this call's tag: it may
     have been opened after the list was read, by a caller that is working in it now.
-    """
+    `since` is that list's snapshot time: a marker written afterwards belongs to a tab
+    another caller is opening right now (concurrent connect_host calls no longer hold a
+    shared tag lock), so it is never swept even when its claim carries this tag."""
     if partial:
         return
+    cutoff = since if since is not None else _SWEEP_SINCE.get()
+    # Only an explicit snapshot may hide *files* by mtime; without one, a marker written
+    # in the same clock tick as this sweep must still be collectable (its claim decides).
+    claim_cutoff = cutoff if cutoff is not None else time.time()
     try:
         live = {s["id"] for s in sessions}
         stale = [f for f in LOCK_DIR.iterdir()
                  if f.suffix in (".opened", ".claim", ".lock", ".dirty", ".shell",
-                                 ".tmux", ".shared", ".tmuxgate")
-                 and TAB_STEM.match(f.stem) and f.stem not in live]
+                                 ".tmux", ".shared", ".tmuxgate", ".tmuxplain")
+                 and TAB_STEM.match(f.stem) and f.stem not in live
+                 and _marker_before(f, cutoff)]
     except OSError:
         return
     for gone in [t for t in _LAST_ROW if t not in live]:
@@ -1967,10 +2040,12 @@ def _sweep_markers(sessions: list[dict], partial: bool = False,
                 # tab list this sweep ran against was read, and a session is working in
                 # it right now. Taking its .claim would free a tab someone holds; taking
                 # its .opened would make reuse stop recognising the tab, so the next
-                # connect_host opens a duplicate.
+                # connect_host opens a duplicate. A claim refreshed after the snapshot
+                # protects every marker of that tab, not just the .claim file.
                 with _claims_mutex():
                     c = _read_claim(f.stem)     # None once dead or idled out
-                    if c is None or _mine(c, tag):
+                    if c is None or (_mine(c, tag)
+                                     and not _claim_refreshed(c, claim_cutoff)):
                         f.unlink(missing_ok=True)
         except OSError:
             continue
@@ -2006,6 +2081,10 @@ async def list_hosts(query: str | None = None,
 
 
 CONNECT_WAIT_MAX = 120
+# A same-host connect already in progress holds its per-host lock for at most `wait`
+# (capped at CONNECT_WAIT_MAX above). Wait that long so the second call can reuse the
+# tab the first one opened instead of failing.
+CONNECT_LOCK_WAIT = CONNECT_WAIT_MAX + 10
 
 # "#84" names a saved host by Termius' own local id. Only all digits after the # is an
 # id reference; anything else is a label, exactly as before.
@@ -2084,21 +2163,40 @@ def _hostkey_mode() -> str:
     return m if m in ("add", "once", "ask") else "ask"
 
 
+def _connect_lock_key(target: dict, host: str) -> str:
+    """The physical identity that must not be connected twice at once: the saved host.
+
+    Per host, not per session_tag: two tags connecting the same saved host would still
+    produce two tabs unless the two calls queue behind the same file lock. Different
+    hosts hash to different files, so their connects run in parallel."""
+    if target.get("local_id") is not None:
+        return f"id:{target['local_id']}"
+    address = str(target.get("address") or "").strip()
+    if address:
+        return f"addr:{address.lower()}"
+    label = str(target.get("label") or "").strip()
+    if label:
+        return f"label:{label.lower()}"
+    return "ref:" + str(host or "").strip().lower()
+
+
 @contextlib.asynccontextmanager
-async def _connect_lock():
-    """One connect at a time across all MCP processes: the new tab is found by diffing
-    the tab list, so two simultaneous connects could each take the other's tab."""
+async def _connect_lock(key: str):
+    """One connect at a time for ONE saved host, across all MCP processes: the new tab
+    is found by diffing the tab list, so two simultaneous connects of the same host
+    could each take the other's tab. Different hosts connect in parallel."""
     LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(LOCK_DIR / "connect.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:16]
+    fd = os.open(LOCK_DIR / f"connect-{digest}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 30
+        deadline = loop.time() + CONNECT_LOCK_WAIT
         while True:
             if _try_lock(fd):
                 break
             if loop.time() >= deadline:
-                raise RuntimeError("another connect_host call is in progress; "
-                                   "nothing was opened. Retry shortly.")
+                raise RuntimeError("another connect_host call for this host is in "
+                                   "progress; nothing was opened. Retry shortly.")
             await asyncio.sleep(0.2)
         try:
             yield
@@ -2387,19 +2485,27 @@ async def _connect_tab(host: str, dry_run: bool = False, wait: int = 30,
         # Several main windows: the new tab might land in one this server cannot see.
         if p.windows > 1:
             raise RuntimeError(_window_warning(p) + " Nothing was opened.")
-        async with _connect_lock():
+        # Resolve the reference first: TERMIUS_CONNECT_ALLOW is written in labels, and a
+        # label-less host is judged by its address. Nothing is opened here, so this does
+        # not need the per-host connect lock.
+        target, reuse_ok = await _resolve_ref(p, host)
+        who = (str(target.get("label") or "").strip()
+               or str(target.get("address") or "").strip())
+        if not _connect_allowed(who):
+            raise RuntimeError(f"host {host!r} is not in TERMIUS_CONNECT_ALLOW; "
+                               "nothing was opened.")
+        async with _connect_lock(_connect_lock_key(target, host)):
+            snapshot_at = time.time()
             existing = await p.call("sessions")
             if tag:
-                _sweep_markers(existing, tag=tag)   # before this tab's own markers are written
+                # before this tab's own markers are written; markers younger than the
+                # snapshot belong to a concurrent connect of another host
+                token = _SWEEP_SINCE.set(snapshot_at)
+                try:
+                    _sweep_markers(existing, tag=tag)
+                finally:
+                    _SWEEP_SINCE.reset(token)
             before = {s["id"] for s in existing}
-            # Resolve the reference first: TERMIUS_CONNECT_ALLOW is written in labels,
-            # and a label-less host is judged by its address. Nothing is opened here.
-            target, reuse_ok = await _resolve_ref(p, host)
-            who = (str(target.get("label") or "").strip()
-                   or str(target.get("address") or "").strip())
-            if not _connect_allowed(who):
-                raise RuntimeError(f"host {host!r} is not in TERMIUS_CONNECT_ALLOW; "
-                                   "nothing was opened.")
             res = await p.call("connectHost", host, True)
             want = (res["label"] or "").lower()
             if not new_tab and not temp:
@@ -2558,9 +2664,11 @@ async def connect_host(host: str, dry_run: bool = False, wait: int = 30,
         raise RuntimeError(
             "connect_host 需要 session_tag：未传时无法保持 tab。请传 session_tag；"
             "一次性连接请改用 run_on_host，它会在执行后立即关闭临时 tab。")
-    async with _tag_lock(tag):
-        r = await _connect_tab(host, dry_run=dry_run, wait=wait, new_tab=new_tab,
-                               probe=probe, tag=tag, tmux=probe)
+    # No tag lock here: `_connect_tab` serialises tab creation per saved host, and the
+    # wait for the prompt / probe / tmux attach can last CONNECT_WAIT_MAX seconds.
+    # Holding the tag for that long made every other call of this tag answer "busy".
+    r = await _connect_tab(host, dry_run=dry_run, wait=wait, new_tab=new_tab,
+                           probe=probe, tag=tag, tmux=probe)
     if r["kind"] == "dry-reuse":
         return (f"dry run ok: would reuse tab {r['s']['id'][:8]} "
                 f"({r['label']}); nothing was opened or claimed.")
@@ -2817,6 +2925,54 @@ def _temp_note(s: dict, temp: bool) -> str:
     return s.get("_temp_close_error") or ""
 
 
+async def _tmux_reuse_probe(p: Page, s: dict, tag: str, shared: bool) -> dict:
+    """复用一个 plain tab 时的 tmux 门控结论。
+
+    没有有效结论（或已过期）才补一次探测：复用快路径不能每次都探测，但也不能永远
+    不测——主机可能刚被装上 tmux。已经在 tmux 模式的 tab 不会走到这里；共享 tab 也
+    不探测（那块屏可能已经 attach，键入会落进当前 pane）。探测结论按 tab 缓存
+    TMUX_PLAIN_PROBE_TTL 秒。"""
+    old = {"enabled": _tmux_enabled(), "version": None, "state": None,
+           "note": "复用的 tab 不重复探测 tmux"}
+    if shared or not _tmux_enabled():
+        return old
+    cached = _tmux_plain_read(s["id"])
+    if cached is not None:
+        gate = cached["gate"]
+        return {"enabled": True, "version": gate.get("version"), "state": None,
+                "note": cached.get("note") or gate.get("note") or old["note"],
+                "gate": gate}
+    try:
+        data = await p.call("read", s["id"])
+        if _tmux_status_line(data):
+            return {"enabled": True, "version": None, "state": None,
+                    "note": "tab 在一个不由本服务器管理的 tmux client 里；"
+                            "没有探测，也没有接管。"}
+        shell = await _ensure_shell(p, s)
+        probe = await _tmux_plain_run(p, s, shell, _tmux_probe_script(),
+                                      TMUX_PROBE_TIMEOUT)
+        info = _tmux_parse_probe(probe.get("body") or [])
+        if probe.get("status") != "done" or info is None:
+            return {"enabled": True, "version": None, "state": None,
+                    "note": "复用的 tab 的 tmux 探测没有返回可解析的结果；"
+                            "按 plain 模式继续"}
+        gate = _tmux_host_gate(info.get("version"))
+    except Exception as e:
+        return {"enabled": True, "version": None, "state": None,
+                "note": f"复用的 tab 的 tmux 探测失败：{e}；按 plain 模式继续"}
+    if gate["ok"]:
+        attach = await _tmux_after_connect(p, s, tag)
+        if attach.get("state"):
+            return attach              # 已承载：状态文件写好，下次复用走 state 分支
+        note = attach.get("error") or attach.get("note") or "tmux 已可用但本次没有承载"
+        _tmux_plain_write(s["id"], gate, note)
+        return {"enabled": True, "version": gate["version"], "state": None,
+                "note": note, "gate": gate}
+    _tmux_plain_write(s["id"], gate, gate["note"])
+    return {"enabled": True, "version": gate["version"], "state": None,
+            "note": gate["note"], "gate": gate}
+
+
 @mcp.tool(annotations=EXEC)
 async def open_local_tab(new_tab: bool = False,
                          session_tag: str | None = None) -> str:
@@ -2900,8 +3056,7 @@ async def open_local_tab(new_tab: bool = False,
                     tmux_info = {"enabled": True, "version": state.get("version"),
                                  "state": state, "note": "已在 tmux 模式"}
                 else:
-                    tmux_info = {"enabled": _tmux_enabled(), "version": None,
-                                 "state": None, "note": "复用的 tab 不重复探测 tmux"}
+                    tmux_info = await _tmux_reuse_probe(p, s, tag, bool(shared))
                 which = ("primary tab" if primary is not None
                          and s["id"] == primary["id"] else "non-primary tab")
                 head = (f"[{s['name']}] reused existing tab {s['id'][:8]} ({which}) — "
@@ -3044,27 +3199,29 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                         tag: str | None = None, goal: str | None = None,
                         stage: str | None = None) -> tuple[dict, dict, str]:
     async with Page() as p:
+        # 连接（等提示符 / probe / tmux attach）不持 tag 锁：`_connect_tab` 自己按
+        # 主机串行化 tab 的创建与复用，同 tag 在别的 tab 上的调用不必等这次连接。
+        r = await _connect_tab(name, probe=False, ready=True,
+                               wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag,
+                               tmux=True)
+        s = r["s"]
+        # Only a claim THIS call created may be released at the end. Releasing one the
+        # caller already held (connect_host, then run_on_host on the same host) would
+        # take the tab out from under its own session's next command, and hand
+        # another session the gap.
+        if r.get("new_claim"):
+            claimed[s["id"]] = s["name"]
+        if not s["connected"]:
+            raise RuntimeError(f"tab {s['id'][:8]} opened but never connected. "
+                               + (r.get("trouble") or "read_terminal to see why")
+                               + "; the tab stays open so you can read it"
+                               + ("" if r.get("new_claim")
+                                  else ", and your existing claim on it is untouched"))
+        # A tab that never connected is deliberately left open for diagnosis. Once it
+        # did connect, this call may close it afterwards if close_after=true.
+        if opened is not None and r.get("kind") == "opened":
+            opened.append(s)
         async with _tag_lock(tag):
-            r = await _connect_tab(name, probe=False, ready=True,
-                                   wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag,
-                                   tmux=True)
-            s = r["s"]
-            # Only a claim THIS call created may be released at the end. Releasing one the
-            # caller already held (connect_host, then run_on_host on the same host) would
-            # take the tab out from under its own session's next command, and hand
-            # another session the gap.
-            if r.get("new_claim"):
-                claimed[s["id"]] = s["name"]
-            if not s["connected"]:
-                raise RuntimeError(f"tab {s['id'][:8]} opened but never connected. "
-                                   + (r.get("trouble") or "read_terminal to see why")
-                                   + "; the tab stays open so you can read it"
-                                   + ("" if r.get("new_claim")
-                                      else ", and your existing claim on it is untouched"))
-            # A tab that never connected is deliberately left open for diagnosis. Once it
-            # did connect, this call may close it afterwards if close_after=true.
-            if opened is not None and r.get("kind") == "opened":
-                opened.append(s)
             live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
             # 面板先行：goal/stage 明确要求时连 dashboard 一起建；否则只更新已有面板。
             # 失败只留一行 note，绝不影响下面的命令。
@@ -3336,10 +3493,13 @@ async def _run_on_host_tagged(names: list[str], command: str, timeout: int, sudo
     close_note = ""
     if close_after:
         if opened_tabs:
-            closed, close_errors = await _close_tabs(opened_tabs, tag=tag)
+            # 只关「本次新开、且此刻仍无人认领」的 tab：finally 里已经先释放了本次的
+            # claim，同 tag 的并发调用可能已经复用并重新认领了它。
+            closed, close_errors = await _close_tabs(opened_tabs, tag=tag,
+                                                     require_unclaimed=True)
             close_note = f"; closed {closed} tab(s) newly opened by this call"
             if close_errors:
-                close_note += "; close failed: " + " / ".join(close_errors)
+                close_note += "; skipped closing: " + " / ".join(close_errors)
         else:
             close_note = "; close_after: no tab was newly opened, reused tab left open"
     head = f"{len(names)} host(s), {ok} ok, {failed} failed"
@@ -3454,6 +3614,7 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
             return
 
         if host is not None:
+            # 连接不持 tag 锁：`_connect_tab` 按主机串行化 tab 的创建与复用。
             r = await _connect_tab(host, probe=False, tag=tag,
                                    wait=min(CONNECT_WAIT_MAX, max(10, timeout)),
                                    tmux=tmux)
@@ -3469,14 +3630,16 @@ async def _target(host: str | None, session: str | None, timeout: int, keep: boo
                                    "(host-key or password prompt? read_terminal)")
             session = r["s"]["id"][:8]
         async with Page() as p:
-            if session is None:
-                sessions = await p.call("sessions")
-                _sweep_markers(sessions, tag=tag)
-                s, opened = await _tab_for_run(p, sessions, tag)
-                if opened:
-                    tid = s["id"]
-            else:
-                s = await _resolve(p, tid[:8] if tid else session, strict=True, tag=tag)
+            async with _tag_lock(tag):
+                if session is None:
+                    sessions = await p.call("sessions")
+                    _sweep_markers(sessions, tag=tag)
+                    s, opened = await _tab_for_run(p, sessions, tag)
+                    if opened:
+                        tid = s["id"]
+                else:
+                    s = await _resolve(p, tid[:8] if tid else session, strict=True,
+                                       tag=tag)
             if tmux and _read_tmux(s["id"], tag):
                 _require_claim(s, tag)
                 yield p, s
@@ -4179,11 +4342,13 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     gate_infos: list = []
     lead_notes: list[str] = []
     async with contextlib.AsyncExitStack() as stack:
+        # 解析 / 创建 tab 不持 tag 锁：host= 的连接由 _connect_tab 按主机串行化，
+        # 等待提示符 / probe / tmux attach 期间同 tag 的其它调用不必排队。
+        p, s = await stack.enter_async_context(
+            _target(host, session, timeout, keep, tag=tag, temp=not tag,
+                    create_local=True, ready=True, tmux=True,
+                    gate_sink=gate_infos))
         async with _tag_lock(tag):
-            p, s = await stack.enter_async_context(
-                _target(host, session, timeout, keep, tag=tag, temp=not tag,
-                        create_local=True, ready=True, tmux=True,
-                        gate_sink=gate_infos))
             tm = _read_tmux(s["id"], tag)
             dash_note = ""
             if tm is not None and tag is not None:
@@ -6789,6 +6954,43 @@ def _tmux_gate_path(tab_id: str) -> Path:
     """这个 tab 上一次已播报过的版本门控判定。与 `.tmux` 分开：`.tmux` 只在真正
     承载后才写，门控失败时没有任何会话状态可记，判定却仍然需要去重。"""
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".tmuxgate")
+
+
+# 复用 plain tab 时补做的 tmux 门控探测，结论按 tab 缓存。复用的快路径不能每次都
+# 探测（一次探测要读屏 + 等标记），但也不能永远不测：主机可能刚被人装上了 tmux。
+# 有效期短于门控询问的 24 小时记忆，因为这里回答的是“现在装没装”，不是“问过没有”。
+TMUX_PLAIN_PROBE_TTL = float(os.environ.get("TERMIUS_TMUX_PLAIN_TTL", "600"))
+
+
+def _tmux_plain_path(tab_id: str) -> Path:
+    return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".tmuxplain")
+
+
+def _tmux_plain_read(tab_id: str) -> dict | None:
+    """This tab's still-valid plain-tmux probe conclusion, or None when absent/expired."""
+    try:
+        rec = json.loads(_tmux_plain_path(tab_id).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    at = rec.get("at")
+    if not isinstance(at, (int, float)) or not 0 <= time.time() - at < TMUX_PLAIN_PROBE_TTL:
+        return None
+    if not isinstance(rec.get("gate"), dict):
+        return None
+    return rec
+
+
+def _tmux_plain_write(tab_id: str, gate: dict, note: str) -> None:
+    """记住这次探测的结论。写入失败只放弃缓存，绝不影响 open_local_tab 本身。"""
+    key = {k: gate.get(k) for k in ("ok", "kind", "version", "note")}
+    try:
+        LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _write_json(_tmux_plain_path(tab_id),
+                    {"gate": key, "note": note, "at": time.time()}, ".ptmp")
+    except OSError:
+        pass
 
 
 def _tmux_gate_broadcast(tab_id: str, info: dict | None) -> str:
@@ -10298,7 +10500,7 @@ async def _close_redundant_shared(p: Page, s: dict, tag: str) -> bool:
     the tab we just joined is still using them. Closing the tab detaches this client;
     the tmux session and every other identity's panes keep running.
     """
-    async with _tab_lock(s):
+    async with _tab_lock(s, shared=True):
         claim = _read_claim(s["id"])
         if claim and not _mine(claim, tag):
             return False                 # another identity is typing in it
@@ -10500,7 +10702,7 @@ async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
     # 重新 attach 时不重新探测 WSL：tm 里记的就是这个 tab 的真相，重探一次反而可能
     # 因为 WSL 正在重启而得出相反的答案。
     shell = dict(shell, tmux_wsl=bool(tm.get("wsl")))
-    async with _tab_lock(s):
+    async with _tab_lock(s, shared=True):
         data = await p.call("read", s["id"])
         if _tmux_status_line(data):
             return tm
@@ -10989,7 +11191,7 @@ async def _tmux_control(p: Page, s: dict, tm: dict, script: str,
                         readonly: bool = False) -> dict:
     """控制 pane 命令的公共入口：锁只在“往控制 pane 打字”这一小段持有。
     tmux 模式没有跨任务的长锁，等一会儿比直接失败更合适（并发任务会短时争用）。"""
-    async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
+    async with _tab_lock(s, wait=max(LOCK_WAIT, 30), shared=True):
         return await _tmux_control_locked(p, s, tm, script, timeout,
                                           readonly=readonly)
 
@@ -11352,7 +11554,7 @@ async def _tmux_live_locked(p: Page, s: dict, tm: dict) -> tuple[list[dict], lis
 
 
 async def _tmux_live(p: Page, s: dict, tm: dict) -> tuple[list[dict], list[dict]]:
-    async with _tab_lock(s, wait=max(LOCK_WAIT, 30)):
+    async with _tab_lock(s, wait=max(LOCK_WAIT, 30), shared=True):
         return await _tmux_live_locked(p, s, tm)
 
 
@@ -13030,6 +13232,11 @@ async def tmux_status(session: str | None = None,
     # 手工 split 过一格，它没有 owner，但值得显示为 foreign）。
     shown_windows = [w for w in windows if w.get("owner") == owner]
     shown_ids = {w["id"] for w in shown_windows}
+    # 会话是共享的：兄弟客户端的 window 不属于本视图，隐藏它们本身没错，但必须
+    # 明说，否则会被误判成「别人的 window 被删了」。没有 owner 的窗口是用户手开
+    # 的，不是客户端 window，不计入。
+    foreign_windows = [w for w in windows
+                       if w.get("owner") and w.get("owner") != owner]
     shown_panes = [x for x in panes
                    if x.get("owner") == owner or x["window"] in shown_ids]
     lines = [f"[{s['name']}] tmux={tm.get('version') or '?'} session={tm['session']} "
@@ -13041,6 +13248,11 @@ async def tmux_status(session: str | None = None,
     for w in shown_windows:
         kind = w.get("kind") or "other"
         lines.append(f"  window {w['id']} #{w['index']} {w['name']} ({kind})")
+    if foreign_windows:
+        lines.append(
+            f"  另有 {len(foreign_windows)} 个其它客户端的 window 不在本视图"
+            "（它们仍在同一个 tmux 会话里，没有被删除）；查看全局："
+            f"tmux list-windows -t {shlex.quote(tm['session'])}")
     if not shown_panes:
         lines.append("  (no panes)")
     for x in shown_panes:
@@ -13829,26 +14041,36 @@ async def install_tmux(host: str | None = None, session: str | None = None,
     temp_tab: dict | None = None
     result = ""
     try:
-        async with _tag_lock(tag):
+        async with Page() as p:
+            # 解析 / 创建 / 认领 tab 是 tag 锁的职责。`_connect_tab` 自己按主机串行
+            # 化 tab 创建，等待提示符 / probe / tmux attach 可能持续 CONNECT_WAIT_MAX
+            # 秒，所以它不放在 tag 锁里；源码编译安装本身同样不能持 tag 锁，否则同 tag
+            # 在别的 tab 上的任何调用（包括只读工具）都会报 busy。
             r = None
             if host is not None:
-                r = await _connect_tab(host, probe=False, tag=tag, temp=temp, ready=True)
+                r = await _connect_tab(host, probe=False, tag=tag, temp=temp,
+                                       ready=True)
                 s = r["s"]
                 if not s["connected"]:
-                    raise RuntimeError(f"tab {s['id'][:8]} opened but never connected: "
-                                       + (r.get("trouble") or "read_terminal to see why"))
+                    raise RuntimeError(
+                        f"tab {s['id'][:8]} opened but never connected: "
+                        + (r.get("trouble") or "read_terminal to see why"))
                 if temp:
                     temp_tab = s
                 elif r.get("new_claim"):
                     created_claim = s["id"]
-            async with Page() as p:
-                if host is None:
+            else:
+                async with _tag_lock(tag):
                     if session is not None:
                         s = await _resolve(p, session, strict=True, tag=tag)
                     else:
                         sessions = await p.call("sessions")
                         s, _opened = await _tab_for_run(p, sessions, tag)
                     _require_claim(s, tag)
+            # 执行段出 tag 锁，但仍持有这个 tab 自己的锁：一块屏不能接受两路输入，
+            # 而别的 tab 上的调用不必等安装结束。`_tab_lock` 对同一任务可重入，
+            # _install_tmux_apply / _tmux_after_connect 内部的加锁不会自锁。
+            async with _tab_lock(s):
                 tm = _read_tmux(s["id"], tag)
                 if tm:
                     gate = _tmux_host_gate(tm.get("version"))
@@ -15477,7 +15699,7 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
     inst_local: Path | None = None
     inst_remote: str | None = None
     try:
-        async with _tab_lock(s):
+        async with _tab_lock(s, shared=True):
             if package_path:
                 src = Path(package_path)
                 if not src.is_file():

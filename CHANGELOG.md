@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.25 - 2026-12-17
+
+### Fixed
+- **`install_tmux` and `connect_host` still held the `session_tag` lock while they
+  waited.** 0.5.24 released it before a command runs, but these two spend minutes
+  *before* that point -- a source build of tmux, or a host connect with its prompt wait,
+  probe and tmux attach. Every other call of the same tag answered `session_tag ... is
+  busy with another call` for the whole time, another tab's call and read-only tools
+  included. The lock now covers only resolving, creating and claiming the tab: the
+  install runs under that tab's own lock, and connects serialise per saved host, so two
+  different hosts connect in parallel while the same host still never opens two tabs.
+- `close_after=true` could close a tab a concurrent call had just reused: this call
+  released its claim and only then closed the tab. It now leaves such a tab open and
+  says so (`skipped closing: ... claimed by ...`).
+- `tmux_status` listed only this identity's windows, so with several clients in one
+  shared `agent` session the others looked deleted. It now reports how many windows
+  belong to other clients and how to list the whole session.
+- `open_local_tab` never re-probed tmux when it reused a plain tab, so a host that had
+  tmux installed afterwards stayed plain for the rest of the session. The conclusion is
+  now cached for `TERMIUS_TMUX_PLAIN_TTL` (default 600 s) and re-probed once it is
+  missing or stale; a tab already carried by tmux, and a shared tab, are still never
+  re-probed.
+
 ## 0.5.24 - 2026-12-17
 
 ### Fixed
