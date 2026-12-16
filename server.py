@@ -26,6 +26,7 @@ import base64
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.18"
+__version__ = "0.5.19"
 
 
 def _server_banner() -> str:
@@ -5624,6 +5625,94 @@ OOB_BRIDGE = r"""
 
 OOB_RETRY = 15.0
 
+# 带外命令的硬边界：客户端到点只是“不再等”，主机上必须由主机自己的看门狗把整棵
+# 进程树收掉，否则一次失去响应的 tmux server 会在主机上留一整套 sh + tmux 进程。
+# 宽限 0.5s 让恰好在边界上收尾的命令不被误杀；真正的清理由 _tmux_oob_wrap 完成。
+OOB_KILL_GRACE = 0.5
+# 与 coreutils timeout 同一约定：124 = 被看门狗终止。带外通道据此把“已发送、
+# 结果未知”报成 TmuxOobUnknown，而不是把它当成命令自己的退出码。
+OOB_TIMEOUT_RC = 124
+# 看门狗终止时打印的标记行。只有它和 124 同时出现才算超时，命令自己退 124 不受影响。
+OOB_TIMEOUT_MARK = "KCOOBTIMEOUT"
+
+# 主机端包裹器。看门狗在主机自己的 shell 里跑：到点先把标记文件落下，再结束整棵
+# 进程树。标记文件（而不是退出码）是“看门狗终止”的唯一判据——命令自己退出 124
+# 时不会被误判，忽略 TERM 的命令也不会漏报。
+#
+# 不依赖 coreutils `timeout`：它的退出码 124 与“命令自己退出 124”无法区分，换用
+# `--preserve-status` 又会在命令自己捕获 TERM 并正常退出时漏报；busybox 的选项集
+# 还各不相同。这里的 `sleep` + `ps` 路径在 Linux / macOS / busybox / MSYS 上都是
+# POSIX 保证可用的，`ps -A -o` 不可用时退回 `ps -e -f` 的头解析（MSYS 实测走这条）。
+OOB_WRAP = r"""(
+__kcoob_t=@@T@@
+__kcoob_ti=@@TI@@
+__kcoob_flag=${TMPDIR:-/tmp}/.kcoob-tmo.$$
+rm -f "$__kcoob_flag" 2>/dev/null
+__kcoob_ps() {
+  if ps -A -o pid= -o ppid= >/dev/null 2>&1; then
+    ps -A -o pid= -o ppid= 2>/dev/null
+  elif ps -e -f >/dev/null 2>&1; then
+    ps -e -f 2>/dev/null
+  else
+    ps -a -f 2>/dev/null
+  fi
+}
+__kcoob_kids() {
+  __kcoob_out=$(__kcoob_ps)
+  case $__kcoob_out in
+    *PPID*)
+      printf '%s\n' "$__kcoob_out" | awk -v r="$1" 'NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "PID") c = i; if ($i == "PPID") q = i } next } q && $q == r { print $c }'
+      ;;
+    *)
+      printf '%s\n' "$__kcoob_out" | awk -v r="$1" '$2 == r { print $1 }'
+      ;;
+  esac
+}
+__kcoob_leader() {
+  __kcoob_pg=$(ps -o pgid= -p "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  [ -n "$__kcoob_pg" ] && [ "$__kcoob_pg" = "$1" ]
+}
+__kcoob_kill_tree() {
+  __kcoob_k=
+  for __kcoob_k in $(__kcoob_kids "$1"); do
+    __kcoob_kill_tree "$__kcoob_k"
+  done
+  # 负 pid 只发给确认过的组长：进程组号可以和“当前不是组长”的 pid 相同（前任组长
+  # 拉起的成员还活着、组还在，pid 又被回收给了我们的后代），那一发会打到无关进程
+  # 组上。查不到 pgid（ps 不支持、进程已消失、权限不足）就只按 pid 发。
+  if __kcoob_leader "$1"; then
+    kill -TERM "-$1" 2>/dev/null
+  fi
+  kill -TERM "$1" 2>/dev/null
+}
+sh -c @@BODY@@ &
+__kcoob_body=$!
+(
+  sleep "$__kcoob_t" 2>/dev/null || sleep "$__kcoob_ti"
+  : > "$__kcoob_flag" 2>/dev/null
+  __kcoob_kill_tree "$__kcoob_body"
+  sleep 0.2 2>/dev/null
+  for __kcoob_k in $(__kcoob_kids "$__kcoob_body"); do
+    kill -KILL "$__kcoob_k" 2>/dev/null
+  done
+  if __kcoob_leader "$__kcoob_body"; then
+    kill -KILL "-$__kcoob_body" 2>/dev/null
+  fi
+  kill -KILL "$__kcoob_body" 2>/dev/null
+) &
+__kcoob_wd=$!
+wait "$__kcoob_body" 2>/dev/null
+__kcoob_rc=$?
+__kcoob_kill_tree "$__kcoob_wd"
+wait "$__kcoob_wd" 2>/dev/null
+if [ -e "$__kcoob_flag" ]; then
+  rm -f "$__kcoob_flag"
+  printf '\n@@MARK@@\n'
+  exit 124
+fi
+exit "$__kcoob_rc"
+)"""
+
 
 class TmuxOobUnavailable(RuntimeError):
     """The out-of-band channel could not be established; nothing was sent."""
@@ -5753,8 +5842,68 @@ def _tmux_oob_argv(tm: dict, script: str) -> list[str] | None:
     return None
 
 
+def _tmux_oob_wrap(script: str, timeout: float) -> str:
+    """把脚本包进主机端看门狗：到点由主机自己结束整棵进程树。
+
+    客户端（JS 的 Promise.race）到点只是不再等待，主机侧的命令照旧跑到底；本机路径
+    原先的 `proc.kill()` 也只杀 `sh` 包裹层，`tmux` 子进程会变孤儿。所以超时边界必须
+    落在主机自己的 shell 里：一个后台看门狗在 deadline 后先落下标记文件，再遍历
+    `ps` 找到本次调用的后台子进程及其全部后代，逐个 TERM（随后补 KILL）。
+
+    判据只看标记文件，不看退出码：命令自己退出 124 不会被误判；命令捕获 TERM 后正常
+    退出也不会漏报。没有 coreutils `timeout` 的环境（macOS、精简容器、busybox）行为
+    完全一致——这里从来不依赖它，`ps -A -o` 不可用时退回 `ps -e -f` 的头解析。
+
+    进程安全：只对本次调用自己 fork 出来的 pid 动手——`$!` 拿到的那个后台子进程及其
+    后代；`kill -TERM -$pid` 只在 $pid 恰好是进程组长时命中的是它自己的进程组，绝不
+    对 `$$`（包裹器自己所在的组）发信号。本地子进程另由 `_tmux_oob_end_local` 按
+    独立进程组收拾。"""
+    deadline = max(1.0, float(timeout)) + OOB_KILL_GRACE
+    body = shlex.quote(script)
+    return (OOB_WRAP
+            .replace("@@T@@", f"{deadline:g}")
+            .replace("@@TI@@", str(int(math.ceil(deadline))))
+            .replace("@@MARK@@", OOB_TIMEOUT_MARK)
+            .replace("@@BODY@@", body))
+
+
+def _tmux_oob_result(rc: int, lines: list[str], timeout: float) -> dict:
+    """把“看门狗终止”还原成 TmuxOobUnknown，而不是一个普通的退出码。
+
+    命令已经发出去了，它的副作用是否发生只有主机知道；把它当普通 rc 返回会让上层
+    把一次超时误当成命令自己的失败。标记行由 `_tmux_oob_wrap` 与 124 一起产出，
+    所以命令自己退出 124 时仍原样返回。"""
+    if rc == OOB_TIMEOUT_RC and lines and lines[-1].strip() == OOB_TIMEOUT_MARK:
+        lines.pop()
+        raise TmuxOobUnknown(
+            f"带外命令超过 {max(1.0, float(timeout)):g}s 未完成，已在主机端终止")
+    return {"rc": rc, "lines": lines}
+
+
+async def _tmux_oob_end_local(proc: asyncio.subprocess.Process) -> None:
+    """结束本机带外子进程，连它派生的整棵进程树一起收掉。
+
+    子进程以 `start_new_session=True` 启动，是独立会话/进程组的组长，所以 POSIX 上
+    一次 `killpg` 就能把包裹 shell、它的看门狗和 tmux 命令一起收掉。Windows 没有
+    进程组语义（而且这里是 wsl.exe 中继）：只能杀掉直接子进程，WSL 里的进程树由
+    脚本自身的看门狗负责。
+
+    管道不能等 EOF：逃出进程组的孙进程会一直占着写端，主机侧看门狗还要过一会儿
+    才杀掉它们。等异常上抛前只收尸直接子进程，然后直接关掉 transport，不把一句
+    “已超时”拖到看门狗收尾之后。"""
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(proc.wait(), 1.0)
+    with contextlib.suppress(Exception):
+        proc._transport.close()
+
+
 async def _tmux_oob_local(tm: dict, script: str, timeout: float) -> dict:
-    argv = _tmux_oob_argv(tm, script)
+    argv = _tmux_oob_argv(tm, _tmux_oob_wrap(script, timeout))
     if argv is None:
         raise TmuxOobUnavailable(
             "本机找不到可用的 tmux/sh（Windows 上 tmux 只在 WSL 里运行时也走这里）")
@@ -5766,23 +5915,18 @@ async def _tmux_oob_local(tm: dict, script: str, timeout: float) -> dict:
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT, env=env)
+            stderr=asyncio.subprocess.STDOUT, env=env,
+            start_new_session=True)
     except (OSError, NotImplementedError) as e:
         raise TmuxOobUnavailable(f"本机 tmux 子进程启动失败：{e}")
     try:
         raw, _ = await asyncio.wait_for(proc.communicate(),
                                         timeout=max(1.0, float(timeout)))
     except asyncio.TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.communicate()
+        await _tmux_oob_end_local(proc)
         raise TmuxOobUnknown(f"本机 tmux 命令超过 {timeout:g}s 未完成")
     except asyncio.CancelledError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.communicate()
+        await _tmux_oob_end_local(proc)
         raise
     return {"rc": proc.returncode, "out": raw.decode("utf-8", "replace")}
 
@@ -5830,16 +5974,19 @@ async def _tmux_oob_run_raw(p: Page, s: dict, tm: dict, script: str,
         # A local Windows tab already runs the script through wsl.exe inside
         # _tmux_oob_argv; wrapping again here would ask WSL to run wsl.exe.
         res = await _tmux_oob_local(tm, script, timeout)
-        return {"rc": res["rc"], "lines": res["out"].splitlines()}
+        return _tmux_oob_result(res["rc"], res["out"].splitlines(), timeout)
     if kind == "ssh":
+        # The host-side watchdog runs inside the script so it lands on whichever shell
+        # actually runs the command (the WSL side when tmux lives there).
+        wrapped = _tmux_oob_wrap(script, timeout)
         # An SSH tab whose tmux lives in WSL (a Windows host: the default SSH shell is
         # often GitHub Bash, which has no tmux) runs remote-side, so the wrap has to be
         # inside the script that remote shell executes.
         if tm.get("wsl") and not host_side:
-            script = f"wsl.exe -e sh -c {shlex.quote(script)}"
-        res = await _tmux_oob_remote(p, s, tm, script, timeout)
+            wrapped = f"wsl.exe -e sh -c {shlex.quote(wrapped)}"
+        res = await _tmux_oob_remote(p, s, tm, wrapped, timeout)
         rc, lines = _tmux_oob_rc_split(res["out"], res["rc"])
-        return {"rc": rc, "lines": lines}
+        return _tmux_oob_result(rc, lines, timeout)
     raise TmuxOobUnavailable("该 tab 不是 local/ssh，不能建立带外通道")
 
 
@@ -12012,6 +12159,22 @@ def _tmux_package_install_cmd(path: str) -> str:
     return f"dpkg -i {q} || rpm -Uvh {q}"
 
 
+def _tmux_reap_run_cmd(run_path: str) -> str:
+    """只跑安装器里的旧 tmux 清理（REAP_ONLY 模式），不进入任何安装层。"""
+    return f"KC_TMUX_REAP_ONLY=1 sh {shlex.quote(run_path)}"
+
+
+def _tmux_reap_then(install: str, run_path: str) -> str:
+    """把清理排在安装命令之前：离线包路径同样先清旧 server，再替换二进制。"""
+    return f"{_tmux_reap_run_cmd(run_path)}; {install}"
+
+
+def _tmux_reap_failed_mark(exc: BaseException) -> str:
+    """清理这一步自身失败（例如清理脚本投递不了）时的摘要标记；安装照常继续。"""
+    reason = " ".join(str(exc).split()).replace("|", "/")[:120]
+    return f"KCSTAGE|reap|failed|清理脚本无法投递：{reason or type(exc).__name__}"
+
+
 async def _tmux_install_script(p: Page, s: dict, skind: str, script: str,
                                timeout: int, wsl: bool = False) -> dict:
     """在普通 shell 里跑安装脚本。Windows 走 WSL（不装原生 tmux）。
@@ -12834,6 +12997,15 @@ async def install_tmux(host: str | None = None, session: str | None = None,
     Offline: pass `package_path` (a local .deb/.rpm/.tar.gz) or `package_url` (fetched on
     the host), and it is uploaded/installed instead of the layered installer; it is held
     to the same >= 3.0 check afterwards.
+    Every path first cleans up the old tmux processes: on upgrade the tmux server started
+    from the previous binary keeps running the replaced (often deleted) executable, and a
+    new client attaching to it fails with a misleading "open terminal failed: not a
+    terminal". Before the binary is replaced, servers and clients of the installing
+    identity and of the pre-sudo user are terminated and their leftover sockets removed;
+    other users' sessions are never touched by name. If the installer itself runs inside
+    tmux, that one server (and its clients/sockets) is skipped and reported, so the
+    cleanup can never kill the installation mid-way. A cleanup failure is a warning in
+    the summary, never a failed install.
     Target: `host=` a saved host, or `session=` a claimed tab; with a tag and neither,
     this tag's idle tab is used. After a successful install tmux is probed again, the
     session is created/attached, and the tab continues in tmux mode without a reconnect."""
@@ -12993,6 +13165,8 @@ MIRROR="${KC_TMUX_MIRROR-$MIRROR}"
 VERBOSE="${KC_TMUX_VERBOSE:-0}"
 # 源码包已由 MCP server 投递时置 1：目标机不允许再联网下载，离线安装因此可验证。
 FORCE_OFFLINE="${KC_TMUX_FORCE_OFFLINE:-0}"
+# 只跑下面的旧 tmux 清理就退出；离线包等安装路径先单独跑一遍它，再执行真正的安装。
+REAP_ONLY="${KC_TMUX_REAP_ONLY:-0}"
 # 连续无输出超过这么多秒就打印一行心跳（验收要求 <= 20 秒，默认 10）。
 HEARTBEAT="${KC_TMUX_HEARTBEAT:-10}"
 case $HEARTBEAT in ''|*[!0-9]*) HEARTBEAT=10 ;; esac
@@ -13031,6 +13205,179 @@ cleanup() {
   [ -n "$BUILD_PID" ] && kill "$BUILD_PID" 2>/dev/null
   rm -rf "$BD"
 }
+# ---- 升级前清理旧 tmux -------------------------------------------------------
+# 事故：安装器把 tmux 二进制换掉之后，升级前启动的 server 仍在内存里运行已被删除
+# 的旧二进制；此后所有新 client 连上它都报 "open terminal failed: not a terminal"。
+# 那个报错与 tty / TERM / ncurses 毫无关系。所以清理必须在替换二进制之前做，不能
+# 改成每次启动时再去探测。
+#
+# 只清理两个身份：当前执行身份（经 sudo 时是 root）和 sudo 提权前的原始用户
+# （SUDO_USER）。按 uid 过滤，不按进程名全局匹配，别人的会话不会被误杀。
+#
+# 安装器自己可能就跑在 tmux 里：祖先链上的 server 不能杀（杀了会把安装本身一起
+# 带走），它连同该 uid 的 client / socket 一并跳过，并在摘要里说明。
+reap_tmux_uids() {
+  _rp_u=$(id -u 2>/dev/null) || return 1
+  printf '%s' "$_rp_u"
+  if [ -n "${SUDO_USER:-}" ]; then
+    _rp_u2=$(id -u "$SUDO_USER" 2>/dev/null) || _rp_u2=''
+    [ -n "$_rp_u2" ] && [ "$_rp_u2" != "$_rp_u" ] && printf ' %s' "$_rp_u2"
+  fi
+  return 0
+}
+reap_tmux_list() {
+  # 每行 pid:uid:server|client。优先读 /proc；没有 /proc 的系统（macOS）退回 ps，
+  # tmux 会把进程标题改成 tmux: server / tmux: client。
+  if [ -d /proc ] && [ -r /proc/1/comm ]; then
+    for _rp_d in /proc/[0-9]*; do
+      _rp_pid=${_rp_d#/proc/}
+      [ -r "$_rp_d/comm" ] || continue
+      _rp_comm=$(cat "$_rp_d/comm" 2>/dev/null) || continue
+      case $_rp_comm in
+        'tmux: server') _rp_kind=server ;;
+        'tmux: client') _rp_kind=client ;;
+        *) continue ;;
+      esac
+      _rp_ou=$(awk '/^Uid:/ {print $2; exit}' "$_rp_d/status" 2>/dev/null)
+      [ -n "$_rp_ou" ] || continue
+      printf '%s:%s:%s\n' "$_rp_pid" "$_rp_ou" "$_rp_kind"
+    done
+    return 0
+  fi
+  command -v ps >/dev/null 2>&1 || return 1
+  ps -axo pid=,uid=,command= 2>/dev/null | awk '
+    $3 == "tmux:" && $4 == "server" { print $1 ":" $2 ":server"; next }
+    $3 == "tmux:" && $4 == "client" { print $1 ":" $2 ":client" }'
+  return 0
+}
+reap_tmux_ancestors() {
+  # 本进程的祖先 pid 链。sudo 只是父子关系中的一环，所以提权前就在 tmux 里也认得出。
+  _rp_a=' '
+  _rp_p=$$
+  _rp_n=0
+  while [ -n "$_rp_p" ] && [ "$_rp_n" -lt 64 ]; do
+    _rp_a="$_rp_a$_rp_p "
+    [ "$_rp_p" = 1 ] && break
+    if [ -r "/proc/$_rp_p/stat" ]; then
+      # stat 的第二字段是 (comm)，tmux 的 comm 里带空格（"(tmux: server)"），
+      # 直接 awk 取第 4 段会取到状态字符；先剥掉最后一个 ") " 再取 ppid。
+      _rp_rest=$(sed 's/^.*) //' "/proc/$_rp_p/stat" 2>/dev/null)
+      _rp_p=$(printf '%s' "$_rp_rest" | awk '{print $2}')
+    else
+      _rp_p=$(ps -o ppid= -p "$_rp_p" 2>/dev/null | tr -d ' ')
+    fi
+    _rp_n=$((_rp_n + 1))
+  done
+  printf '%s' "$_rp_a"
+}
+reap_tmux_kill() {
+  # $1：pid 列表；$2：TERM 之后等几秒再补 KILL。被 KILL 的 server 不会自己删 socket，
+  # 残留 socket 由调用方随后清掉。
+  [ -n "$1" ] || return 0
+  for _rp_p in $1; do
+    kill -TERM "$_rp_p" 2>/dev/null || true
+  done
+  sleep "$2"
+  for _rp_p in $1; do
+    kill -0 "$_rp_p" 2>/dev/null && kill -KILL "$_rp_p" 2>/dev/null
+    true
+  done
+  return 0
+}
+reap_old_tmux() {
+  _rp_uids=$(reap_tmux_uids 2>/dev/null) || _rp_uids=''
+  if [ -z "$_rp_uids" ]; then
+    say "旧 tmux 清理失败：无法确定要清理的用户身份（id 不可用）；已降级为警告，继续安装"
+    mark 'reap|failed|无法确定用户身份'
+    return 0
+  fi
+  _rp_list=$(reap_tmux_list 2>/dev/null)
+  _rp_list_rc=$?
+  if [ "$_rp_list_rc" -ne 0 ]; then
+    say "旧 tmux 清理失败：既没有可读的 /proc 也没有 ps，无法枚举进程；已降级为警告，继续安装"
+    mark 'reap|failed|无法枚举进程'
+    return 0
+  fi
+  _rp_anc=$(reap_tmux_ancestors 2>/dev/null)
+  _rp_servers=''
+  _rp_clients=''
+  _rp_skip_uid=' '
+  _rp_skipped=''
+  # 先挑 server：跳过祖先链上的那个，并记下它的 uid —— 该 uid 的 client / socket
+  # 也不能碰，否则用户正在看的 tab 会和这个 server 一起消失。
+  for _rp_e in $_rp_list; do
+    _rp_p=${_rp_e%%:*}
+    _rp_rest=${_rp_e#*:}
+    _rp_ou=${_rp_rest%%:*}
+    _rp_k=${_rp_rest#*:}
+    [ "$_rp_k" = server ] || continue
+    _rp_hit=0
+    for _rp_u in $_rp_uids; do
+      [ "$_rp_ou" = "$_rp_u" ] && _rp_hit=1
+    done
+    [ "$_rp_hit" = 1 ] || continue
+    case $_rp_anc in
+      *" $_rp_p "*)
+        _rp_skipped="$_rp_skipped $_rp_p"
+        case $_rp_skip_uid in
+          *" $_rp_ou "*) ;;
+          *) _rp_skip_uid="$_rp_skip_uid$_rp_ou " ;;
+        esac
+        continue ;;
+    esac
+    _rp_servers="$_rp_servers $_rp_p"
+  done
+  for _rp_e in $_rp_list; do
+    _rp_p=${_rp_e%%:*}
+    _rp_rest=${_rp_e#*:}
+    _rp_ou=${_rp_rest%%:*}
+    _rp_k=${_rp_rest#*:}
+    [ "$_rp_k" = client ] || continue
+    _rp_hit=0
+    for _rp_u in $_rp_uids; do
+      [ "$_rp_ou" = "$_rp_u" ] && _rp_hit=1
+    done
+    [ "$_rp_hit" = 1 ] || continue
+    case $_rp_skip_uid in
+      *" $_rp_ou "*) continue ;;
+    esac
+    _rp_clients="$_rp_clients $_rp_p"
+  done
+  _rp_srv=0
+  _rp_cli=0
+  for _rp_p in $_rp_servers; do
+    kill -0 "$_rp_p" 2>/dev/null && _rp_srv=$((_rp_srv + 1))
+  done
+  for _rp_p in $_rp_clients; do
+    kill -0 "$_rp_p" 2>/dev/null && _rp_cli=$((_rp_cli + 1))
+  done
+  reap_tmux_kill "$_rp_servers" 2
+  reap_tmux_kill "$_rp_clients" 1
+  # 被 KILL 的 server 不会自己删 socket；残留 socket 不清，新 client 仍会去连一个
+  # 已经死掉的 server。只删本轮清理过的 uid 的目录。
+  _rp_sock=0
+  _rp_tmp=${TMUX_TMPDIR:-/tmp}
+  for _rp_u in $_rp_uids; do
+    case $_rp_skip_uid in
+      *" $_rp_u "*) continue ;;
+    esac
+    for _rp_f in "$_rp_tmp/tmux-$_rp_u"/*; do
+      [ -e "$_rp_f" ] || continue
+      if rm -f "$_rp_f" 2>/dev/null; then _rp_sock=$((_rp_sock + 1)); fi
+    done
+  done
+  say "旧 tmux 清理：旧 server $_rp_srv 个、旧 client $_rp_cli 个、残留 socket $_rp_sock 个"
+  mark "reap|done|$_rp_srv|$_rp_cli|$_rp_sock"
+  for _rp_p in $_rp_skipped; do
+    say "安装器自身运行在 tmux server $_rp_p 里：跳过该会话及其 client / socket，避免清理把安装中断；升级后请在该会话执行 tmux kill-server 再重开"
+    mark "reap|skipped|$_rp_p"
+  done
+  return 0
+}
+if [ "$REAP_ONLY" = 1 ]; then
+  reap_old_tmux
+  exit 0
+fi
 T_START=$(now)
 S_NAME=''
 S_T0=$T_START
@@ -13047,6 +13394,12 @@ say "安装器启动：目标 tmux >= $MIN_MAJOR.$MIN_MINOR；构建目录 $BD"
 [ -z "$LIBEVENT_SHA" ] && say "libevent $LIBEVENT_VER：没有内置/指定的 SHA256，跳过源码包校验"
 [ -z "$NCURSES_SHA" ] && say "ncurses $NCURSES_VER：没有内置/指定的 SHA256，跳过源码包校验"
 mkdir -p "$BD" || { say "无法创建构建目录 $BD"; mark 'result|failed|setup'; exit 1; }
+# 清理必须发生在任何一条安装路径替换 tmux 二进制之前：包管理器（阶段 1）就会换
+# 二进制，源码编译（阶段 5）也会，所以放在所有安装层之前。
+stage_begin "阶段 0/5 清理旧 tmux 进程"
+say "阶段 0/5：清理升级前的 tmux 进程与残留 socket（只针对当前执行身份与 sudo 前的原始用户）"
+reap_old_tmux
+stage_end
 
 vraw() {
   _v=$(tmux -V 2>/dev/null) || { printf 'none'; return 0; }
@@ -14223,6 +14576,27 @@ def _tmux_install_summary(marks: list[tuple[str, list[str]]]) -> list[str]:
         final = versions[-1] if versions else TMUX_SRC_VERSION
         out.append(f"tmux：已从源码编译安装 {final}" if tmux == "built"
                    else f"tmux：{tmux}")
+    # 旧 tmux 清理：done 是汇总，skipped 说明哪个 server 因为安装器自身在里面
+    # 而被安全跳过，failed 说明清理失败但安装照常继续。
+    for name, rest in marks:
+        if name != "reap" or not rest:
+            continue
+        if rest[0] == "done":
+            try:
+                servers, clients, sockets = (int(rest[i]) for i in (1, 2, 3))
+            except (IndexError, ValueError):
+                servers = clients = sockets = 0
+            if servers or clients or sockets:
+                out.append(f"旧 tmux 清理：终止 {servers} 个旧 server、"
+                           f"{clients} 个旧 client，删除 {sockets} 个残留 socket")
+            else:
+                out.append("旧 tmux 清理：没有发现需要清理的 tmux 进程或残留 socket")
+        elif rest[0] == "skipped" and len(rest) > 1:
+            out.append(f"旧 tmux 清理：安装器自身运行在 tmux server {rest[1]} 里，"
+                       "已安全跳过该会话（升级后请在该会话执行 tmux kill-server 再重开）")
+        elif rest[0] == "failed":
+            reason = rest[1] if len(rest) > 1 else "未知原因"
+            out.append(f"旧 tmux 清理失败：{reason}（已降级为警告，安装继续）")
     return out
 
 
@@ -14271,6 +14645,10 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
     整段投递到目标机执行；`package_path` / `package_url` 仍然只装离线包。
     无论走哪条路，最后都以“重新探测到的 tmux 版本 >= 3.0”为唯一验收标准。
 
+    所有路径都先清理旧 tmux：默认路径由安装器的阶段 0 完成，离线包路径先用
+    REAP_ONLY 模式跑同一段清理，再执行装包命令——清理一律在二进制被替换之前。
+    清理失败只在摘要里降级为警告，不影响安装本身。
+
     与 `_install_tmux_now` 分开：门控询问确认后要在同一个 tab 里先安装、再回到
     `_tmux_enter_mode` 继续承载，不能再触发一次 `_tmux_after_connect`。"""
     skind = shell.get("kind") or "posix"
@@ -14285,6 +14663,7 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
         return await _install_tmux_nosudo(p, s, skind, package_path, package_url,
                                           timeout, where="当前 fish shell", shell=shell)
     cleanup: list[str] = []
+    reap_bad: list[str] = []
     remote_src: str | None = None
     inst_local: Path | None = None
     inst_remote: str | None = None
@@ -14306,7 +14685,18 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
                 else:
                     remote = str(src.resolve())
                 cleanup.append(remote)
-                install = _tmux_package_install_cmd(remote)
+                # 离线包同样会替换 src 二进制：先把安装器落盘，用 REAP_ONLY 模式
+                # 跑一遍旧 tmux 清理，再执行装包命令（同一条 root 命令里，顺序固定）。
+                # 清理脚本投递不了只降级为警告，不能反过来阻断安装。
+                pkg = _tmux_package_install_cmd(remote)
+                try:
+                    run_path, inst_local, inst_remote = await _tmux_stage_installer_target(
+                        p, s, skind, timeout, wsl=False)
+                except Exception as e:
+                    reap_bad = [_tmux_reap_failed_mark(e)]
+                    install = pkg
+                else:
+                    install = _tmux_reap_then(pkg, run_path)
                 run_timeout = int(timeout)
             elif package_url:
                 suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(package_url).suffix) or ".bin"
@@ -14317,7 +14707,15 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
                     raise RuntimeError("下载安装包失败："
                                        + (" / ".join(got["body"][-2:]) or "no output"))
                 cleanup.append(remote)
-                install = _tmux_package_install_cmd(remote)
+                pkg = _tmux_package_install_cmd(remote)
+                try:
+                    run_path, inst_local, inst_remote = await _tmux_stage_installer_target(
+                        p, s, skind, timeout, wsl=False)
+                except Exception as e:
+                    reap_bad = [_tmux_reap_failed_mark(e)]
+                    install = pkg
+                else:
+                    install = _tmux_reap_then(pkg, run_path)
                 run_timeout = int(timeout)
             else:
                 # 源码包先在本机下载缓存，再经 SFTP 投递；目标机因此可以完全离线。
@@ -14336,7 +14734,7 @@ async def _install_tmux_apply(p: Page, s: dict, shell: dict, tag: str | None,
                 raise RuntimeError(
                     f"安装需要 sudo，但无法用 Termius 保存的密码授权：{e}。"
                     "没有安装；请让用户配置 NOPASSWD 或人工执行安装。") from e
-        marks = _tmux_install_marks(out["body"])
+        marks = _tmux_install_marks(reap_bad + out["body"])
         if out["status"] != "done":
             tail = " / ".join(out["body"][-5:]) or "(no output)"
             raise RuntimeError(
@@ -14405,18 +14803,32 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
     in_wsl = wsl or skind in ("powershell", "cmd")
     inst_local: Path | None = None
     inst_remote: str | None = None
+    reap_bad: list[str] = []
+
+    async def stage_reap(pkg: str) -> str:
+        # 清理脚本投递不了只降级为警告：装包本身仍然要能继续。
+        nonlocal inst_local, inst_remote
+        try:
+            run_path, inst_local, inst_remote = await _tmux_stage_installer_target(
+                p, s, skind, timeout, wsl=in_wsl)
+        except Exception as e:
+            reap_bad.append(_tmux_reap_failed_mark(e))
+            return pkg
+        return _tmux_reap_then(pkg, run_path)
+
     if package_path:
         src = Path(package_path)
         if not src.is_file():
             raise ValueError(f"package_path is not a file: {package_path}")
         path = _wsl_path(src) if in_wsl else str(src.resolve())
-        install = _tmux_package_install_cmd(path)
+        install = await stage_reap(_tmux_package_install_cmd(path))
     elif package_url:
         suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(package_url).suffix) or ".bin"
         remote = f"/tmp/.kc-tmux-{uuid.uuid4().hex[:8]}{suffix}"
-        install = (f"curl -fsSL -o {shlex.quote(remote)} "
-                   f"{shlex.quote(package_url)} && "
-                   + _tmux_package_install_cmd(remote))
+        install = await stage_reap(
+            f"curl -fsSL -o {shlex.quote(remote)} "
+            f"{shlex.quote(package_url)} && "
+            + _tmux_package_install_cmd(remote))
     else:
         env, _ = await _tmux_prepare_sources(p, s, shell, None, timeout, wsl=in_wsl)
         env = {**_tmux_forward_env(), **env}
@@ -14442,7 +14854,7 @@ async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str |
     if "KCSUDOFAIL" in body:
         raise RuntimeError(f"{where} 里的 sudo 需要密码，安装器无法非交互运行；"
                            "没有安装。请配置 NOPASSWD 后重试。")
-    marks = _tmux_install_marks(out["body"])
+    marks = _tmux_install_marks(reap_bad + out["body"])
     if out["status"] != "done":
         raise RuntimeError(
             f"{where} 里 tmux 安装脚本没有正常结束（status={out['status']}，"

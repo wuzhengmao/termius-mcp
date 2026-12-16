@@ -13,6 +13,7 @@ import hashlib
 import io
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -260,6 +261,8 @@ class FakeHost:
         env = dict(os.environ)
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
+        sockets = self.root / "tmux-sockets"
+        sockets.mkdir(exist_ok=True)
         env.update({
             "PATH": path,
             "KC_LOG": self.posix(self.log),
@@ -268,6 +271,8 @@ class FakeHost:
             "KC_TMUX_BUILD_DIR": self.posix(self.build),
             "KC_TMUX_VER_FILE": self.posix(self.ver_file),
             "KC_FIXTURES": self.posix(self.fixtures),
+            # 安装器的阶段 0 会清 tmux socket；测试里指到临时目录，绝不碰本机 /tmp。
+            "TMUX_TMPDIR": self.posix(sockets),
         })
         env.update(extra)
         return env
@@ -919,6 +924,238 @@ def test_offline_package_paths_are_still_supported():
     assert "dpkg -i" in server._tmux_package_install_cmd("/tmp/x.deb")
     assert "rpm -Uvh" in server._tmux_package_install_cmd("/tmp/x.rpm")
     assert "make install" in server._tmux_package_install_cmd("/tmp/x.tar.gz")
+
+
+# ---- 升级前清理旧 tmux --------------------------------------------------------
+
+
+def _posix_path(path: Path) -> str:
+    """给 shell 用的路径：Windows 上转成 MSYS 形式（/d/TEMP/...）。"""
+    text = str(path).replace("\\", "/")
+    if os.name == "nt":
+        m = re.match(r"^([A-Za-z]):/(.*)$", text)
+        if m:
+            return "/" + m.group(1).lower() + "/" + m.group(2)
+    return text
+
+
+def _run_reaper(tmp_path: Path, entries: str | None, *,
+                ancestors: str = " ", uids: str = "1000"
+                ) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    """把安装器的清理函数抠出来，在真 shell 里跑一遍。
+
+    进程表、祖先链、uid 列表全部用桩喂进去，`kill` 换成只写日志的函数——验证的是
+    uid 过滤 / 跳过祖先 server / 计数 / 删 socket 这些逻辑，不会碰到本机任何进程。"""
+    log = tmp_path / "kills.log"
+    log.write_text("", encoding="utf-8")
+    tmuxd = tmp_path / "tmux-tmp"
+    tmuxd.mkdir(exist_ok=True)
+    funcs = "".join(_installer_function(n) for n in (
+        "reap_tmux_uids", "reap_tmux_list", "reap_tmux_ancestors",
+        "reap_tmux_kill", "reap_old_tmux"))
+    stub_list = ("reap_tmux_list() { return 1; }" if entries is None else
+                 f"reap_tmux_list() {{ printf '%s\\n' {shlex.quote(entries)}; }}")
+    script = textwrap.dedent("""\
+        say() { printf '[termius-mcp] %s\\n' "$*"; }
+        mark() { printf 'KCSTAGE|%s\\n' "$*"; }
+        sleep() { :; }
+        """)
+    script += funcs
+    script += textwrap.dedent(f"""\
+        reap_tmux_uids() {{ printf '%s' {shlex.quote(uids)}; }}
+        {stub_list}
+        reap_tmux_ancestors() {{ printf '%s' {shlex.quote(ancestors)}; }}
+        kill() {{ printf 'kill %s\\n' "$*" >> {shlex.quote(_posix_path(log))}; return 0; }}
+        reap_old_tmux
+        """)
+    env = dict(os.environ)
+    env.pop("SUDO_USER", None)
+    env["TMUX_TMPDIR"] = _posix_path(tmuxd)
+    proc = subprocess.run([_posix_sh()], input=script, capture_output=True,
+                          env=env, encoding="utf-8", errors="replace")
+    return proc, log, tmuxd
+
+
+def _seed_socket(tmuxd: Path, uid: str) -> Path:
+    d = tmuxd / f"tmux-{uid}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "default").write_text("", encoding="utf-8")
+    return d
+
+
+def _reap_marks(proc: subprocess.CompletedProcess) -> list[list[str]]:
+    return [rest for name, rest in marks_of(proc) if name == "reap"]
+
+
+def test_the_cleanup_covers_the_executor_and_the_pre_sudo_user_only(tmp_path):
+    """root（sudo 后）与 daoshu（sudo 前）的 server/client 都要清；别人的不碰。"""
+    tmuxd = tmp_path / "tmux-tmp"
+    for uid in ("0", "1001", "4242"):
+        _seed_socket(tmuxd, uid)
+    entries = "\n".join(["111:0:server", "112:1001:server",
+                         "113:1001:client", "999:4242:server",
+                         "998:4242:client"])
+    proc, log, tmuxd = _run_reaper(tmp_path, entries, uids="0 1001")
+    assert proc.returncode == 0, proc.stderr
+    kills = log.read_text(encoding="utf-8")
+    for pid in ("111", "112", "113"):
+        assert f"kill -TERM {pid}" in kills
+    assert "kill -TERM 999" not in kills
+    assert "kill -TERM 998" not in kills
+    assert not (tmuxd / "tmux-0" / "default").exists()
+    assert not (tmuxd / "tmux-1001" / "default").exists()
+    assert (tmuxd / "tmux-4242" / "default").exists()
+    assert ["done", "2", "1", "2"] in _reap_marks(proc)
+
+
+def test_the_pre_sudo_user_is_added_to_the_cleanup_uids(tmp_path):
+    """安装器经 sudo 以 root 跑时，root 看不到 daoshu 的 server，必须显式加上 uid。"""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    _exe(bindir / "id", """\
+        #!/bin/sh
+        if [ "$1" = -u ]; then
+          case "${2:-}" in
+            '') echo 0; exit 0 ;;
+            daoshu) echo 1001; exit 0 ;;
+          esac
+        fi
+        exit 1
+        """)
+    script = _installer_function("reap_tmux_uids") + "\nreap_tmux_uids\n"
+    env = dict(os.environ)
+    env.pop("SUDO_USER", None)
+    env["PATH"] = os.pathsep.join([str(bindir), str(Path(_posix_sh()).parent)])
+
+    def run(extra: dict) -> subprocess.CompletedProcess:
+        return subprocess.run([_posix_sh()], input=script, capture_output=True,
+                              env=dict(env, **extra), encoding="utf-8",
+                              errors="replace")
+
+    with_sudo = run({"SUDO_USER": "daoshu"})
+    assert with_sudo.returncode == 0, with_sudo.stderr
+    assert with_sudo.stdout.strip() == "0 1001"
+    assert run({}).stdout.strip() == "0"
+
+
+def test_the_server_the_installer_runs_inside_is_skipped_not_killed(tmp_path):
+    """安装器自己就在 tmux 里：杀掉承载它的 server 会把安装半路打断，必须跳过。"""
+    tmuxd = tmp_path / "tmux-tmp"
+    _seed_socket(tmuxd, "1000")
+    _seed_socket(tmuxd, "1001")
+    entries = "\n".join(["111:1000:server", "112:1000:client",
+                         "221:1001:server", "222:1001:client"])
+    proc, log, tmuxd = _run_reaper(tmp_path, entries, ancestors=" 111 ",
+                                   uids="1000 1001")
+    assert proc.returncode == 0, proc.stderr
+    kills = log.read_text(encoding="utf-8")
+    assert "kill -TERM 111" not in kills      # 承载安装的 server
+    assert "kill -TERM 112" not in kills      # 它的 client 也留在原地
+    assert "kill -TERM 221" in kills
+    assert "kill -TERM 222" in kills
+    assert (tmuxd / "tmux-1000" / "default").exists()
+    assert not (tmuxd / "tmux-1001" / "default").exists()
+    reap = _reap_marks(proc)
+    assert ["done", "1", "1", "1"] in reap
+    assert ["skipped", "111"] in reap
+    assert "tmux kill-server" in proc.stdout
+
+
+def test_a_cleanup_that_cannot_enumerate_processes_only_warns(tmp_path):
+    proc, _, _ = _run_reaper(tmp_path, None)
+    assert proc.returncode == 0, proc.stderr
+    assert _reap_marks(proc) == [["failed", "无法枚举进程"]]
+    assert "继续安装" in proc.stdout
+
+
+def test_a_failed_cleanup_does_not_block_the_install(tmp_path):
+    """端到端：清理枚举失败只是摘要里的警告，包管理器那一层照常装完。"""
+    host = FakeHost(tmp_path, tools=False)
+    script = server._tmux_installer_script().replace(
+        "\nreap_old_tmux\nstage_end",
+        "\nreap_tmux_list() { return 1; }\nreap_old_tmux\nstage_end")
+    assert "reap_tmux_list() { return 1; }" in script
+    proc = host.run(script=script, KC_PM_TMUX_VER="3.5", KC_PM_RC="0")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    marks = marks_of(proc)
+    assert server._tmux_install_value(marks, "result") == ["ok", "3.5"]
+    assert server._tmux_install_value(marks, "reap") == ["failed", "无法枚举进程"]
+    assert "继续安装" in proc.stdout
+
+
+def test_the_reap_only_mode_stops_before_any_install_layer(tmp_path):
+    """离线包路径先单独跑 REAP_ONLY：清理完就退出，不碰版本、不碰包管理器。"""
+    host = FakeHost(tmp_path)
+    proc = host.run(KC_TMUX_REAP_ONLY="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert server._tmux_install_value(marks_of(proc), "reap")[0] == "done"
+    assert "阶段 1/5" not in proc.stdout
+    assert not host.log.exists() or host.log.read_text(encoding="utf-8") == ""
+
+
+def test_the_cleanup_runs_before_any_binary_is_replaced():
+    script = server._tmux_installer_script()
+    stage0 = script.index('stage_begin "阶段 0/5')
+    reap_call = script.index("\nreap_old_tmux\n", stage0)
+    stage1 = script.index('stage_begin "阶段 1/5')
+    assert stage0 < reap_call < stage1
+    assert stage1 < script.index("pm_tmux >/dev/null 2>&1")   # 包管理器换二进制
+    assert reap_call < script.index("$MAKE install")          # 源码编译换二进制
+    assert script.index('if [ "$REAP_ONLY" = 1 ]') < script.index('mkdir -p "$BD"')
+
+
+def test_offline_package_installs_are_cleaned_before_the_package_command():
+    for install in ("apt-get install -y /tmp/tmux.deb",
+                    "curl -fsSL -o /tmp/x.rpm http://h/x.rpm && rpm -Uvh /tmp/x.rpm"):
+        cmd = server._tmux_reap_then(install, "/tmp/.kc-tmux-install-abcd.sh")
+        assert cmd.startswith("KC_TMUX_REAP_ONLY=1 sh /tmp/.kc-tmux-install-abcd.sh; ")
+        assert cmd.index("REAP_ONLY") < cmd.index(install)
+        assert cmd.endswith(install)
+
+
+def test_every_offline_path_stages_the_cleanup_first():
+    """两条安装函数各自的两条离线分支（package_path / package_url）都要先清理。"""
+    import inspect
+    apply_src = inspect.getsource(server._install_tmux_apply)
+    assert apply_src.count("_tmux_reap_then(") == 2
+    nosudo_src = inspect.getsource(server._install_tmux_nosudo)
+    assert nosudo_src.count("await stage_reap(") == 2
+    assert "_tmux_reap_then(" in nosudo_src
+
+
+def test_a_cleanup_that_cannot_be_delivered_is_only_a_warning():
+    """清理脚本投递失败（例如没有 SFTP）不能反过来阻断装包。"""
+    line = server._tmux_reap_failed_mark(RuntimeError("a | b\nc"))
+    marks = server._tmux_install_marks([line])
+    assert server._tmux_install_value(marks, "reap") == [
+        "failed", "清理脚本无法投递：a / b c"]
+    summary = "\n".join(server._tmux_install_summary(marks))
+    assert "清理脚本无法投递" in summary
+    assert "继续" in summary
+
+
+def test_the_summary_reports_what_the_cleanup_did():
+    marks = server._tmux_install_marks([
+        "KCSTAGE|reap|done|2|5|1",
+        "KCSTAGE|reap|skipped|2436082",
+        "KCSTAGE|pm|dnf", "KCSTAGE|pkg|0", "KCSTAGE|ver|3.5",
+        "KCSTAGE|result|ok|3.5"])
+    text = "\n".join(server._tmux_install_summary(marks))
+    assert "旧 tmux 清理：终止 2 个旧 server、5 个旧 client，删除 1 个残留 socket" in text
+    assert "2436082" in text and "tmux kill-server" in text
+
+
+def test_the_summary_reports_a_failed_cleanup_as_a_warning():
+    marks = server._tmux_install_marks(["KCSTAGE|reap|failed|无法枚举进程"])
+    text = "\n".join(server._tmux_install_summary(marks))
+    assert "旧 tmux 清理失败：无法枚举进程" in text
+    assert "继续" in text
+
+
+def test_the_summary_says_so_when_there_was_nothing_to_clean():
+    marks = server._tmux_install_marks(["KCSTAGE|reap|done|0|0|0"])
+    text = "\n".join(server._tmux_install_summary(marks))
+    assert "没有发现需要清理的 tmux 进程或残留 socket" in text
 
 
 # ---- 门控倒计时行清理 ----------------------------------------------------------

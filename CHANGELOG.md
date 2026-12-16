@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.5.19 - 2026-12-16
+
+### Fixed
+- **The out-of-band tmux channel can no longer hang a tab indefinitely.** Every
+  tmux primitive used to wait for the SSH exec channel (or the local subprocess)
+  to finish on its own, so a host whose tmux server is stale or wedged turned
+  `install_tmux` into an unbounded wait: the pane stayed blocked for minutes and
+  nothing was able to interrupt it. The command is now wrapped on the host — it
+  runs in its own process group, a host-side watchdog waits a bounded number of
+  seconds, and on expiry the group is terminated and the run reports a timeout
+  marker instead of silence. The Python side turns that marker into a normal
+  "timed out, terminated on the host" failure rather than a hang, and the local
+  path additionally starts the child in a new session and kills its process
+  group when the transport gives up.
+- **The watchdog's group kill is gated on a leader check.** Before signalling a
+  negative pid it confirms that the target really is the process-group leader
+  (`ps -o pgid=` compared with the pid), so an unrelated group sharing the pid
+  space is never touched; the per-pid TERM/KILL fallback is unchanged.
+- **`install_tmux` cleans up stale tmux processes before replacing the binary.**
+  The layered installer gained a stage 0 that terminates tmux servers and clients
+  belonging to the executing identity (and, under sudo, to the pre-sudo user) and
+  removes their leftover sockets — an abandoned server keeps answering on the old
+  binary, which is what makes a post-upgrade `open terminal failed: not a
+  terminal` impossible to explain. A server that is an ancestor of the installer
+  (the very session the install is running inside) is skipped together with that
+  identity's clients and sockets, and reported, so cleanup can never sever the
+  install itself. Offline package paths run the same cleanup first. Every failure
+  mode here — no `/proc` and no `ps`, an undeliverable script — degrades to a
+  warning in the result summary and never blocks the install.
+
 ## 0.5.18 - 2026-12-16
 
 ### Changed
