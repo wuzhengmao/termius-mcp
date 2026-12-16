@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.24 - 2026-12-17
+
+### Fixed
+- **A long call handed over to a background job still held the `session_tag` lock for
+  its whole duration.** Every other execution tool of the same tag answered
+  `session_tag '<tag>' is busy with another call; nothing was sent` until the job
+  finished, so a background job bought parallelism across tags but none within one tag.
+  The lock now covers only what it was designed for — resolving, creating and claiming
+  the tab — and is released before the command is dispatched: `run_on_host`,
+  `_run_one_host` and `run_script` in tmux mode no longer hold it while the command
+  runs. A plain (non-tmux) tab still runs under the lock, because one screen cannot take
+  concurrent input.
+- `_tmux_exec` now names the failure when the tab disappeared between the claim and the
+  dispatch (closed, or a Termius reconnect changed its id) instead of typing into
+  whatever tab happens to be there: `tab <name> (<id>) 已不可用 …`.
+
 ## 0.5.23 - 2026-12-16
 
 ### Added

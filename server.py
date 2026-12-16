@@ -49,7 +49,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.23"
+__version__ = "0.5.24"
 
 
 # ---------- 工具调用时间预算 -------------------------------------------------
@@ -3043,42 +3043,48 @@ async def _run_one_host(name: str, command: str, timeout: int, sudo: bool,
                         claimed: dict, opened: list[dict] | None = None,
                         tag: str | None = None, goal: str | None = None,
                         stage: str | None = None) -> tuple[dict, dict, str]:
-    r = await _connect_tab(name, probe=False, ready=True,
-                           wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag,
-                           tmux=True)
-    s = r["s"]
-    # Only a claim THIS call created may be released at the end. Releasing one the caller
-    # already held (connect_host, then run_on_host on the same host) would take the tab
-    # out from under its own session's next command, and hand another session the gap.
-    if r.get("new_claim"):
-        claimed[s["id"]] = s["name"]
-    if not s["connected"]:
-        raise RuntimeError(f"tab {s['id'][:8]} opened but never connected. "
-                           + (r.get("trouble") or "read_terminal to see why")
-                           + "; the tab stays open so you can read it"
-                           + ("" if r.get("new_claim")
-                              else ", and your existing claim on it is untouched"))
-    # A tab that never connected is deliberately left open for diagnosis. Once it did
-    # connect, this call may close it afterwards if close_after=true.
-    if opened is not None and r.get("kind") == "opened":
-        opened.append(s)
     async with Page() as p:
-        live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
-        # 面板先行：goal/stage 明确要求时连 dashboard 一起建；否则只更新已有面板。
-        # 失败只留一行 note，绝不影响下面的命令。
-        dash_note = await _dash_action_for_tab(
-            p, live, tag, goal=goal, stage=stage,
-            note=_dash_command_summary(command), create=bool(goal or stage))
-        if _read_tmux(live["id"], tag):
-            # tmux 模式：锁只在控制 pane 键入命令的那一小段持有，任务 pane 之间可并行。
-            _require_claim(live, tag)
+        async with _tag_lock(tag):
+            r = await _connect_tab(name, probe=False, ready=True,
+                                   wait=min(CONNECT_WAIT_MAX, max(10, timeout)), tag=tag,
+                                   tmux=True)
+            s = r["s"]
+            # Only a claim THIS call created may be released at the end. Releasing one the
+            # caller already held (connect_host, then run_on_host on the same host) would
+            # take the tab out from under its own session's next command, and hand
+            # another session the gap.
+            if r.get("new_claim"):
+                claimed[s["id"]] = s["name"]
+            if not s["connected"]:
+                raise RuntimeError(f"tab {s['id'][:8]} opened but never connected. "
+                                   + (r.get("trouble") or "read_terminal to see why")
+                                   + "; the tab stays open so you can read it"
+                                   + ("" if r.get("new_claim")
+                                      else ", and your existing claim on it is untouched"))
+            # A tab that never connected is deliberately left open for diagnosis. Once it
+            # did connect, this call may close it afterwards if close_after=true.
+            if opened is not None and r.get("kind") == "opened":
+                opened.append(s)
+            live = await _resolve(p, s["id"][:8], strict=True, tag=tag)
+            # 面板先行：goal/stage 明确要求时连 dashboard 一起建；否则只更新已有面板。
+            # 失败只留一行 note，绝不影响下面的命令。
+            dash_note = await _dash_action_for_tab(
+                p, live, tag, goal=goal, stage=stage,
+                note=_dash_command_summary(command), create=bool(goal or stage))
+            tm = _read_tmux(live["id"], tag)
+            if tm is None:
+                # plain 模式：同一块屏无法并发，执行段留在 tag 锁内（决策表要求串行）。
+                async with _tab_lock(live):
+                    _require_claim(live, tag)
+                    out = await _exec(p, live, command, timeout, sudo=sudo)
+                    _touch_claim(live, tag)
+            else:
+                _require_claim(live, tag)
+        # tmux 模式：派发到本次调用自己的 task pane 不在 tag 锁内，同 tag 的其它调用
+        # 可以在命令运行期间继续工作。
+        if tm is not None:
             out = await _tmux_exec(p, live, command, timeout, sudo=sudo, tag=tag)
             _touch_claim(live, tag)
-        else:
-            async with _tab_lock(live):
-                _require_claim(live, tag)
-                out = await _exec(p, live, command, timeout, sudo=sudo)
-                _touch_claim(live, tag)
     # 连接时探测到的版本门控结果不能跟着 r 一起丢掉：放到 out 上带出去，由
     # _run_on_host_tagged 收集进结果头部，避免被长输出挤到最后。询问过就以询问
     # 结局代替 ⚠ 文本（两者是同一件事的两种送达方式）。
@@ -3218,10 +3224,11 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
         _job_record_multi(out)
         return out
 
-    async with _tag_lock(tag):
-        out = await _run_on_host_tagged(names, command, timeout, sudo, repeat, interval,
-                                        keep, close_after, cap, tag,
-                                        goal=goal, stage=stage)
+    # tag 锁由每个 host 的 tab 解析段自己持有（_run_one_host）；命令执行段在锁外，
+    # 同一个 tag 的其它调用不必等这一轮扫完所有主机。
+    out = await _run_on_host_tagged(names, command, timeout, sudo, repeat, interval,
+                                    keep, close_after, cap, tag,
+                                    goal=goal, stage=stage)
     _job_record_multi(out)
     return out
 
@@ -4171,10 +4178,12 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     dash_note = ""
     gate_infos: list = []
     lead_notes: list[str] = []
-    async with _tag_lock(tag):
-        async with _target(host, session, timeout, keep, tag=tag, temp=not tag,
-                           create_local=True, ready=True, tmux=True,
-                           gate_sink=gate_infos) as (p, s):
+    async with contextlib.AsyncExitStack() as stack:
+        async with _tag_lock(tag):
+            p, s = await stack.enter_async_context(
+                _target(host, session, timeout, keep, tag=tag, temp=not tag,
+                        create_local=True, ready=True, tmux=True,
+                        gate_sink=gate_infos))
             tm = _read_tmux(s["id"], tag)
             dash_note = ""
             if tm is not None and tag is not None:
@@ -4187,11 +4196,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
             elif goal or stage:
                 dash_note = (f"[{s['name']}] 面板：临时 tab（无 session_tag），"
                              "已跳过 dashboard 更新")
-            if tm:
-                # tmux 模式：上传成临时文件再执行，绝不用 send-keys 拼多行脚本。
-                out = await _tmux_run_script(p, s, tm, text, args, interpreter,
-                                             timeout, sudo, tag=tag)
-            else:
+            if tm is None:
                 shell = await _ensure_shell(p, s)
                 kind = shell.get("kind")
                 if kind == "posix":
@@ -4229,18 +4234,24 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                     raise ValueError(f"run_script runs POSIX scripts on a POSIX shell and "
                                      f"PowerShell scripts on a local PowerShell tab; this tab is "
                                      f"{_shell_name(shell)}")
-            # 脚本已经成功执行，提示才算送到；在这里播报，临时 tab 尚未关闭，去重
-            # 记录不会写在一个随即被 _forget_tab 清掉的 tab 上。提示必须放在结果
-            # 第一行：脚本输出可能很长，末尾的提示等于没送到。询问过就报询问结局，
-            # 没询问才报 ⚠ 版本门控文本。
-            for tid, info in gate_infos:
-                ask = _tmux_ask_result(info)
-                if ask is not None:
-                    lead_notes.append(f"{ask.get('prefix') or '⚠'} {ask['text']}")
-                    continue
-                gate_note = _tmux_gate_broadcast(tid, info)
-                if gate_note:
-                    lead_notes.append(f"⚠ {gate_note}")
+        # tmux 模式：上传成临时文件再执行，绝不用 send-keys 拼多行脚本。派发到本次
+        # 调用自己的 task pane 不在 tag 锁内——命令运行期间同 tag 的其它调用可以继续
+        # 工作。plain 模式已在上面锁内执行。
+        if tm is not None:
+            out = await _tmux_run_script(p, s, tm, text, args, interpreter,
+                                         timeout, sudo, tag=tag)
+        # 脚本已经成功执行，提示才算送到；在这里播报，_target 尚未退出、临时 tab
+        # 尚未关闭，去重记录不会写在一个随即被 _forget_tab 清掉的 tab 上。提示必须
+        # 放在结果第一行：脚本输出可能很长，末尾的提示等于没送到。询问过就报询问
+        # 结局，没询问才报 ⚠ 版本门控文本。
+        for tid, info in gate_infos:
+            ask = _tmux_ask_result(info)
+            if ask is not None:
+                lead_notes.append(f"{ask.get('prefix') or '⚠'} {ask['text']}")
+                continue
+            gate_note = _tmux_gate_broadcast(tid, info)
+            if gate_note:
+                lead_notes.append(f"⚠ {gate_note}")
     note = _temp_note(s, not tag)
     _job_record_out(out)
     return ("".join(f"{ln}\n" for ln in lead_notes)
@@ -12254,6 +12265,13 @@ async def _tmux_exec(p: Page, s: dict, command: str, timeout: int,
     保持原来的两段。"""
     tm = _read_tmux(s["id"], tag)
     if tm is None:
+        # 锁外执行时 tab 可能刚被并发关闭、或 Termius 重连后换了 id：此时必须明确
+        # 报「tab 已不可用」，绝不能把命令发给别的 tab 或别的 pane。
+        if not any(x["id"] == s["id"] for x in await p.call("sessions")):
+            raise RuntimeError(
+                f"tab {s['name']} ({s['id'][:8]}) 已不可用：它已被关闭，或 Termius "
+                "重连后换了 id；命令没有发送。请重新 open_local_tab / connect_host "
+                "获取 tab 后重试。")
         raise RuntimeError("tab 不在 tmux 模式")
     tm = await _tmux_ensure_attached(p, s, tm)
     mark = start = wrapped = None
