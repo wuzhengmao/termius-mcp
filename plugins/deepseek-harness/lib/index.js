@@ -29,6 +29,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { RuntimeBootstrapError, ensureRuntime, parsePep723 } from './provision.mjs'
 import { parseSkillMarkdown } from './skill.mjs'
+import { loadLimits, validateLimits } from './limits.mjs'
 
 /** 宿主侧插件名（Loader 诊断用）。 */
 export const name = 'dsh-termius-mcp'
@@ -46,8 +47,14 @@ const MCP_SERVER_NAME = 'termius'
 /** 常驻系统提示段的名字：带命名空间，避免与其它插件冲突。 */
 const POLICY_SECTION_NAME = 'termius-mcp:policy'
 
-/** 工具调用超时：Termius 里跑长命令（部署、构建）需要宽裕的时间。 */
-const TOOL_CALL_TIMEOUT_MS = 180_000
+/**
+ * 超时预算只认 limits.json 这一份：Python 侧用同一个文件决定工具调用最多在前台
+ * 阻塞多久。包根副本由 sync-runtime.mjs 同步；某一路径缺失时继续试下一个。
+ */
+const RUNTIME_LIMITS = validateLimits(loadLimits())
+
+/** 工具调用超时：MCP 客户端层给整次调用的硬上限。 */
+const TOOL_CALL_TIMEOUT_MS = RUNTIME_LIMITS.mcpToolCallTimeoutMs
 
 /** 首次启动要等 pip 装依赖，给足启动预算。 */
 const STARTUP_TIMEOUT_MS = 120_000

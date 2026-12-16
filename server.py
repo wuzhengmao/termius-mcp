@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import errno
 import hashlib
 import json
@@ -48,7 +49,387 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.22"
+__version__ = "0.5.23"
+
+
+# ---------- 工具调用时间预算 -------------------------------------------------
+# 这份预算与 lib/limits.mjs 共用 limits.json：宿主侧把它当作 MCP 客户端整次调用
+# 的硬上限，本文件把它当作「前台最多阻塞多久」。两边各写一个裸数字迟早会改一处
+# 漏一处，所以只认同一份文件，并在加载时校验大小关系。
+#
+# limits.json 是源文件，不在 gitignore 的 runtime/ 里。仓库根一份，两个插件包根
+# 各有一份由 sync-runtime.mjs 同步的副本；运行时按候选路径依次查找，缺一个不会
+# 影响下一个。
+#
+# 注意两类时间不是一回事：
+#   wait            这次调用在前台等多久，到点就交后台作业（上限 maxWaitSeconds）
+#   timeout         作业自己能跑多久（沿用原来的 600 秒上限）
+# 交作业之后 MCP 请求已经返回，900 秒的构建也不会再撞上客户端 180 秒的硬超时。
+
+
+def _limits_candidates() -> tuple[Path, ...]:
+    """按优先级列出 limits.json 的可能位置。
+
+    根 server.py：仓库根 / 包根副本。
+    插件 runtime/server.py：包根副本 / 同目录旧副本。
+    每个候选独立检查，缺失就跳过。
+    """
+    here = Path(__file__).resolve().parent
+    candidates = [here / "limits.json"]
+    if here.name == "runtime":
+        candidates.append(here.parent / "limits.json")
+    candidates += [
+        here / "plugins" / "deepseek-harness" / "limits.json",
+        here / "plugins" / "claude-code" / "limits.json",
+    ]
+    return tuple(candidates)
+
+
+def _read_limits(candidates=None) -> tuple[dict, Path]:
+    """读第一份存在的 limits.json；都不存在时把尝试过的路径全部报出来。"""
+    tried: list[Path] = []
+    for raw in (candidates if candidates is not None else _limits_candidates()):
+        path = Path(raw)
+        tried.append(path)
+        if not path.is_file():
+            continue
+        try:
+            return json.loads(path.read_text(encoding="utf-8")), path
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"limits.json 无法读取或解析：{path}：{exc}") from None
+    raise RuntimeError("找不到 limits.json；已尝试："
+                       + ", ".join(str(path) for path in tried))
+
+
+def _limits_path() -> Path:
+    return _LIMITS_SOURCE
+
+
+def _check_tool_limits(data: dict) -> None:
+    """MCP 时限必须严格大于插件侧最大前台等待，并留出余量。"""
+    timeout = int(data["mcpToolCallTimeoutMs"])
+    wait_ms = int(float(data["maxWaitSeconds"]) * 1000)
+    margin = int(data["minTimeoutMarginMs"])
+    if timeout <= wait_ms + margin:
+        raise RuntimeError(
+            "limits.json 自相矛盾：mcpToolCallTimeoutMs 必须严格大于 "
+            "maxWaitSeconds * 1000 + minTimeoutMarginMs"
+            f"（{timeout} <= {wait_ms + margin}）")
+
+
+_RUNTIME_LIMITS, _LIMITS_SOURCE = _read_limits()
+_check_tool_limits(_RUNTIME_LIMITS)
+
+MCP_TOOL_CALL_TIMEOUT_MS = int(_RUNTIME_LIMITS["mcpToolCallTimeoutMs"])
+JOB_WAIT_MAX_SECONDS = float(_RUNTIME_LIMITS["maxWaitSeconds"])
+JOB_WAIT_MARGIN_MS = int(_RUNTIME_LIMITS["minTimeoutMarginMs"])
+JOB_WAIT_DEFAULT_SECONDS = float(_RUNTIME_LIMITS["defaultWaitSeconds"])
+JOB_WAIT_ENV = "TERMIUS_TOOL_WAIT_SECONDS"
+JOB_TIMEOUT_MAX_SECONDS = 600
+JOB_TTL_SECONDS = 2 * 60 * 60
+JOB_KEEP_MAX = 256
+
+
+def _default_wait_seconds() -> float:
+    raw = os.environ.get(JOB_WAIT_ENV)
+    if raw is None or raw == "":
+        return JOB_WAIT_DEFAULT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{JOB_WAIT_ENV} 必须是秒数，收到 {raw!r}") from None
+    if value < 0:
+        raise ValueError(f"{JOB_WAIT_ENV} 不能为负数")
+    return min(value, JOB_WAIT_MAX_SECONDS)
+
+
+def _wait_seconds(value: float | None) -> float:
+    if value is None:
+        return _default_wait_seconds()
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"wait 必须是秒数，收到 {value!r}") from None
+    if seconds < 0:
+        raise ValueError("wait 不能为负数")
+    return min(seconds, JOB_WAIT_MAX_SECONDS)
+
+
+class _Job:
+    """一次已转后台的工具调用。输出、状态、退出码都留在这里，job_output 来取。"""
+
+    def __init__(self, kind: str, tag: str | None) -> None:
+        self.id = f"job-{uuid.uuid4().hex[:8]}"
+        self.kind = kind
+        self.tag = tag
+        self.created = time.time()
+        self.finished_at: float | None = None
+        self.finished = False
+        self.exec_status = "running"      # running / done / timeout / error
+        self.recorded = False              # 工具是否已经登记过结果状态
+        self.rc: int | None = None
+        self.body: list[str] = []          # 最近一次抓到的完整输出
+        self.final_body: list[str] | None = None
+        self.emitted: list[str] = []       # 已经交给调用方的行
+        self.label = ""
+        self.error: str | None = None
+        self.text: str | None = None       # 作业完成时工具原本会返回的整段文本
+        self.text_emitted = False
+        self.source: dict = {}             # job_output 去哪里抓增量输出
+        self.direction: str | None = None  # put / get
+        self.total_bytes = 0
+
+    def elapsed(self) -> float:
+        end = self.finished_at if self.finished_at is not None else time.time()
+        return max(0.0, end - self.created)
+
+    def finish(self, text: str) -> None:
+        self.text = text
+        self.finished = True
+        self.finished_at = time.time()
+        if not self.recorded:
+            self.exec_status = "done"
+
+    def fail(self, exc: BaseException) -> None:
+        self.error = str(exc) or exc.__class__.__name__
+        self.exec_status = "error"
+        self.finished = True
+        self.finished_at = time.time()
+
+
+_JOB_CURRENT: contextvars.ContextVar[_Job | None] = contextvars.ContextVar(
+    "termius_current_job", default=None)
+_JOBS: dict[str, _Job] = {}
+
+
+def _job_feed(lines: list[str], rc_re: re.Pattern | None = None,
+              prompt: str | None = None) -> None:
+    """把轮询到的最新输出留一份给 job_output；结束标记和提示符不算正文。"""
+    job = _JOB_CURRENT.get()
+    if job is None or job.finished:
+        return
+    cleaned: list[str] = []
+    for line in lines or []:
+        text = (line or "").rstrip()
+        if rc_re is not None and rc_re.match(text.strip()):
+            continue
+        if prompt is not None and text == prompt:
+            continue
+        cleaned.append(text)
+    while cleaned and not cleaned[-1].strip():
+        cleaned.pop()
+    job.body = cleaned
+
+
+def _job_source(**fields) -> None:
+    job = _JOB_CURRENT.get()
+    if job is None:
+        return
+    job.source.update({key: value for key, value in fields.items()
+                       if value is not None})
+    if fields.get("label"):
+        job.label = str(fields["label"])
+
+
+def _job_transfer(direction: str, tab: str, total: int, remote: str,
+                  part: str | None = None, label: str | None = None) -> None:
+    _job_source(direction=direction, tab=tab, total=total, remote=remote,
+                part=part, label=label)
+    job = _JOB_CURRENT.get()
+    if job is not None:
+        job.direction = direction
+        job.total_bytes = int(total)
+
+
+def _job_record_out(out: dict) -> None:
+    """工具拿到主命令结果时调用：退出码和最终正文以这里为准。"""
+    job = _JOB_CURRENT.get()
+    if job is None:
+        return
+    job.exec_status = str(out.get("status") or "done")
+    job.recorded = True
+    job.rc = out.get("rc")
+    job.final_body = list(out.get("body") or [])
+
+
+def _job_record_rc(rc: int | None, body: list[str] | None = None) -> None:
+    job = _JOB_CURRENT.get()
+    if job is None:
+        return
+    job.exec_status = "done" if rc in (0, None) else "failed"
+    job.recorded = True
+    job.rc = rc
+    if body is not None:
+        job.final_body = list(body)
+
+
+def _job_record_multi(text: str) -> None:
+    """run_on_host 一次跑多台主机：全部成功记 exit=0，否则记 1。"""
+    job = _JOB_CURRENT.get()
+    if job is None:
+        return
+    match = re.match(r"^(\d+) host\(s\), (\d+) ok, (\d+) failed", text or "")
+    job.rc = 0 if match and int(match.group(3)) == 0 else 1
+    job.exec_status = "done" if job.rc == 0 else "failed"
+    job.recorded = True
+    job.final_body = []
+
+
+async def _job_runner(job: _Job, work) -> str:
+    token = _JOB_CURRENT.set(job)
+    try:
+        try:
+            text = await work
+        except BaseException as exc:
+            job.fail(exc)
+            raise
+        job.finish(text)
+        return text
+    finally:
+        _JOB_CURRENT.reset(token)
+
+
+def _job_task_done(task: asyncio.Task) -> None:
+    """后台作业的异常已经记在 job.error 里，这里只是取走，避免告警。"""
+    if not task.cancelled():
+        with contextlib.suppress(Exception):
+            task.exception()
+
+
+def _prune_jobs() -> None:
+    now = time.time()
+    for job_id, job in list(_JOBS.items()):
+        if job.finished and now - (job.finished_at or job.created) > JOB_TTL_SECONDS:
+            _JOBS.pop(job_id, None)
+    if len(_JOBS) <= JOB_KEEP_MAX:
+        return
+    finished = sorted((job for job in _JOBS.values() if job.finished),
+                      key=lambda job: job.created)
+    for job in finished[:max(0, len(_JOBS) - JOB_KEEP_MAX)]:
+        _JOBS.pop(job.id, None)
+
+
+def _job_pending_text(job: _Job, seconds: float) -> str:
+    label = job.label or job.kind
+    text = (f"[{label}] status=running job={job.id} "
+            f"(前台等待 {seconds:g}s 后仍未结束，已转交后台作业)")
+    if job.direction:
+        text += f"\nSFTP {job.direction} 已转后台：总量 {job.total_bytes} 字节"
+    elif job.body:
+        text += "\n" + _cap(job.body, MAX_LINES)
+    else:
+        text += "\n(尚无输出)"
+    text += (f"\n(用 job_output(job='{job.id}') 取回自上次查询以来的新增输出、"
+             "运行状态和退出码；作业不会因为这次返回而中止)")
+    job.emitted = list(job.body)
+    return text
+
+
+async def _dispatch_job(kind: str, tag: str | None, work, wait: float | None) -> str:
+    """在前台等 wait 秒；到点仍未结束就立刻返回作业句柄，后台继续跑。
+    在阈值内完成的调用原样返回工具结果，调用方感觉不到这层存在。"""
+    seconds = _wait_seconds(wait)
+    job = _Job(kind, tag)
+    _JOBS[job.id] = job
+    _prune_jobs()
+    task = asyncio.create_task(_job_runner(job, work))
+    task.add_done_callback(_job_task_done)
+    # 先让同步校验失败（参数错误等）有机会立即冒出来，而不是在 wait=0 时被当成作业。
+    await asyncio.sleep(0)
+    done, _pending = await asyncio.wait({task}, timeout=seconds)
+    if done:
+        return task.result()
+    return _job_pending_text(job, seconds)
+
+
+def _job_get(job_id: str, tag: str | None) -> _Job:
+    key = (job_id or "").strip()
+    job = _JOBS.get(key)
+    if job is None:
+        raise RuntimeError(f"没有找到作业 {key!r}；它可能已过期或从未创建。")
+    if job.tag is not None and tag != job.tag:
+        raise RuntimeError(f"作业 {key} 属于 session_tag {job.tag!r}，当前 tag 无权查询。")
+    return job
+
+
+def _job_delta(previous: list[str], current: list[str]) -> list[str]:
+    same = 0
+    for old, new in zip(previous, current):
+        if old != new:
+            break
+        same += 1
+    return current[same:]
+
+
+def _job_tmux_body(lines: list[str], start: str, mark: str) -> list[str]:
+    clean = [ANSI.sub("", line).rstrip() for line in lines or []]
+    begin = None
+    for index in range(len(clean) - 1, -1, -1):
+        if clean[index].strip() == start:
+            begin = index
+            break
+    body = clean[(begin + 1 if begin is not None else 0):]
+    rc_re = _rc_re(mark)
+    body = [line for line in body if not rc_re.match(line.strip())]
+    while body and not body[-1].strip():
+        body.pop()
+    return body
+
+
+async def _job_capture(job: _Job) -> list[str] | None:
+    """按作业登记的位置抓一次增量输出；抓不到就返回 None，交回最后一次缓存。"""
+    source = job.source
+    kind = source.get("kind")
+    tab = source.get("tab")
+    if kind not in ("screen", "tmux") or not tab:
+        return None
+    try:
+        async with Page() as p:
+            sessions = await p.call("sessions")
+            s = next((item for item in sessions if item["id"] == tab), None)
+            if s is None or not s.get("connected") or not s.get("rendered", True):
+                return None
+            if kind == "screen":
+                data = await p.call("read", s["id"], source["start"])
+                return _clean(data.get("lines") or [])
+            tm = _read_tmux(tab, job.tag)
+            if tm is None:
+                return None
+            lines = await asyncio.wait_for(
+                _tmux_capture(p, s, tm, source["pane"]), timeout=5)
+            return _job_tmux_body(lines, source["start"], source["mark"])
+    except Exception:
+        return None
+
+
+async def _job_transfer_progress(job: _Job) -> tuple[int, int]:
+    total = max(0, int(job.total_bytes or 0))
+    if job.finished and job.exec_status == "done":
+        return total, total
+    done = 0
+    if job.direction == "get":
+        part = job.source.get("part")
+        if part:
+            with contextlib.suppress(OSError):
+                done = Path(part).stat().st_size
+    elif job.direction == "put":
+        tab = job.source.get("tab")
+        remote = job.source.get("remote")
+        if tab and remote:
+            try:
+                async with Page() as p:
+                    att = await asyncio.wait_for(
+                        p.call("sftpStat", tab, remote, 3), timeout=4)
+                    done = int(att.get("size") or 0)
+            except Exception:
+                done = 0
+    return max(0, min(done, total)), total
+
+
+def _job_progress_line(done: int, total: int, direction: str | None = None) -> str:
+    percent = 100.0 if total <= 0 else done * 100.0 / total
+    verb = "已收" if direction == "get" else "已传"
+    return f"进度：{verb} {done} / 总量 {total} 字节（{percent:.1f}%）"
 
 
 def _server_banner() -> str:
@@ -2803,11 +3184,24 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
     refreshed with a redacted 80-character summary of the command as its latest action
     (never creating one). These updates only ever use the out-of-band channel: without
     it they are skipped and one line says so. A dashboard failure never changes the
-    command's output or exit status."""
+    command's output or exit status.
+
+    Long task: the foreground block lasts TERMIUS_TOOL_WAIT_SECONDS (default 45 s,
+    capped at 100 s). A sweep still running then returns `status=running job=<id>`;
+    poll `job_output(job=<id>)` for new output, state and a summary exit code (0 only
+    when every host succeeded). `timeout` still bounds each host's command."""
+    if _JOB_CURRENT.get() is None:
+        return await _dispatch_job(
+            "run_on_host", _sanitize_session_tag(session_tag),
+            run_on_host(hosts=hosts, command=command, timeout=timeout, sudo=sudo,
+                        repeat=repeat, interval=interval, keep=keep,
+                        close_after=close_after, goal=goal, stage=stage,
+                        session_tag=session_tag),
+            None)
     names = _host_names(hosts)
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
-    timeout = max(1, min(int(timeout), 600))
+    timeout = max(1, min(int(timeout), JOB_TIMEOUT_MAX_SECONDS))
     repeat = max(1, min(int(repeat), 10))
     interval = max(0, min(int(interval), 300))
     cap = max(20, MAX_LINES // (len(names) * repeat))
@@ -2821,12 +3215,15 @@ async def run_on_host(hosts: list[str] | str, command: str, timeout: int = 60,
         if goal or stage:
             out += ("\n(未传 session_tag：临时 tab 没有持久 dashboard，"
                     "已跳过 goal/stage 面板更新)")
+        _job_record_multi(out)
         return out
 
     async with _tag_lock(tag):
-        return await _run_on_host_tagged(names, command, timeout, sudo, repeat, interval,
-                                         keep, close_after, cap, tag,
-                                         goal=goal, stage=stage)
+        out = await _run_on_host_tagged(names, command, timeout, sudo, repeat, interval,
+                                        keep, close_after, cap, tag,
+                                        goal=goal, stage=stage)
+    _job_record_multi(out)
+    return out
 
 
 async def _run_on_host_temp(names: list[str], command: str, timeout: int, sudo: bool,
@@ -3193,7 +3590,19 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
     a tab you hold. With `session_tag`, tabs are reused and kept isolated per tag.
     Without it, `host=` uses a temporary connection that is closed immediately after the
     transfer; `session=` needs a tag because a temporary call may not close someone
-    else's tab. `keep=true` needs a tag."""
+    else's tab. `keep=true` needs a tag.
+
+    Long transfer: the foreground block lasts TERMIUS_TOOL_WAIT_SECONDS (default 45 s,
+    capped at 100 s). An upload still running then returns `status=running job=<id>`;
+    `job_output(job=<id>)` reports bytes sent / total / percentage and the final
+    result. `timeout` still bounds the transfer itself."""
+    if _JOB_CURRENT.get() is None:
+        return await _dispatch_job(
+            "put_file", _sanitize_session_tag(session_tag),
+            put_file(remote_path=remote_path, content=content, local_path=local_path,
+                     host=host, session=session, mode=mode, timeout=timeout,
+                     keep=keep, session_tag=session_tag),
+            None)
     if (content is None) == (local_path is None):
         raise ValueError("pass exactly one of content= or local_path=")
     _one_line(remote_path, "remote_path")
@@ -3228,6 +3637,7 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
     try:
         async with _target(host, session, timeout, keep, tag=tag,
                            temp=not tag) as (p, s):
+            _job_transfer("put", s["id"], size, remote_path, label=s.get("name"))
             remote = await _sftp_call(
                 p, s, "sftpPut",
                 (str((stage or src).resolve()), remote_path, mode_int, size, timeout),
@@ -3244,6 +3654,7 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
     check = (f"md5 {local_md5} verified on both sides" if remote.get("md5") is not None
              else f"md5 {local_md5}, remote size {size} verified (md5 read-back skipped)")
     note = _temp_note(s, not tag)
+    _job_record_rc(0)
     return (f"[{s['name']}] wrote {size} bytes to {remote_path}"
             + (f" (mode {mode})" if mode else "") + ", " + check
             + (f"; {note}" if note else ""))
@@ -3263,7 +3674,19 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     the host first (grep / tail / sort | uniq -c) is usually cheaper.
     With `session_tag`, tabs are reused and isolated per tag. Without it, `host=` uses a
     temporary connection closed immediately after the read; `session=` needs a tag
-    because a temporary call may not close someone else's tab."""
+    because a temporary call may not close someone else's tab.
+
+    Long transfer: the foreground block lasts TERMIUS_TOOL_WAIT_SECONDS (default 45 s,
+    capped at 100 s). A download still running then returns `status=running job=<id>`;
+    `job_output(job=<id>)` reports bytes received / total / percentage and the final
+    local path. `timeout` still bounds the transfer itself."""
+    if _JOB_CURRENT.get() is None:
+        return await _dispatch_job(
+            "get_file", _sanitize_session_tag(session_tag),
+            get_file(remote_path=remote_path, host=host, session=session,
+                     max_bytes=max_bytes, timeout=timeout, inline=inline,
+                     keep=keep, session_tag=session_tag),
+            None)
     _one_line(remote_path, "remote_path")
     tag = _sanitize_session_tag(session_tag)
     if not tag:
@@ -3294,6 +3717,9 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
                                  "For a very large file, reducing it on the host first "
                                  "(tail / grep / sort | uniq -c) is usually cheaper than "
                                  "moving it all")
+            _job_transfer("get", s["id"], n, remote_path, part=str(part),
+                          label=s.get("name"))
+            _job_source(local=str(local))
             got = await _sftp_call(
                 p, s, "sftpGet",
                 (remote_path, str(part.resolve()), n, max_bytes, timeout),
@@ -3319,6 +3745,7 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
     note = _temp_note(s, not tag)
     if note:
         head += f"; {note}"
+    _job_record_rc(0)
     if inline and len(data) <= 4096:
         try:
             return head + "\n" + data.decode()
@@ -3697,7 +4124,21 @@ async def run_script(script: str | None = None, local_path: str | None = None,
     creating one when the tab is in tmux mode but has none; without them an existing
     dashboard gets the script's first line as its latest action. Dashboard updates only
     use the out-of-band channel (otherwise they are skipped with one note) and never
-    change the script's output or exit status."""
+    change the script's output or exit status.
+
+    Long task: the foreground block lasts TERMIUS_TOOL_WAIT_SECONDS (default 45 s,
+    capped at 100 s). A script still running then returns `status=running job=<id>`
+    immediately; poll `job_output(job=<id>)` for output since the previous poll, state
+    and the final exit code. `timeout` still bounds the job itself, and the temporary
+    script/tab cleanup runs when the background job ends."""
+    if _JOB_CURRENT.get() is None:
+        return await _dispatch_job(
+            "run_script", _sanitize_session_tag(session_tag),
+            run_script(script=script, local_path=local_path, host=host,
+                       session=session, args=args, interpreter=interpreter,
+                       timeout=timeout, sudo=sudo, keep=keep, goal=goal,
+                       stage=stage, session_tag=session_tag),
+            None)
     if (script is None) == (local_path is None):
         raise ValueError("pass exactly one of script= or local_path=")
     _one_line(args, "args")
@@ -3801,6 +4242,7 @@ async def run_script(script: str | None = None, local_path: str | None = None,
                 if gate_note:
                     lead_notes.append(f"⚠ {gate_note}")
     note = _temp_note(s, not tag)
+    _job_record_out(out)
     return ("".join(f"{ln}\n" for ln in lead_notes)
             + _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
             + (f"\n{dash_note}" if dash_note else ""))
@@ -4730,7 +5172,8 @@ async def _answer_sudo(p: Page, s: dict) -> None:
 
 async def _run_locked(p: Page, s: dict, command: str, timeout: int,
                       sudo_mark: str | None = None, rc_re: re.Pattern | None = None,
-                      prompt_only: bool = False, marker_only: bool = False):
+                      prompt_only: bool = False, marker_only: bool = False,
+                      job_capture: bool = False):
     if not s["connected"]:
         raise RuntimeError(f"session {s['name']} is disconnected")
     before = await p.call("read", s["id"])
@@ -4772,6 +5215,8 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
         raise RuntimeError("typed command never settled on screen; line cleared, nothing ran")
     await p.call("input", s["id"], "\r")
     start = echo_end + 1
+    if job_capture:
+        _job_source(kind="screen", tab=s["id"], start=start, label=s.get("name"))
     status, last, stable = "timeout", None, 0
     answered = 0                        # how many sudo prompts have been answered
     loop = asyncio.get_running_loop()
@@ -4780,6 +5225,8 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int,
         await asyncio.sleep(0.25)
         data = await p.call("read", s["id"], start)
         cur = _clean(data["lines"])
+        if job_capture:
+            _job_feed(cur, rc_re=rc_re, prompt=prompt)
         tail = cur[-1] if cur else ""
         stable = stable + 1 if cur == last else 0
         last = cur
@@ -5024,13 +5471,15 @@ async def _ensure_shell(p: Page, s: dict) -> dict:
 
 
 async def _run_one(p: Page, s: dict, typed: str, timeout: int,
-                   sudo_mark: str | None = None, shell: dict | None = None) -> dict:
+                   sudo_mark: str | None = None, shell: dict | None = None,
+                   job_capture: bool = False) -> dict:
     """Type one prepared line and return {status, rc, body}: the OUTPUT only, with the
     echo, the prompt, the exit-code marker and any sudo prompt taken out."""
     mark = _rc_mark()
     kind = (shell or {}).get("kind", "posix")
     status, last, _ = await _run_locked(p, s, _with_rc(typed, mark, kind), timeout,
-                                        sudo_mark=sudo_mark, rc_re=_rc_re(mark))
+                                        sudo_mark=sudo_mark, rc_re=_rc_re(mark),
+                                        job_capture=job_capture)
     body = list(last or [])
     if status == "done" and body:
         body = body[:-1]                        # drop the fresh prompt
@@ -5272,10 +5721,11 @@ async def _exec(p: Page, s: dict, command: str, timeout: int, sudo: bool = False
             if failed is not None:
                 return failed
         out = await _run_one(p, s, _pager_guard(command, shell, sudo), timeout,
-                             shell=shell)
+                             shell=shell, job_capture=True)
     else:
         await _sudo_preauth(p, s, timeout)
-        out = await _run_one(p, s, _sudo_wrap(command), timeout, shell=shell)
+        out = await _run_one(p, s, _sudo_wrap(command), timeout, shell=shell,
+                             job_capture=True)
     if out["status"] != "done":
         read = await p.call("read", s["id"])
         # waiting-for-input means the screen froze with a prompt-ish last line: a
@@ -11640,6 +12090,8 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
     和 busy 标记一起在分配阶段下发（少一次 SETTLE 级别的控制 pane写入）。"""
     mark = mark or _rc_mark()
     start = start or f"KCS-{mark}"
+    _job_source(kind="tmux", tab=s["id"], pane=pane, start=start, mark=mark,
+                label=s.get("name"))
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     last: list[str] = []
@@ -11667,6 +12119,7 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
             while loop.time() < deadline:
                 lines = await _tmux_capture(p, s, tm, pane)
                 last = lines
+                _job_feed(_job_tmux_body(lines, start, mark))
                 # 这里必须要求真的见到开始标记：显式 400 行范围接不住长输出，宽松
                 # 模式下会返回一段从中间算起的正文，看起来成功却少了开头。
                 got = _tmux_extract(lines, start, _rc_re(mark), require_start=True)
@@ -11700,6 +12153,7 @@ async def _tmux_pane_exec(p: Page, s: dict, tm: dict, pane: str, command: str,
     # 比把整屏原文（含提示符、旧命令）全丢给 agent 更有用。
     found = _tmux_extract(last, start, _rc_re(mark))
     body = found[0] if found else last
+    _job_feed(_tmux_strip(_clean(body)))
     return _tmux_stamp({"status": "running", "rc": None,
                         "body": _tmux_strip(_clean(body)), "pane": pane,
                         "note": (f"(仍在 tmux pane {pane} 中运行；该 pane 保留不回收。"
@@ -12170,10 +12624,22 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
     uses an out-of-band channel and never reads the terminal screen; only the command
     itself goes into the pane through send-keys, so the human still sees it. If that
     channel is unavailable the result says it was degraded to the screen path.
-    For a whole script or a file, use run_script / put_file instead of pasting one line."""
+    For a whole script or a file, use run_script / put_file instead of pasting one line.
+
+    Long task: this call blocks in the foreground for TERMIUS_TOOL_WAIT_SECONDS
+    (default 45 s, capped at 100 s); a command still running then returns
+    `status=running job=<id>` immediately. Poll `job_output(job=<id>)` for the output
+    since the previous poll, whether it finished, and its exit code. `timeout` still
+    bounds the job itself (unchanged), not this call's foreground wait."""
+    if _JOB_CURRENT.get() is None:
+        return await _dispatch_job(
+            "run_command", _sanitize_session_tag(session_tag),
+            run_command(command=command, session=session, timeout=timeout,
+                        sudo=sudo, session_tag=session_tag),
+            None)
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use run_script for a script")
-    timeout = max(1, min(timeout, 600))
+    timeout = max(1, min(timeout, JOB_TIMEOUT_MAX_SECONDS))
     tag = _sanitize_session_tag(session_tag)
     if not tag:
         if session is not None:
@@ -12199,6 +12665,7 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
                 if "未能关闭" in close_note:
                     raise RuntimeError(f"{err}; {close_note}") from err
                 raise err
+            _job_record_out(out)
             return _fmt_result(s["name"], out, MAX_LINES) + (
                 f"\n{_temp_note(s, True)}" if _temp_note(s, True) else "")
 
@@ -12225,6 +12692,7 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
         if tm is not None:
             out = await _tmux_exec(p, s, command, timeout, sudo=sudo, tag=tag)
             _touch_claim(s, tag)
+    _job_record_out(out)
     return _fmt_result(s["name"], out, MAX_LINES)
 
 
@@ -12255,13 +12723,24 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
     call is refused instead of running with different privileges. A non-POSIX REMOTE tab
     is refused too: Git Bash is on this machine, so the line would run on the wrong
     computer. Still running or waiting for input at `timeout`: returns what it has with a
-    status and the tab is blocked until send_key('ctrl-c'), exactly like run_command."""
+    status and the tab is blocked until send_key('ctrl-c'), exactly like run_command.
+
+    Long task: this call blocks for TERMIUS_TOOL_WAIT_SECONDS (default 45 s, capped at
+    100 s); a command still running then returns `status=running job=<id>` immediately.
+    Poll `job_output(job=<id>)` for new output, state and the final exit code.
+    `timeout` still bounds the job itself."""
+    if _JOB_CURRENT.get() is None:
+        return await _dispatch_job(
+            "run_bash", _sanitize_session_tag(session_tag),
+            run_bash(command=command, session=session, timeout=timeout,
+                     sudo=sudo, session_tag=session_tag),
+            None)
     if "\n" in command or "\r" in command:
         raise ValueError("one command per call (no newlines); use "
                          'run_script(interpreter="bash") for a multi-line bash script')
     if not command.strip():
         raise ValueError("empty command")
-    timeout = max(1, min(timeout, 600))
+    timeout = max(1, min(timeout, JOB_TIMEOUT_MAX_SECONDS))
     tag = _sanitize_session_tag(session_tag)
     if not tag:
         if session is not None:
@@ -12289,6 +12768,7 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
                 raise err
             temp_note = _temp_note(s, True)
             tail = "\n".join(x for x in (note, temp_note) if x)
+            _job_record_out(out)
             return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{tail}" if tail else "")
 
     async with Page() as p:
@@ -12313,7 +12793,60 @@ async def run_bash(command: str, session: str | None = None, timeout: int = 30,
         if tm is not None:
             out = await _tmux_exec(p, s, command, timeout, sudo=sudo, tag=tag)
             _touch_claim(s, tag)
+    _job_record_out(out)
     return _fmt_result(s["name"], out, MAX_LINES) + (f"\n{note}" if note else "")
+
+
+_JOB_TEXT_KINDS = {"run_on_host", "put_file", "get_file", "install_tmux"}
+
+
+@mcp.tool(annotations=READ)
+async def job_output(job: str, session_tag: str | None = None) -> str:
+    """Poll a background job created when a long call returned
+    `status=running job=<id>`. Covers run_command, run_bash, run_script, run_on_host,
+    put_file, get_file and install_tmux.
+
+    Returns only the output that appeared since the previous poll, whether the job has
+    finished, and -- once it has -- its exit code (for run_on_host: 0 only when every
+    host succeeded). For put_file/get_file it also reports bytes transferred / total /
+    percentage. A job is kept for two hours. `session_tag` must match the tag that
+    created the job; an untagged job can be polled without one."""
+    tag = _sanitize_session_tag(session_tag)
+    _prune_jobs()
+    entry = _job_get(job, tag)
+    if not entry.finished:
+        captured = await _job_capture(entry)
+        if captured is not None:
+            entry.body = captured
+    body = (entry.final_body
+            if entry.finished and entry.final_body is not None else entry.body)
+    delta = _job_delta(entry.emitted, body)
+    entry.emitted = list(body)
+    elapsed = entry.elapsed()
+    if entry.finished:
+        rc = "none" if entry.rc is None else str(entry.rc)
+        head = (f"[{entry.id}] status={entry.exec_status} finished=yes exit={rc} "
+                f"kind={entry.kind} (elapsed {elapsed:.1f}s)")
+    else:
+        head = (f"[{entry.id}] status=running finished=no kind={entry.kind} "
+                f"(elapsed {elapsed:.1f}s)")
+    lines = [head]
+    if entry.direction:
+        done, total = await _job_transfer_progress(entry)
+        lines.append(_job_progress_line(done, total, entry.direction))
+    if delta:
+        lines.append(_cap(delta, MAX_LINES))
+    elif entry.finished:
+        lines.append("(自上次查询以来没有新输出；作业已结束)")
+    else:
+        lines.append("(自上次查询以来没有新输出)")
+    if entry.finished and entry.error:
+        lines.append(f"error: {entry.error}")
+    if (entry.finished and entry.text and not entry.text_emitted
+            and entry.kind in _JOB_TEXT_KINDS):
+        lines.append(f"结果：{entry.text}")
+        entry.text_emitted = True
+    return "\n".join(lines)
 
 
 @mcp.tool(annotations=READ)
@@ -13250,7 +13783,19 @@ async def install_tmux(host: str | None = None, session: str | None = None,
     the summary, never a failed install.
     Target: `host=` a saved host, or `session=` a claimed tab; with a tag and neither,
     this tag's idle tab is used. After a successful install tmux is probed again, the
-    session is created/attached, and the tab continues in tmux mode without a reconnect."""
+    session is created/attached, and the tab continues in tmux mode without a reconnect.
+
+    Long install: the foreground block lasts TERMIUS_TOOL_WAIT_SECONDS (default 45 s,
+    capped at 100 s). A build still running then returns `status=running job=<id>`;
+    poll `job_output(job=<id>)` for new output and the final install summary.
+    `timeout` still bounds the installer itself."""
+    if _JOB_CURRENT.get() is None:
+        return await _dispatch_job(
+            "install_tmux", _sanitize_session_tag(session_tag),
+            install_tmux(host=host, session=session, package_path=package_path,
+                         package_url=package_url, session_tag=session_tag,
+                         timeout=timeout),
+            None)
     _one_line(package_path, "package_path")
     _one_line(package_url, "package_url")
     if package_path and package_url:
@@ -13260,7 +13805,7 @@ async def install_tmux(host: str | None = None, session: str | None = None,
         raise RuntimeError("install_tmux 的 session= 需要 session_tag。")
     if host is None and session is None and not tag:
         raise ValueError("pass host=, session=, or session_tag=")
-    timeout = max(60, min(int(timeout), 600))
+    timeout = max(60, min(int(timeout), JOB_TIMEOUT_MAX_SECONDS))
     temp = host is not None and not tag
     created_claim: str | None = None
     temp_tab: dict | None = None
@@ -13335,6 +13880,7 @@ async def install_tmux(host: str | None = None, session: str | None = None,
             with _claims_mutex():
                 if _mine(_read_claim(created_claim), tag):
                     _claim_path(created_claim).unlink(missing_ok=True)
+    _job_record_rc(0)
     return result
 
 

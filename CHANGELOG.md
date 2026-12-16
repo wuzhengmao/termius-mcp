@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.5.23 - 2026-12-16
+
+### Added
+- **Long tool calls no longer outlive the MCP client timeout.** `run_command`,
+  `run_bash`, `run_script`, `run_on_host`, `put_file`, `get_file` and `install_tmux`
+  now block for at most `TERMIUS_TOOL_WAIT_SECONDS` (default 45 s, capped at 100 s).
+  A call still running then returns `status=running job=<id>` immediately and keeps
+  working in the background. The new `job_output(job=...)` tool returns only the
+  output since the previous poll, `finished=yes/no`, the final `exit=N`, and for
+  transfers the bytes transferred / total / percentage.
+- The timeout budget now lives in one tracked `limits.json`, shared by the JS loader
+  and the Python server: a source copy at the repository root plus a synced copy in
+  each plugin package.
+
+### Fixed
+- **`limits.json` lived under the gitignored `runtime/` directory**, so a fresh git
+  checkout had neither a loadable JS module nor a startable Python server. The file is
+  now a tracked source file at the repository root, synced into both plugin packages by
+  `sync-runtime.mjs`; the loaders try package root, the old runtime location and the
+  repository root in order and skip a missing candidate instead of failing.
+- **The Claude Code plugin's runtime copy was stale** and did not contain `job_output`
+  or the background-job logic; both packages are synced from the same `server.py` again.
+
+### Tests
+- `tests/test_tool_jobs.py`: limits fallback when one candidate is missing, an explicit
+  error listing every candidate, the repository/package copies exist, `limits.json` is
+  not gitignored, and the candidates cover both plugin packages.
+- `plugins/*/tests`: limits source/copy equality, missing-candidate fallback, and the
+  Claude Code runtime containing `job_output` / `_dispatch_job` / `_read_limits`.
+
 ## 0.5.22 - 2026-12-16
 
 ### Fixed

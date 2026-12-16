@@ -14,5 +14,11 @@
 - 只有 Termius 本身不可用时才退回宿主 `bash` / `pwsh`；回答里要明确说明为什么退回。
 - 远程重启服务、删文件、改配置等破坏性操作，执行前先说明影响，等待用户确认。
 - 短命令用 `run_command`，多行或长命令用 `run_script`；不要用宿主 `ssh` / `scp` / `rsync`。
+- **长任务到前台阈值会自动转后台作业**：`run_command` / `run_bash` / `run_script` /
+  `run_on_host` / `put_file` / `get_file` / `install_tmux` 默认只在前台等 45 秒
+  （`TERMIUS_TOOL_WAIT_SECONDS` 可调，上限 100 秒），未结束就返回 `status=running job=<id>`。
+  这不是失败，**不要重复发起同一条命令**；用 `job_output(job=<id>)` 轮询自上次查询以来的
+  新增输出、`finished=yes/no` 和 `exit=N`。传输类作业还会报已传 / 总量 / 百分比。
+  `timeout` 仍然只约束作业自己能跑多久。
 - 远程日志先在远端裁剪（`grep` / `tail` / `sort -u`，**在 Termius tab 里执行**）再把结果带回，避免撑爆上下文。
 - **派 Claude Code 干活时必须同时做三件事**，否则它既不会用 Termius、也用不了、还会进错 tab：① `claude_code` 调用传 `allowedTools`，至少含 `mcp__plugin_termius-mcp_termius__open_local_tab`（本机）或 `connect_host` / `run_on_host`（远程），再加它实际要用的执行工具与 `close_extra_tabs`——它默认只自带 `mcp__dsh__shell`，Termius 工具一调就被权限层拦下；② 任务书写明「本机与远程命令一律走 Termius，每次带 `session_tag=<CC 工作目录名>`，不要用内置 `Bash`」；③ 任务书开头写「环境提示」把已知现状点名给它：有 tmux 的主机报出 tab 标题（本机 `tmux`、远程 `tmux <地址>`），没有 tmux 的明说「会看到 `cc-<tag>`，正常用、不要装 tmux」，没点到的写「自行检测」。CC 的工具名带插件前缀 `mcp__plugin_termius-mcp_termius__`，不是这边的 `mcp__termius__`。有 tmux 时它进的是同一块屏——tab 仍是那一个，`cc-<tag>` 只是 tmux 里的 window，与 DSH 的 `dsh-<tag>` 并列。

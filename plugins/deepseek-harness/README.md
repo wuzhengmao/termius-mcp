@@ -77,8 +77,10 @@ plugins/deepseek-harness/
 ├── lib/index.js          # apply：注册 skill、常驻约定 + 引导并注册 MCP
 ├── lib/provision.mjs     # PEP 723 解析 / venv 定位 / 依赖安装（全部依赖注入，可离线测）
 ├── lib/skill.mjs         # 解析 SKILL.md frontmatter
+├── lib/limits.mjs        # limits.json 的候选加载与大小关系校验
 ├── runtime/server.py     # 构建产物：打包时从仓库根生成，不入 git
 ├── runtime/bridge.js     # 构建产物：打包时从仓库根生成，不入 git
+├── limits.json           # 源文件（仓库根 limits.json 的副本），随包分发
 ├── SKILL.md              # ← skills/termius-remote-ops/SKILL.md 的副本
 ├── POLICY.md             # ← skills/termius-remote-ops/POLICY.md 的副本
 ├── scripts/sync-runtime.mjs
@@ -87,12 +89,33 @@ plugins/deepseek-harness/
 ```
 
 `runtime/` 是构建产物，不需要手动维护：`npm test`、`npm pack` 与 `npm publish` 前会自动执行
-`scripts/sync-runtime.mjs`，从仓库根同步 `server.py` / `bridge.js`，并从 `skills/termius-remote-ops/` 同步 `SKILL.md` 与 `POLICY.md`。
+`scripts/sync-runtime.mjs`，从仓库根同步 `server.py` / `bridge.js` / `limits.json`，并从
+`skills/termius-remote-ops/` 同步 `SKILL.md` 与 `POLICY.md`。
 改完这些文件后跑：
 
 ```bash
 npm run verify        # 语法检查 + 副本一致性 + 全部单测
 ```
+
+## 长任务与超时预算
+
+MCP 客户端给一次工具调用的硬时限是 `toolCallTimeoutMs`（当前 180 秒）。插件侧不再让任何
+执行/传输工具在前台等满这个时限：
+
+- `limits.json` 是两边共用的唯一来源：仓库根一份源文件，包根一份随包分发的副本；
+  `mcpToolCallTimeoutMs`（MCP 客户端时限）、`maxWaitSeconds`（插件侧前台等待上限）、
+  `defaultWaitSeconds`（默认阈值）、`minTimeoutMarginMs`（余量）。
+  加载时按候选路径依次查找，某一路径缺失不影响下一个。
+  JS 与 Python 在加载时都会校验 `mcpToolCallTimeoutMs > maxWaitSeconds * 1000 +
+  minTimeoutMarginMs`，配置自相矛盾时直接拒绝启动。
+- `run_command` / `run_bash` / `run_script` / `run_on_host`、`put_file` / `get_file`、
+  `install_tmux` 在前台等 `TERMIUS_TOOL_WAIT_SECONDS` 秒（默认 45，上限 100）后仍未结束，
+  就立刻返回 `status=running job=<id>`，任务留在后台继续跑。
+- `job_output(job=<id>)` 返回自上次查询以来的新增输出、`finished=yes/no`、`exit=N`；
+  传输类作业还返回已传 / 总量 / 百分比。作业保留 2 小时，并按 `session_tag` 隔离。
+- `timeout` 参数语义不变：它约束作业自己能跑多久，而不是这次调用愿意等多久。
+- 默认阈值可用环境变量 `TERMIUS_TOOL_WAIT_SECONDS` 调整，不需要改代码；超过
+  `maxWaitSeconds` 会按上限截断。
 
 ## 排障
 

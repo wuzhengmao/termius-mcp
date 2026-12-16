@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url'
 const FILES = [
   { source: 'server.py', target: 'runtime/server.py' },
   { source: 'bridge.js', target: 'runtime/bridge.js' },
+  { source: 'limits.json', target: 'limits.json' },
   { source: 'skills/termius-remote-ops/SKILL.md', target: 'skills/termius-remote-ops/SKILL.md' },
   { source: 'skills/termius-remote-ops/POLICY.md', target: 'POLICY.md' },
 ]

@@ -97,6 +97,17 @@ test('runtime 副本与仓库根文件逐字节一致', () => {
   }
 })
 
+test('limits.json 是包根源文件、与仓库根一致，并随 npm 包分发', () => {
+  const target = join(PACKAGE_ROOT, 'limits.json')
+  assert.ok(existsSync(target), '包根 limits.json 缺失；它必须进版本库并由 sync-runtime 同步')
+  assert.equal(
+    sha256(target),
+    sha256(join(REPO_ROOT, 'limits.json')),
+    'limits.json 与仓库根不一致，请运行 npm run sync',
+  )
+  assert.ok(packFileList().includes('limits.json'), 'npm 包必须包含 limits.json')
+})
+
 test('package.json 的文件清单覆盖全部运行所需', () => {
   const pkg = readJson(join(PACKAGE_ROOT, 'package.json'))
   assert.equal(pkg.name, 'dsh-termius-mcp')

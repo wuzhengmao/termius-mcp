@@ -1,0 +1,6 @@
+{
+  "mcpToolCallTimeoutMs": 180000,
+  "maxWaitSeconds": 100,
+  "defaultWaitSeconds": 45,
+  "minTimeoutMarginMs": 60000
+}

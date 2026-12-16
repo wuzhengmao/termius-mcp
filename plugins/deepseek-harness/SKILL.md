@@ -42,6 +42,7 @@ netstat -ano | grep 9222          # 有监听就正常
 | --- | --- |
 | 找主机 | `list_hosts`，可传 `query` 按标签/地址/分组过滤 |
 | 一台/多台跑一条命令 | `run_on_host`（**首选**，自己连、自己跑、自己释放） |
+| 长任务转后台后查询 | `job_output(job=...)`：自上次查询以来的新增输出、是否结束、退出码；`put_file` / `get_file` 还报已传 / 总量 / 百分比 |
 | 多行脚本 | `run_script`，脚本原文直接传，不要折成一行、不要 base64；本机 PowerShell tab 上要写明解释器（`interpreter="powershell"` 或脚本自带 `#!`） |
 | bash 语义的一条命令 | `run_bash`：`&&`、`\|\|`、管道、`$(...)`、重定向在 PowerShell / cmd / fish 标签上也按 bash 解释；POSIX 标签等同 `run_command`；跑完把标签目录同步到 bash 结束处 |
 | 接管已开的 tab | `claim_terminal` → `run_command` → `release_terminal` |
@@ -58,6 +59,28 @@ netstat -ano | grep 9222          # 有监听就正常
 
 **每个 tab 类工具都必须传 `session_tag`**，取值见下面的「身份」一节；不传会退化成看不见的
 一次性临时 tab，或直接报错。
+
+### 长任务：到阈值就转后台作业
+
+`run_command`、`run_bash`、`run_script`、`run_on_host`、`put_file`、`get_file`、
+`install_tmux` 不会硬等到底。一次调用最多在前台等 `TERMIUS_TOOL_WAIT_SECONDS` 秒
+（默认 45，上限 100），任务还没结束就**立刻**返回：
+
+```
+[web-1] status=running job=job-a1b2c3d4 (前台等待 45s 后仍未结束，已转交后台作业)
+...
+(用 job_output(job='job-a1b2c3d4') 取回自上次查询以来的新增输出、运行状态和退出码；作业不会因为这次返回而中止)
+```
+
+之后用 `job_output(job=...)` 轮询即可：它只返回**自上次查询以来**的新增输出，并给出
+`finished=yes/no`、`exit=N`；`put_file` / `get_file` 的作业还会报
+`进度：已传/总量 字节（百分比）`。作业结束后的查询仍可继续调用，会明确显示已完成。
+作业保留 2 小时，并按 `session_tag` 隔离（创建时带 tag 的作业，查询时也要带同一个 tag）。
+
+`timeout` 没有变：它约束**作业自己能跑多久**（`run_command` / `run_on_host` 默认 30 秒，
+`run_script` 默认 120 秒），到达后作业按原来的方式报告 `status=timeout/running`。
+前台等待阈值只决定这次调用什么时候返回句柄，不再和 MCP 客户端的 180 秒硬时限冲突；
+阈值可用环境变量 `TERMIUS_TOOL_WAIT_SECONDS` 调整，不用改代码。
 
 ## tmux 承载：一个主机一个 tab，任务在 pane 里并行
 
@@ -203,7 +226,7 @@ MCP 协议层拿不到调用方的会话身份，而 DSH 是**单进程多会话
 ### 第一层：权限（不处理就根本调不动）
 
 `dsh-claude-delegate` 起子进程时 `allowedTools` 默认是**空数组**，只自动补一个
-`mcp__dsh__shell`。于是 Claude Code 里那 25 个 Termius 工具**装了、加载了，但一调就被拦下**：
+`mcp__dsh__shell`。于是 Claude Code 里那 28 个 Termius 工具**装了、加载了，但一调就被拦下**：
 
 ```
 Claude requested permissions to use mcp__plugin_termius-mcp_termius__run_command,
@@ -232,6 +255,7 @@ claude_code({
     "mcp__plugin_termius-mcp_termius__open_local_tab",
     "mcp__plugin_termius-mcp_termius__run_command",
     "mcp__plugin_termius-mcp_termius__run_script",
+    "mcp__plugin_termius-mcp_termius__job_output",
     "mcp__plugin_termius-mcp_termius__close_extra_tabs",
   ],
   maxTurns: 300,
@@ -240,8 +264,8 @@ claude_code({
 ```
 
 内置工具按需给；Termius 侧至少要 `open_local_tab`（本机）或
-`connect_host` / `run_on_host`（远程），加上它实际要用的执行工具与 `close_extra_tabs`。
-远程主机还要按需加 `put_file` / `get_file` / `list_hosts`。
+`connect_host` / `run_on_host`（远程），加上它实际要用的执行工具与 `close_extra_tabs`；
+跑长任务还要 `job_output`。远程主机还要按需加 `put_file` / `get_file` / `list_hosts`。
 
 ### 第三层：告诉它 tab 已经在哪
 
@@ -280,8 +304,10 @@ claude_code({
   返回值里的 tmux 汇报；无论哪种情况都不要另开 tab、不要装 tmux。
 - 不要用内置 `Bash` 跑命令。只有 Termius 本身不可用（CDP 连不上）才退回，
   并在报告里写明退回原因。
-- 命令可能超过 30 秒（构建、测试、装包）就显式传 `timeout`：`run_command` / `run_on_host`
-  默认 30 秒，`run_script` 默认 120 秒。
+- 命令可能超过阈值（构建、测试、装包）也不用硬等：调用默认在前台等 45 秒，未结束就
+  返回 `status=running job=<id>`；用 `job_output(job=<id>)` 轮询新增输出和退出码。
+  `timeout` 只约束作业自己能跑多久（`run_command` / `run_on_host` 默认 30 秒，
+  `run_script` 默认 120 秒），不会让一次调用被 MCP 客户端截断。
 - 文件读写与检索仍用 `Read` / `Write` / `Edit` / `Grep` / `Glob`，不要用 `cat` / `sed` /
   `grep` / `find` 代劳。
 - 收尾调 `close_extra_tabs(session_tag=...)`，只保留主 tab。

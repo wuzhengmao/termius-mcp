@@ -3,6 +3,7 @@ the CDP bridge so the tools can be exercised without Termius running."""
 import asyncio
 import functools
 import hashlib
+import inspect
 import os
 import re
 import shlex
@@ -187,6 +188,7 @@ class FakeTerm:
         self.sudo_prompt_prefix = ""       # text sudo's prompt is preceded by on its line
         self.sudo_delay = 0                # reads PAM takes to accept the password
         self.pending = None                # (what is waiting, rc marker)
+        self.finish_after = None           # seconds: finish this command later
 
     @property
     def cursor_row(self):
@@ -240,6 +242,13 @@ class FakeTerm:
     def _execute(self, cmd, mark):
         self.ran.append(cmd)
         self.lines += self.outputs.get(cmd, [])
+        if self.finish_after is not None:
+            # A long-running command: its output is already on screen, but the exit-code
+            # marker only arrives later, which is exactly what a background job models.
+            loop = asyncio.get_running_loop()
+            loop.call_later(self.finish_after,
+                            lambda: self._finish(mark, self.rcs.get(cmd, 0)))
+            return
         self._finish(mark, self.rcs.get(cmd, 0))
 
     def answer_password(self, password):
@@ -331,7 +340,10 @@ class FakeBridge:
         return False
 
     async def call(self, fn, *args):
-        return getattr(self, "_" + fn)(*args)
+        result = getattr(self, "_" + fn)(*args)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
 
     def _sessions(self):
         return [{"id": t.id, "title": t.name, "name": t.name, "protocol": t.protocol,
