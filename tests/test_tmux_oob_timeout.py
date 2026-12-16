@@ -146,6 +146,20 @@ def test_a_normal_exit_is_not_reported_as_a_watchdog_kill(body, expected):
     assert server.OOB_TIMEOUT_MARK not in r.stdout
 
 
+def test_a_normal_exit_does_not_wait_for_the_watchdog_deadline():
+    """看门狗是后台子 shell：它一旦继承了 stdout 管道，communicate() 就要等它睡完整个
+    deadline 才 EOF——一条 echo 会变成 timeout + 0.5 秒。带外超时正好等于 deadline，
+    于是真机上每条带外命令都被判超时并降级到屏幕通道。这里用 5 秒 deadline 断言正常
+    命令立刻返回，任何让看门狗重新持有管道的改动都会在这里失败。"""
+    started = time.monotonic()
+    r = _sh(server._tmux_oob_wrap("echo hi", 5.0))
+    elapsed = time.monotonic() - started
+
+    assert r.returncode == 0
+    assert server.OOB_TIMEOUT_MARK not in r.stdout
+    assert elapsed < 3.0, f"正常命令等满了看门狗 deadline：{elapsed:.2f}s"
+
+
 def test_a_command_that_traps_term_is_still_reported_as_timed_out(tmp_path):
     """忽略 TERM 的命令即使自己退出 0，也仍然是一次超时——判据是看门狗的标记，
     不是命令的退出状态。"""

@@ -48,7 +48,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.20"
+__version__ = "0.5.21"
 
 
 def _server_banner() -> str:
@@ -5699,7 +5699,11 @@ __kcoob_body=$!
     kill -KILL "-$__kcoob_body" 2>/dev/null
   fi
   kill -KILL "$__kcoob_body" 2>/dev/null
-) &
+# 看门狗必须脱离 stdout：它继承的是 Python communicate() 的管道写端，只要它还活着，
+# 管道就不 EOF，一条 10ms 的 tmux 命令要等满整个 deadline 才返回，于是每条命令都被
+# 判超时并降级到屏幕通道。`||` 兜底在 sleep 被 TERM 时也会拉起第二个 sleep，同样持
+# 着管道——所以这里连同 stderr 一起丢掉，看门狗本身不需要任何输出。
+) >/dev/null 2>&1 &
 __kcoob_wd=$!
 wait "$__kcoob_body" 2>/dev/null
 __kcoob_rc=$?

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.21 - 2026-12-16
+
+### Fixed
+- **Every out-of-band command waited out the whole watchdog deadline.** The host-side
+  watchdog added in 0.5.19 runs as a background subshell, and that subshell inherited
+  the stdout pipe this process reads: `communicate()` could not reach EOF until the
+  watchdog had finished sleeping. A plain `echo hi` took 9.09 seconds instead of 0.05,
+  so every tmux command overran the 8-second out-of-band timeout, the channel degraded
+  to the screen path, and an SSH tab could end up neither attaching tmux nor reporting
+  why. The watchdog now sends its own stdout and stderr to `/dev/null`; it never
+  produced output worth capturing. Same machine, same script: 9.089s → 0.053s. The
+  `||` fallback in the same subshell could also spawn a second `sleep` still holding
+  the pipe after a TERM, which this redirect covers as well.
+
+### Tests
+- `tests/test_tmux_oob_timeout.py::test_a_normal_exit_does_not_wait_for_the_watchdog_deadline`:
+  a command that finishes on its own must return well before its deadline, so any
+  future change that lets the watchdog hold the pipe fails here rather than on a live
+  host.
+
 ## 0.5.20 - 2026-12-16
 
 ### Fixed
