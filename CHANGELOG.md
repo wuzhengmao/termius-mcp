@@ -22,6 +22,9 @@
   touching `PATH`, and require the probe to report the new version. Verified to fail
   without the fix (`v=tmux_2.9a`) and pass with it (`v=tmux_3.8a`), so it pins the
   behaviour instead of the source text.
+- `tests/test_tmux.py::test_the_install_result_names_the_version_once`: the probe result
+  already carries a `tmux ` prefix, so the success line printed "tmux tmux 3.8a" on the
+  first real upgrade after the fix above.
 
 ## 0.5.21 - 2026-12-16
 

@@ -644,6 +644,24 @@ def test_install_tmux_upgrades_an_old_version_instead_of_reusing_it(monkeypatch,
     assert "1.8" in out and "3.0" in out and "INSTALL-RAN" in out
 
 
+def test_the_install_result_names_the_version_once(monkeypatch):
+    """探测结果本身就带 `tmux ` 前缀（`tmux_3.8a` → `tmux 3.8a`）。结果文案再拼一次
+    就会印出「tmux tmux 3.8a」——真机 10.168.11.40 升级成功后就是这样。"""
+    async def apply(*a, **kw):
+        return "tmux 3.8a"
+
+    async def attach(*a, **kw):
+        return {"kind": "hosted", "version": "tmux 3.8a", "session": "agent"}
+
+    monkeypatch.setattr(server, "_install_tmux_apply", apply)
+    monkeypatch.setattr(server, "_tmux_after_connect", attach)
+    out = run(server._install_tmux_now(object(), {"id": "t", "name": "web-1"},
+                                       {"kind": "posix"}, "mine", False,
+                                       None, None, 60))
+    assert "tmux tmux" not in out
+    assert "tmux 3.8a 安装完成" in out
+
+
 def test_install_tmux_does_not_reuse_a_legacy_low_version_tab(monkeypatch,
                                                               lockdir):
     """旧 .tmux 状态里记着 2.x 时，不能把安装命令键入可能仍 attach 的旧会话。"""

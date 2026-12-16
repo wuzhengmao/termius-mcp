@@ -15029,11 +15029,13 @@ async def _install_tmux_now(p: Page, s: dict, shell: dict, tag: str | None,
     detail = ""
     if summary:
         detail = "\n分层过程：\n" + "\n".join("  " + item for item in summary)
+    # 探测出来的版本本身带着 `tmux ` 前缀（`tmux_3.8a` → `tmux 3.8a`），别再拼一次。
+    shown = ver if str(ver).lower().startswith("tmux") else f"tmux {ver}"
     if temp:
-        return f"[{s['name']}] tmux {ver} 安装完成；临时 tab 随后关闭。{detail}"
+        return f"[{s['name']}] {shown} 安装完成；临时 tab 随后关闭。{detail}"
     attach = await _tmux_after_connect(p, s, tag, temp=temp)
     note = _tmux_note(attach)
-    return f"[{s['name']}] tmux {ver} 安装完成，重新探测成功。{note}{detail}"
+    return f"[{s['name']}] {shown} 安装完成，重新探测成功。{note}{detail}"
 
 
 async def _install_tmux_nosudo(p: Page, s: dict, skind: str, package_path: str | None,
