@@ -48,7 +48,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.19"
+__version__ = "0.5.20"
 
 
 def _server_banner() -> str:
@@ -2591,7 +2591,7 @@ async def _dash_action_for_tab(p: Page, s: dict, tag: str | None, *,
         kind, why = await _tmux_oob_ready(p, s, tm)
     if not kind:
         return (f"[{name}] 面板：带外通道不可用，已跳过 dashboard 更新"
-                + (f"（{why[:100]}）" if why else ""))
+                + (f"（{why[:OOB_DIAG_LIMIT]}）" if why else ""))
     try:
         owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
         if create:
@@ -5714,11 +5714,152 @@ exit "$__kcoob_rc"
 )"""
 
 
-class TmuxOobUnavailable(RuntimeError):
+# 带外失败的诊断分类。每一类都用不同的措辞，不能再统一写成“不可用”：
+#   no-channel   这个目标根本没有带外能力（非 local/ssh、Page 没有 exec）
+#   no-tool      本机找不到 tmux/sh（含 Windows 上 tmux 只装在 WSL 里的情形）
+#   timeout      命令发出去了，但等不到完成
+#   remote-error 通道回了话，但对端报错（原始错误文本必须带上）
+#   unparsable   回了话，但结果解析不出来（带收到的原文片段）
+#   unknown      兜底：调用方只给了自由文本，没有可归类的信息
+OOB_CAT_NO_CHANNEL = "no-channel"
+OOB_CAT_NO_TOOL = "no-tool"
+OOB_CAT_TIMEOUT = "timeout"
+OOB_CAT_REMOTE = "remote-error"
+OOB_CAT_UNPARSABLE = "unparsable"
+OOB_CAT_UNKNOWN = "unknown"
+
+_OOB_CAT_LABEL = {
+    OOB_CAT_NO_CHANNEL: "目标没有带外能力",
+    OOB_CAT_NO_TOOL: "本机没有可用的 tmux/sh",
+    OOB_CAT_TIMEOUT: "命令超时",
+    OOB_CAT_REMOTE: "对端报错",
+    OOB_CAT_UNPARSABLE: "结果无法解析",
+    OOB_CAT_UNKNOWN: "带外失败（未分类）",
+}
+
+# 一句话提示里原因部分的上限。状态文件仍按 300 截断，但这里保证写进去的就已经是
+# 完整可读的一句话，结构化结果里的 degraded_reason 与文本提示逐字一致。
+OOB_DIAG_LIMIT = 200
+# 原始输出先粗剪到这个量级，再按剩余预算细剪；多行错误合成一行，避免提示变日志。
+OOB_RAW_LIMIT = 120
+
+_OOB_TMUX_CMD = re.compile(r"\btmux\s+([a-z][a-z0-9-]*)")
+
+
+def _tmux_oob_raw_text(text, limit: int = OOB_RAW_LIMIT) -> str:
+    """把主机返回的多行错误压成一行短文本；绝不让原始输出无限膨胀。"""
+    if text is None:
+        return ""
+    lines = [ln.strip() for ln in str(text).splitlines()]
+    one = re.sub(r"\s+", " ", " / ".join(ln for ln in lines if ln)).strip()
+    return one if len(one) <= limit else one[:limit - 1] + "…"
+
+
+def _tmux_oob_command(script: str) -> str:
+    """从脚本里认出这条命令想做什么（tmux 子命令），最多三个，供提示分辨意图。
+
+    不还原完整 shell 脚本：提示要的是 list-clients / list-panes / display-message
+    这类意图，而不是一份可复制的命令。"""
+    names: list[str] = []
+    for m in _OOB_TMUX_CMD.finditer(script or ""):
+        name = m.group(1)
+        if name not in names:
+            names.append(name)
+        if len(names) >= 3:
+            break
+    return ("tmux " + "/".join(names)) if names else ""
+
+
+def _tmux_oob_target(s: dict, tm: dict) -> str:
+    """目标身份：本机还是 SSH、走不走 WSL、哪个会话、哪个 socket。
+
+    拿不到的不写，绝不猜。socket 只有默认值一种：所有带外命令都不带 -S/-L，
+    且本机路径会清掉 TMUX/TMUX_PANE，用的就是该身份的默认 socket。"""
+    proto = (s.get("protocol") or "").strip().lower()
+    where = {"local": "本机", "ssh": "SSH"}.get(
+        proto, f"协议 {proto or '未知'}")
+    if tm.get("wsl"):
+        where += " WSL"
+    bits = [where]
+    if proto == "ssh":
+        name = (s.get("name") or "").strip()
+        if name:
+            bits.append(f"tab {name}")
+    if proto in ("local", "ssh"):
+        bits.append("socket 默认")
+        if tm.get("session"):
+            bits.append(f"会话 {tm['session']}")
+    return " ".join(bits)
+
+
+def _tmux_oob_render(category: str, command: str = "", note: str = "",
+                     raw: str = "", target: str = "",
+                     limit: int = OOB_DIAG_LIMIT) -> str:
+    """按“命令与原因优先、原始输出其次、目标身份最后”的优先级拼一句话。
+
+    装得下就四样都写；装不下先丢目标身份，再截原始输出；类别与命令始终保留。"""
+    label = _OOB_CAT_LABEL.get(category, _OOB_CAT_LABEL[OOB_CAT_UNKNOWN])
+    head = label
+    if command:
+        head += f"：{command}"
+    if note:
+        head += f"，{note}"
+    tail_raw = f"；原始输出「{raw}」" if raw else ""
+    tail_target = f"；目标 {target}" if target else ""
+    full = head + tail_raw + tail_target
+    if len(full) <= limit:
+        return full
+    if len(head + tail_raw) <= limit:
+        return head + tail_raw                     # 先舍目标身份
+    room = limit - len(head) - len("；原始输出「」")
+    if raw and room >= 24:
+        return head + f"；原始输出「{raw[:room - 1]}…」"
+    if len(head) <= limit:
+        return head                                # 原始输出也放不下
+    return head[:limit - 1] + "…"
+
+
+class TmuxOobError(RuntimeError):
+    """带外通道失败的统一诊断：原因类别、当时那条命令、原始输出、目标身份。
+
+    `str()` 在取用时才渲染，所以通道层可以用 `fill()` 补上它当时才知道的命令与
+    目标；记录层用同一份文本写进状态，文本提示与结构化 degraded_reason 逐字一致。"""
+
+    default_category = OOB_CAT_UNKNOWN
+
+    def __init__(self, message: str = "", *, category: str | None = None,
+                 command: str = "", raw: str = "", target: str = "",
+                 note: str = "") -> None:
+        self.category = category or self.default_category
+        self.command = command
+        # 旧的调用点只给一句自由文本（例如 TmuxOobUnavailable("no channel")）：
+        # 没有分类时它就是原始文本，提示里照原样带上，绝不被写死的中文覆盖。
+        self.raw = _tmux_oob_raw_text(raw or message)
+        self.target = target
+        self.note = note
+        super().__init__()
+
+    def fill(self, command: str = "", target: str = "") -> "TmuxOobError":
+        if command and not self.command:
+            self.command = command
+        if target and not self.target:
+            self.target = target
+        return self
+
+    def as_dict(self) -> dict:
+        return {"category": self.category, "command": self.command,
+                "note": self.note, "raw": self.raw, "target": self.target}
+
+    def __str__(self) -> str:
+        return _tmux_oob_render(self.category, self.command, self.note,
+                                self.raw, self.target)
+
+
+class TmuxOobUnavailable(TmuxOobError):
     """The out-of-band channel could not be established; nothing was sent."""
 
 
-class TmuxOobUnknown(RuntimeError):
+class TmuxOobUnknown(TmuxOobError):
     """The channel broke after sending; whether the command ran is unknown."""
 
 
@@ -5751,7 +5892,20 @@ def _tmux_oob_ok_reset(s: dict, tm: dict) -> None:
     _tmux_write_state(s, tm)
 
 
-def _tmux_oob_mark(s: dict, tm: dict, ok: bool, err: str = "",
+def _tmux_oob_diagnose(err, s: dict, tm: dict) -> tuple[str, dict]:
+    """把一次失败统一成 (提示文本, 结构化诊断)。两者出自同一份内容，不会一个详尽
+    一个敷衍。异常对象会在这一步补上目标身份；纯字符串只能按“未分类”记。"""
+    target = _tmux_oob_target(s, tm)
+    if isinstance(err, TmuxOobError):
+        err.fill(target=target)
+        return str(err), err.as_dict()
+    raw = _tmux_oob_raw_text(err)
+    diag = {"category": OOB_CAT_UNKNOWN, "command": "", "note": "",
+            "raw": raw, "target": target}
+    return _tmux_oob_render(**diag), diag
+
+
+def _tmux_oob_mark(s: dict, tm: dict, ok: bool, err="",
                    kind: str | None = None, retry: bool = True) -> None:
     now = time.time()
     prev = tm.get("oob") if isinstance(tm.get("oob"), dict) else {}
@@ -5763,9 +5917,14 @@ def _tmux_oob_mark(s: dict, tm: dict, ok: bool, err: str = "",
         tm.setdefault("oob_ok_since", now)
     else:
         tm.pop("oob_ok_since", None)
-    tm["oob"] = {"kind": known, "ok": bool(ok), "error": str(err)[:300],
-                 "at": now,
-                 "retry_at": 0.0 if ok or not retry else now + OOB_RETRY}
+    if ok:
+        tm["oob"] = {"kind": known, "ok": True, "error": "", "at": now,
+                     "retry_at": 0.0}
+    else:
+        text, diag = _tmux_oob_diagnose(err, s, tm)
+        tm["oob"] = {"kind": known, "ok": False, "error": text[:300],
+                     "diag": diag, "at": now,
+                     "retry_at": now + OOB_RETRY if retry else 0.0}
     if s.get("id"):
         with contextlib.suppress(Exception):
             _write_tmux(s["id"], tm)
@@ -5875,8 +6034,12 @@ def _tmux_oob_result(rc: int, lines: list[str], timeout: float) -> dict:
     所以命令自己退出 124 时仍原样返回。"""
     if rc == OOB_TIMEOUT_RC and lines and lines[-1].strip() == OOB_TIMEOUT_MARK:
         lines.pop()
+        raw = _tmux_oob_raw_text(" / ".join(ln for ln in lines[-2:] if ln.strip()))
         raise TmuxOobUnknown(
-            f"带外命令超过 {max(1.0, float(timeout)):g}s 未完成，已在主机端终止")
+            category=OOB_CAT_TIMEOUT,
+            note=(f"等 {max(1.0, float(timeout)):g}s 未完成，"
+                  "主机端看门狗已终止命令树"),
+            raw=raw)
     return {"rc": rc, "lines": lines}
 
 
@@ -5905,8 +6068,13 @@ async def _tmux_oob_end_local(proc: asyncio.subprocess.Process) -> None:
 async def _tmux_oob_local(tm: dict, script: str, timeout: float) -> dict:
     argv = _tmux_oob_argv(tm, _tmux_oob_wrap(script, timeout))
     if argv is None:
+        raw = f"which(tmux)={shutil.which('tmux') or '无'}"
+        if sys.platform == "win32":
+            raw += f"；wsl.exe tmux={_wsl_tmux_available()}"
         raise TmuxOobUnavailable(
-            "本机找不到可用的 tmux/sh（Windows 上 tmux 只在 WSL 里运行时也走这里）")
+            category=OOB_CAT_NO_TOOL,
+            note="本机 PATH 里没有 tmux/sh；Windows 上 tmux 只装在 WSL 里也算这一类",
+            raw=raw)
     env = dict(os.environ)
     # An agent started inside some other tmux must still address the tab's own
     # default server, not the one that happens to own this process.
@@ -5918,13 +6086,18 @@ async def _tmux_oob_local(tm: dict, script: str, timeout: float) -> dict:
             stderr=asyncio.subprocess.STDOUT, env=env,
             start_new_session=True)
     except (OSError, NotImplementedError) as e:
-        raise TmuxOobUnavailable(f"本机 tmux 子进程启动失败：{e}")
+        raise TmuxOobUnavailable(
+            category=OOB_CAT_NO_TOOL, note="本机 tmux 子进程启动失败",
+            raw=f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
     try:
         raw, _ = await asyncio.wait_for(proc.communicate(),
                                         timeout=max(1.0, float(timeout)))
     except asyncio.TimeoutError:
         await _tmux_oob_end_local(proc)
-        raise TmuxOobUnknown(f"本机 tmux 命令超过 {timeout:g}s 未完成")
+        raise TmuxOobUnknown(
+            category=OOB_CAT_TIMEOUT,
+            note=(f"等 {max(1.0, float(timeout)):g}s 未完成，"
+                  "已终止本机进程树"))
     except asyncio.CancelledError:
         await _tmux_oob_end_local(proc)
         raise
@@ -5934,20 +6107,33 @@ async def _tmux_oob_local(tm: dict, script: str, timeout: float) -> dict:
 async def _tmux_oob_remote(p: Page, s: dict, tm: dict, script: str,
                            timeout: float) -> dict:
     if not hasattr(p, "oob_exec"):
-        raise TmuxOobUnavailable("当前 Page 没有 SSH exec 带外能力")
+        raise TmuxOobUnavailable(
+            category=OOB_CAT_NO_CHANNEL, note="当前 Page 没有 SSH exec 带外能力")
     try:
         res = await p.oob_exec(s["id"], script, timeout)
     except Exception as e:
-        raise TmuxOobUnknown(f"SSH exec 调用失败：{e}")
+        raise TmuxOobUnknown(
+            category=OOB_CAT_REMOTE, note="SSH exec 调用抛出异常",
+            raw=f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
     if not isinstance(res, dict):
-        raise TmuxOobUnknown("SSH exec 返回了无法解析的结果")
+        raise TmuxOobUnknown(
+            category=OOB_CAT_UNPARSABLE, note="SSH exec 没有返回结果字典",
+            raw=repr(res))
     if res.get("ok"):
         return {"rc": int(res.get("rc") or 0), "out": str(res.get("out") or "")}
     if res.get("unavailable"):
-        raise TmuxOobUnavailable(str(res.get("error") or "SSH exec 不可用"))
+        raise TmuxOobUnavailable(
+            category=OOB_CAT_NO_CHANNEL, note="SSH exec 报告通道不可用",
+            raw=str(res.get("error") or ""))
     if res.get("timeout"):
-        raise TmuxOobUnknown(str(res.get("error") or "SSH exec 超时"))
-    raise TmuxOobUnknown(str(res.get("error") or "SSH exec 失败"))
+        raise TmuxOobUnknown(
+            category=OOB_CAT_TIMEOUT,
+            note=(f"等 {max(1.0, float(timeout)):g}s 未完成；"
+                  "主机端看门狗已到点，收尾未确认"),
+            raw=str(res.get("error") or ""))
+    raise TmuxOobUnknown(
+        category=OOB_CAT_REMOTE, note="SSH exec 返回失败",
+        raw=str(res.get("error") or ""))
 
 
 def _tmux_oob_rc_split(text: str, fallback: int) -> tuple[int, list[str]]:
@@ -5970,24 +6156,32 @@ async def _tmux_oob_run_raw(p: Page, s: dict, tm: dict, script: str,
     需要问 Windows 自己问题的地方用它（比如临时目录在哪），因为 wsl 模式下带外通道
     平时一律进 WSL。"""
     kind = _tmux_oob_kind(s)
-    if kind == "local":
-        # A local Windows tab already runs the script through wsl.exe inside
-        # _tmux_oob_argv; wrapping again here would ask WSL to run wsl.exe.
-        res = await _tmux_oob_local(tm, script, timeout)
-        return _tmux_oob_result(res["rc"], res["out"].splitlines(), timeout)
-    if kind == "ssh":
-        # The host-side watchdog runs inside the script so it lands on whichever shell
-        # actually runs the command (the WSL side when tmux lives there).
-        wrapped = _tmux_oob_wrap(script, timeout)
-        # An SSH tab whose tmux lives in WSL (a Windows host: the default SSH shell is
-        # often GitHub Bash, which has no tmux) runs remote-side, so the wrap has to be
-        # inside the script that remote shell executes.
-        if tm.get("wsl") and not host_side:
-            wrapped = f"wsl.exe -e sh -c {shlex.quote(wrapped)}"
-        res = await _tmux_oob_remote(p, s, tm, wrapped, timeout)
-        rc, lines = _tmux_oob_rc_split(res["out"], res["rc"])
-        return _tmux_oob_result(rc, lines, timeout)
-    raise TmuxOobUnavailable("该 tab 不是 local/ssh，不能建立带外通道")
+    command = _tmux_oob_command(script)
+    try:
+        if kind == "local":
+            # A local Windows tab already runs the script through wsl.exe inside
+            # _tmux_oob_argv; wrapping again here would ask WSL to run wsl.exe.
+            res = await _tmux_oob_local(tm, script, timeout)
+            return _tmux_oob_result(res["rc"], res["out"].splitlines(), timeout)
+        if kind == "ssh":
+            # The host-side watchdog runs inside the script so it lands on whichever
+            # shell actually runs the command (the WSL side when tmux lives there).
+            wrapped = _tmux_oob_wrap(script, timeout)
+            # An SSH tab whose tmux lives in WSL (a Windows host: the default SSH shell
+            # is often GitHub Bash, which has no tmux) runs remote-side, so the wrap
+            # has to be inside the script that remote shell executes.
+            if tm.get("wsl") and not host_side:
+                wrapped = f"wsl.exe -e sh -c {shlex.quote(wrapped)}"
+            res = await _tmux_oob_remote(p, s, tm, wrapped, timeout)
+            rc, lines = _tmux_oob_rc_split(res["out"], res["rc"])
+            return _tmux_oob_result(rc, lines, timeout)
+        raise TmuxOobUnavailable(
+            category=OOB_CAT_NO_CHANNEL, note="该 tab 协议不是 local/ssh")
+    except TmuxOobError as e:
+        # 通道层不知道这条命令想干什么、发给谁；在这里一次补齐，之后无论被
+        # _tmux_oob_ready 记录还是被 _tmux_control_locked 播报，诊断都完整。
+        e.fill(command=command, target=_tmux_oob_target(s, tm))
+        raise
 
 
 async def _tmux_oob_run(p: Page, s: dict, tm: dict, script: str,
@@ -6013,11 +6207,22 @@ async def _tmux_oob_probe(p: Page, s: dict, tm: dict) -> None:
     except TmuxOobUnavailable:
         raise
     except TmuxOobUnknown as e:
-        raise TmuxOobUnavailable(str(e))
-    if res["rc"] != 0 or not [ln for ln in res["lines"] if ln.strip()]:
-        detail = " / ".join(res["lines"][-2:])[:200]
-        raise TmuxOobUnavailable("tmux 会话不在预期位置"
-                                 + (f"：{detail}" if detail else ""))
+        # 探测还没发出任何用户命令，对调用方来说等同于“通道没建起来”；但原始诊断
+        # （类别、命令、原文、目标）原样保留，不能在这里丢掉。
+        raise TmuxOobUnavailable(
+            category=e.category, command=e.command, note=e.note,
+            raw=e.raw, target=e.target) from e
+    detail = _tmux_oob_raw_text(" / ".join(
+        ln for ln in res["lines"][-2:] if ln.strip()))
+    if res["rc"] != 0:
+        raise TmuxOobUnavailable(
+            category=OOB_CAT_REMOTE, command="tmux has-session/display-message",
+            note=f"tmux 返回 rc={res['rc']}", raw=detail)
+    if not [ln for ln in res["lines"] if ln.strip()]:
+        raise TmuxOobUnavailable(
+            category=OOB_CAT_UNPARSABLE,
+            command="tmux has-session/display-message",
+            note="探测命令没有给出会话 id", raw=detail)
 
 
 async def _tmux_oob_ready(p: Page, s: dict, tm: dict) -> tuple[str | None, str]:
@@ -6026,7 +6231,13 @@ async def _tmux_oob_ready(p: Page, s: dict, tm: dict) -> tuple[str | None, str]:
     kind = _tmux_oob_kind(s)
     if kind is None:
         _tmux_oob_ok_reset(s, tm)
-        return None, "该 tab 的协议不是 local/ssh，不能建立带外通道"
+        e = TmuxOobUnavailable(
+            category=OOB_CAT_NO_CHANNEL,
+            note=f"该 tab 协议是 {(s.get('protocol') or '未知')}，不是 local/ssh")
+        e.fill(target=_tmux_oob_target(s, tm))
+        # 没有 kind 也要留下记录：否则 read_terminal 这类只读提示会静默降级。
+        _tmux_oob_mark(s, tm, False, e, "none")
+        return None, str(e)
     now = time.time()
     o = tm.get("oob")
     if isinstance(o, dict) and o.get("kind") == kind:
@@ -6034,11 +6245,23 @@ async def _tmux_oob_ready(p: Page, s: dict, tm: dict) -> tuple[str | None, str]:
             return kind, ""
         if now < float(o.get("retry_at") or 0):
             _tmux_oob_ok_reset(s, tm)
-            return None, str(o.get("error") or "带外通道不可用")
+            why = str(o.get("error") or "")
+            if not why:
+                # 升级前写下的旧记录只有 ok=False、没有原因。就地补一句可读诊断，
+                # 否则文本提示与结构化结果都会是一条没有信息量的“不可用”。
+                e = TmuxOobError(
+                    category=OOB_CAT_UNKNOWN,
+                    note="旧状态记录没有保存原因（来自升级前的失败）")
+                e.fill(target=_tmux_oob_target(s, tm))
+                why = str(e)
+                o["error"] = why[:300]
+                o["diag"] = e.as_dict()
+                _tmux_write_state(s, tm)
+            return None, why
     try:
         await _tmux_oob_probe(p, s, tm)
     except TmuxOobUnavailable as e:
-        _tmux_oob_mark(s, tm, False, str(e), kind)
+        _tmux_oob_mark(s, tm, False, e, kind)
         _tmux_oob_ok_reset(s, tm)
         return None, str(e)
     _tmux_oob_mark(s, tm, True, "", kind)
@@ -6079,8 +6302,8 @@ def _tmux_degraded_note(tm: dict) -> str:
     bad, why = _tmux_oob_degraded(tm)
     if not bad:
         return ""
-    return ("(tmux 带外通道不可用，本次已降级为屏幕通道"
-            + (f"：{why[:200]}" if why else "") + ")")
+    return ("(tmux 带外通道已降级为屏幕通道"
+            + (f"：{why[:OOB_DIAG_LIMIT]}" if why else "") + ")")
 
 
 def _tmux_stamp(out: dict, tm: dict) -> dict:
@@ -9733,8 +9956,9 @@ def _tmux_note(info: dict | None) -> str:
         if oob.get("ok"):
             extra = " 带外通道已建立（编排不读终端画面）。"
         elif oob.get("kind"):
-            extra = (" 带外通道不可用，编排将降级为屏幕通道"
-                     + (f"：{str(oob.get('error'))[:120]}" if oob.get("error") else "")
+            extra = (" 带外通道已降级为屏幕通道"
+                     + (f"：{str(oob.get('error'))[:OOB_DIAG_LIMIT]}"
+                        if oob.get("error") else "")
                      + "。")
         else:
             extra = ""
@@ -9786,7 +10010,11 @@ async def _tmux_ensure_attached(p: Page, s: dict, tm: dict) -> dict:
             if out["rc"] != 0:
                 # tmux itself could not answer. Do not keep paying for a dead channel;
                 # the screen path below can still re-attach this tab.
-                _tmux_oob_mark(s, tm, False, "list-clients 失败", kind)
+                detail = " / ".join(ln.strip() for ln in out["body"][-2:]
+                                     if ln.strip())
+                _tmux_oob_mark(s, tm, False, TmuxOobError(
+                    category=OOB_CAT_REMOTE, command="tmux list-clients",
+                    note=f"返回 rc={out['rc']}", raw=detail), kind)
         except TmuxOobUnavailable as e:
             _tmux_oob_mark(s, tm, False, e, kind)
         except TmuxOobUnknown:
@@ -10263,8 +10491,8 @@ async def _tmux_control_locked(p: Page, s: dict, tm: dict, script: str,
             out = await _tmux_oob_run(p, s, tm, script, timeout)
         except TmuxOobUnavailable as e:
             # 探测/启动阶段就失败：命令一个字都没发出去，屏幕通道是安全的。
-            why = str(e)
             _tmux_oob_mark(s, tm, False, e, kind)
+            why = str(e)
         except TmuxOobUnknown as e:
             _tmux_oob_mark(s, tm, False, e, kind)
             if not readonly:
@@ -11899,8 +12127,8 @@ def _fmt_result(name: str, out: dict, cap: int) -> str:
     if out.get("note"):
         text += "\n" + out["note"]
     if out.get("degraded"):
-        why = str(out.get("degraded_reason") or "")[:200]
-        text += ("\n(tmux 带外通道不可用，本次已降级为屏幕通道"
+        why = str(out.get("degraded_reason") or "")[:OOB_DIAG_LIMIT]
+        text += ("\n(tmux 带外通道已降级为屏幕通道"
                  + (f"：{why}" if why else "") + ")")
     return text
 
@@ -12231,7 +12459,9 @@ async def tmux_status(session: str | None = None,
                 active_pane = _tmux_active_pane(data)
                 on_control = _tmux_on_control(data, tm)
         except Exception as e:
+            deg = _tmux_degraded_note(tm)
             return (f"[{s['name']}] tmux 状态无法读取：{e}\n"
+                    + (f"{deg}\n" if deg else "")
                     + _tmux_ask_status_line(s))
     cwin = tm.get("control_window")
     owner = tm.get("owner") or _tmux_owner(tm.get("tag"), bool(tm.get("temp")))
@@ -12269,6 +12499,9 @@ async def tmux_status(session: str | None = None,
         if x.get("task"):
             bits.append(f"task={x['task']}")
         lines.append(" ".join(bits))
+    deg = _tmux_degraded_note(tm)
+    if deg:
+        lines.append(deg)
     lines.append(_tmux_ask_status_line(s))
     return "\n".join(lines)
 
@@ -12372,7 +12605,7 @@ async def _tmux_dash_write(p: Page, s: dict, tm: dict, dash: dict,
             return False, f"无法写入本机状态文件：{e}"
     kind, why = await _tmux_oob_ready(p, s, tm)
     if not kind:
-        return False, "带外通道不可用" + (f"（{why[:120]}）" if why else "")
+        return False, "带外通道不可用" + (f"（{why[:OOB_DIAG_LIMIT]}）" if why else "")
     script = (f"{_tmux_dash_assign(expr)}; umask 077; "
               "tmp=$(mktemp \"${kcdash}.XXXXXX\" 2>/dev/null) || tmp=\"$kcdash.$$\"; "
               f"printf '%s' {shlex.quote(text)} > \"$tmp\" "
@@ -12421,7 +12654,7 @@ async def _tmux_dash_resume(p: Page, s: dict, tm: dict, dash: dict,
         return False, "pane 上没有记录状态文件路径"
     kind, why = await _tmux_oob_ready(p, s, tm)
     if not kind:
-        return False, "带外通道不可用" + (f"（{why[:120]}）" if why else "")
+        return False, "带外通道不可用" + (f"（{why[:OOB_DIAG_LIMIT]}）" if why else "")
     qp = shlex.quote(dash["id"])
     loop = _tmux_dash_loop(expr)
     script = (f"tmux send-keys -t {qp} C-u; "
@@ -12448,7 +12681,7 @@ async def _tmux_focus_dashboard(p: Page, s: dict, tm: dict, pane: str,
     the decision; only when it returns None is select-window/select-pane sent."""
     kind, why = await _tmux_oob_ready(p, s, tm)
     if not kind:
-        return False, "带外通道不可用" + (f"（{why[:120]}）" if why else "")
+        return False, "带外通道不可用" + (f"（{why[:OOB_DIAG_LIMIT]}）" if why else "")
     q = shlex.quote(tm["session"])
     script = ("now=$(date +%s 2>/dev/null); "
               "tmux list-clients -t " + q

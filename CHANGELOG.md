@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.5.20 - 2026-12-16
+
+### Fixed
+- **A degraded out-of-band channel now says what actually went wrong.** Every tmux
+  failure used to surface as one fixed phrase — "the out-of-band channel is
+  unavailable" — that threw away the real reason: callers passed a plain string, the
+  host's own error text was overwritten by a hardcoded sentence, and nothing said
+  which tmux command was involved or which tab was addressed. A failure now carries a
+  diagnosis: a category (`no-channel` / `no-tool` / `timeout` / `remote-error` /
+  `unparsable` / `unknown`), the tmux subcommands of the script that ran, the host's
+  raw output collapsed onto one line, and the target identity (local vs SSH, WSL or
+  not, session name, socket). A free-text exception raised the old way is still
+  quoted verbatim rather than replaced.
+- **One diagnosis, one wording.** The note appended to tool results, the structured
+  `degraded_reason`, the dashboard skip message and the `tmux_status` footer all
+  render from the same object, so they can no longer disagree about what happened.
+- **State records written before the upgrade are backfilled.** A stored failure that
+  has `ok=false` but no reason used to produce an empty "unavailable" note; the retry
+  window now writes a readable diagnosis into the record instead.
+
+### Changed
+- The degradation phrase is now "带外通道已降级为屏幕通道：…" (was "带外通道不可用，本次已
+  降级为屏幕通道"), and the reason budget is a single `OOB_DIAG_LIMIT = 200` instead of
+  a mix of 100/120/200 truncations. The rendered reason stays one scannable sentence:
+  category and command are always kept, the target is dropped first when it does not
+  fit, then the raw output is shortened.
+- `tmux_status` appends the diagnosis to its normal output as well as to its error
+  path, so reading the status is enough to see why the channel is down.
+
+### Tests
+- `tests/test_tmux_oob_diagnosis.py`: 12 cases, at least one per category, asserting
+  the command keyword, the distinguishing wording, the preserved raw text and the
+  length ceiling, plus text/structured equality and the old free-text path.
+
 ## 0.5.19 - 2026-12-16
 
 ### Fixed
