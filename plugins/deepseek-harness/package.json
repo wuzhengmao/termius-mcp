@@ -33,7 +33,7 @@
   "scripts": {
     "check": "node --check lib/index.js && node --check lib/provision.mjs && node --check lib/skill.mjs && node --check lib/limits.mjs",
     "pretest": "node scripts/sync-runtime.mjs",
-    "test": "node --test tests/provision.test.mjs tests/skill.test.mjs tests/index.test.mjs tests/bundle.test.mjs tests/todo-source.test.mjs tests/tool-timeout.test.mjs",
+    "test": "node --test tests/provision.test.mjs tests/skill.test.mjs tests/index.test.mjs tests/bundle.test.mjs tests/todo-source.test.mjs tests/tool-timeout.test.mjs tests/transfer-progress.test.mjs",
     "sync": "node scripts/sync-runtime.mjs",
     "sync:check": "node scripts/sync-runtime.mjs --check",
     "prepack": "node scripts/sync-runtime.mjs",

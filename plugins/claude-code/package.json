@@ -26,7 +26,7 @@
   "scripts": {
     "check": "node --check lib/provision.mjs && node --check lib/lock.mjs && node --check scripts/launch.mjs && node --check scripts/sync-runtime.mjs",
     "pretest": "node scripts/sync-runtime.mjs",
-    "test": "node --test tests/provision.test.mjs tests/lock.test.mjs tests/bundle.test.mjs tests/launch.test.mjs",
+    "test": "node --test tests/provision.test.mjs tests/lock.test.mjs tests/bundle.test.mjs tests/launch.test.mjs tests/transfer-progress.test.mjs",
     "sync": "node scripts/sync-runtime.mjs",
     "sync:check": "node scripts/sync-runtime.mjs --check",
     "prepack": "node scripts/sync-runtime.mjs",
