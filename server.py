@@ -49,7 +49,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.25"
+__version__ = "0.5.26"
 
 
 # ---------- 工具调用时间预算 -------------------------------------------------
@@ -129,6 +129,13 @@ JOB_TIMEOUT_MAX_SECONDS = 600
 JOB_TTL_SECONDS = 2 * 60 * 60
 JOB_KEEP_MAX = 256
 
+# 传输进度的后台采样。速度必须来自历史采样：调用方可能第一次 poll 就已经传到 60%，
+# 只靠「两次 poll 的差值」算不出可信的当前速度。
+TRANSFER_SAMPLE_INTERVAL = 1.0    # 采样周期（秒）
+TRANSFER_SAMPLE_WINDOW = 5.0      # 当前速度取最近这段窗口，稀释单次采样的抖动
+TRANSFER_SAMPLE_STALE = 4.5       # 窗口内没有新采样就当采样停摆，如实降级
+TRANSFER_SAMPLER_DELAY = 0.5      # 启动延迟：几 KB 的小传输不必为采样建 CDP 连接
+
 
 def _default_wait_seconds() -> float:
     raw = os.environ.get(JOB_WAIT_ENV)
@@ -178,6 +185,14 @@ class _Job:
         self.source: dict = {}             # job_output 去哪里抓增量输出
         self.direction: str | None = None  # put / get
         self.total_bytes = 0
+        # 传输采样的历史，格式 (time.monotonic(), 已传字节)。job_output 只读这份缓存，
+        # 不再在轮询时现问 Termius。
+        self.transfer_samples: list[tuple[float, int]] = []
+        self.transfer_task: asyncio.Task | None = None
+        # 采样器确实读到了 bridge 的计数（而不是 bridge 太旧/打不开）。只有它为真时
+        # job_output 才走缓存；否则保持旧的一次性 stat，进度不会冻在第一个采样点。
+        self.transfer_sampler_ok = False
+        self.transfer_sampler_failed = False
 
     def elapsed(self) -> float:
         end = self.finished_at if self.finished_at is not None else time.time()
@@ -233,12 +248,17 @@ def _job_source(**fields) -> None:
 
 def _job_transfer(direction: str, tab: str, total: int, remote: str,
                   part: str | None = None, label: str | None = None) -> None:
-    _job_source(direction=direction, tab=tab, total=total, remote=remote,
-                part=part, label=label)
     job = _JOB_CURRENT.get()
+    # 采样计数按传输键控：tmux 托管的 tab 上两个 put 可以并行跑在同一条连接上，
+    # 共用一个 tab id 会让两个作业的进度互相串台。job id 每作业唯一，且对旧调用方
+    # 留了「不传键走 tab id」的退路（见 bridge.js 的 xferSlot）。
+    transfer_key = job.id if job is not None else None
+    _job_source(direction=direction, tab=tab, total=total, remote=remote,
+                part=part, label=label, transfer_key=transfer_key)
     if job is not None:
         job.direction = direction
         job.total_bytes = int(total)
+        _start_transfer_sampler(job)
 
 
 def _job_record_out(out: dict) -> None:
@@ -287,6 +307,7 @@ async def _job_runner(job: _Job, work) -> str:
         return text
     finally:
         _JOB_CURRENT.reset(token)
+        await _cancel_transfer_sampler(job)
 
 
 def _job_task_done(task: asyncio.Task) -> None:
@@ -298,15 +319,22 @@ def _job_task_done(task: asyncio.Task) -> None:
 
 def _prune_jobs() -> None:
     now = time.time()
+
+    def discard(job: _Job) -> None:
+        # 采样器理论上随作业结束就取消了；被淘汰时再兜一道，绝不留下悬挂任务。
+        if job.transfer_task is not None and not job.transfer_task.done():
+            job.transfer_task.cancel()
+        _JOBS.pop(job.id, None)
+
     for job_id, job in list(_JOBS.items()):
         if job.finished and now - (job.finished_at or job.created) > JOB_TTL_SECONDS:
-            _JOBS.pop(job_id, None)
+            discard(job)
     if len(_JOBS) <= JOB_KEEP_MAX:
         return
     finished = sorted((job for job in _JOBS.values() if job.finished),
                       key=lambda job: job.created)
     for job in finished[:max(0, len(_JOBS) - JOB_KEEP_MAX)]:
-        _JOBS.pop(job.id, None)
+        discard(job)
 
 
 def _job_pending_text(job: _Job, seconds: float) -> str:
@@ -409,21 +437,225 @@ async def _job_transfer_progress(job: _Job) -> tuple[int, int]:
     done = 0
     if job.direction == "get":
         part = job.source.get("part")
+        size = None
         if part:
             with contextlib.suppress(OSError):
-                done = Path(part).stat().st_size
+                size = Path(part).stat().st_size
+        if size is not None:
+            done = size
+            _record_transfer_sample(job, done)
+        elif job.transfer_samples:
+            # 失败后 part 文件已经被清理；至少报出最后一个采样点，而不是归零。
+            done = job.transfer_samples[-1][1]
     elif job.direction == "put":
-        tab = job.source.get("tab")
-        remote = job.source.get("remote")
-        if tab and remote:
-            try:
-                async with Page() as p:
-                    att = await asyncio.wait_for(
-                        p.call("sftpStat", tab, remote, 3), timeout=4)
-                    done = int(att.get("size") or 0)
-            except Exception:
-                done = 0
+        if job.transfer_sampler_ok and not job.transfer_sampler_failed \
+                and job.transfer_samples:
+            # 采样器已经在读了，job_output 只取缓存：不新建 CDP 连接，也不在写流
+            # 进行时另起 SFTP 请求。
+            done = job.transfer_samples[-1][1]
+        else:
+            # 降级：Termius 不可用或 bridge 太旧时，沿用改造前的做法——轮询时问一次
+            # 远端大小。这条路径只在采样完全用不了时才会走到。
+            tab = job.source.get("tab")
+            remote = job.source.get("remote")
+            if tab and remote:
+                try:
+                    async with Page() as p:
+                        att = await asyncio.wait_for(
+                            p.call("sftpStat", tab, remote, 3), timeout=4)
+                        done = int(att.get("size") or 0)
+                        _record_transfer_sample(job, done)
+                except Exception:
+                    done = 0
     return max(0, min(done, total)), total
+
+
+def _record_transfer_sample(job: _Job, bytes_done: int) -> None:
+    """记一个 (时刻, 已传字节) 采样点。高频轮询会合并到 200ms 粒度，
+    字节数不变时按采样周期留点，用于识别「卡住」而不是把卡住误算成速度。"""
+    now = time.monotonic()
+    value = max(0, int(bytes_done))
+    samples = job.transfer_samples
+    if samples:
+        last_t, last_b = samples[-1]
+        if now - last_t < 0.2:
+            samples[-1] = (now, max(last_b, value))
+            return
+        if value == last_b and now - last_t < TRANSFER_SAMPLE_INTERVAL:
+            return
+    samples.append((now, value))
+
+
+def _start_transfer_sampler(job: _Job) -> None:
+    if job.transfer_task is not None or job.direction not in ("put", "get"):
+        return
+    job.transfer_task = asyncio.create_task(_transfer_sampler(job))
+    job.transfer_task.add_done_callback(_job_task_done)
+
+
+async def _cancel_transfer_sampler(job: _Job) -> None:
+    task = job.transfer_task
+    if task is None or task.done():
+        return
+    task.cancel()
+    await asyncio.wait({task}, timeout=2)
+
+
+async def _transfer_sampler(job: _Job) -> None:
+    """后台持续采样，job_output 只读缓存。
+
+    put 读 bridge 自己累计的已写字节（pipeLocalToSftp 里的 data 监听），只读 JS
+    变量，不在传输进行时对同一个 SFTP 连接叠加 stat 请求；get 读本地 part 文件大小，
+    完全不碰 CDP。整个作业期间只建一条 CDP 连接。"""
+    await asyncio.sleep(TRANSFER_SAMPLER_DELAY)
+    if job.direction == "get":
+        part = job.source.get("part")
+        while True:
+            if part:
+                with contextlib.suppress(OSError):
+                    _record_transfer_sample(job, Path(part).stat().st_size)
+            await asyncio.sleep(TRANSFER_SAMPLE_INTERVAL)
+    tab = job.source.get("tab")
+    if not tab:
+        return
+    transfer_key = job.source.get("transfer_key")
+    try:
+        async with Page() as p:
+            while True:
+                try:
+                    stat = await asyncio.wait_for(
+                        p.call("transferStat", tab, transfer_key), timeout=4)
+                except Exception:
+                    stat = None
+                if stat is not None:
+                    job.transfer_sampler_ok = True
+                    _record_transfer_sample(job, stat.get("bytes") or 0)
+                await asyncio.sleep(TRANSFER_SAMPLE_INTERVAL)
+    except Exception:
+        # Termius 关窗/重连：采样降级，job_output 退回旧的一次性 stat 路径，
+        # 或如实说明这次拿不到速度；绝不让作业或轮询本身出错。
+        job.transfer_sampler_failed = True
+
+
+def _transfer_rate_text(bps: float) -> str:
+    if bps < 1000:
+        return f"{bps:.0f} B/s"
+    for unit, scale in (("KB/s", 1e3), ("MB/s", 1e6), ("GB/s", 1e9)):
+        if bps < scale * 1000 or unit == "GB/s":
+            return f"{bps / scale:.2f} {unit}"
+    return f"{bps / 1e9:.2f} GB/s"
+
+
+def _transfer_eta_text(seconds: float) -> str:
+    if seconds < 1:
+        return "剩余不到 1 秒"
+    if seconds < 60:
+        return f"剩余约 {seconds:.0f} 秒"
+    minutes, sec = divmod(int(round(seconds)), 60)
+    if minutes < 60:
+        return f"剩余约 {minutes} 分 {sec} 秒" if sec else f"剩余约 {minutes} 分"
+    hours, minutes = divmod(minutes, 60)
+    return f"剩余约 {hours} 小时 {minutes} 分" if minutes else f"剩余约 {hours} 小时"
+
+
+def _transfer_rates(job: _Job, done: int, now: float
+                    ) -> tuple[float | None, float | None, float]:
+    """(当前速度, 平均速度, 当前窗口跨度)，单位字节/秒。
+
+    当前速度取最近 TRANSFER_SAMPLE_WINDOW 秒的采样；平均速度取采样全程。
+    采样不足时返回 None，调用方负责给出「采样中/暂不可用」的表述。"""
+    samples = list(job.transfer_samples)
+    if not samples:
+        return None, None, 0.0
+    if not job.finished and done > samples[-1][1]:
+        samples.append((now, done))
+    current = None
+    span = 0.0
+    last_t, last_b = samples[-1]
+    if len(samples) >= 2:
+        base_t, base_b = samples[-2]
+        for t, b in reversed(samples[:-1]):
+            if last_t - t > TRANSFER_SAMPLE_WINDOW:
+                break
+            base_t, base_b = t, b
+        span = last_t - base_t
+        if span > 0:
+            current = max(0.0, (last_b - base_b) / span)
+    average = None
+    first_t, first_b = samples[0]
+    if last_t - first_t > 0:
+        average = max(0.0, (last_b - first_b) / (last_t - first_t))
+    if average is None and done > 0:
+        elapsed = job.elapsed()
+        if elapsed > 0:
+            average = done / elapsed
+    return current, average, span
+
+
+def _transfer_finished_span(job: _Job, done: int) -> float | None:
+    """完成时的传输段时长：第一个采样点到「计数达到 done」的第一个采样点。
+
+    传输结束后采样器可能还会记几个平点（校验期间字节数不再增长），那段不属于
+    传输段，不能算进平均速度的除数。"""
+    samples = job.transfer_samples
+    if len(samples) < 2:
+        return None
+    end_t = samples[-1][0]
+    for t, b in samples:
+        if b >= done:
+            end_t = t
+            break
+    span = end_t - samples[0][0]
+    return span if span > 0 else None
+
+
+def _transfer_status_line(job: _Job, done: int, total: int) -> str:
+    """进度行之后的第二行：当前速度、剩余时间，或完成后的传输段平均速度。"""
+    now = time.monotonic()
+    elapsed = job.elapsed()
+    if total <= 0:
+        return "速度：总量为 0 字节，无法估算速度"
+    current, average, span = _transfer_rates(job, done, now)
+    if job.finished:
+        # 完成时把两个口径分开写：平均速度的分母是采样到的传输段，作业总耗时
+        # 包含建连、校验等传输之外的耗时。两者都保留，且前者自成一个算式。
+        stopped = "" if done >= total else "传输已停止，"
+        if done <= 0:
+            body = "传输段未产生数据"
+        else:
+            transfer_span = _transfer_finished_span(job, done)
+            span_text = f"{transfer_span:.2f}" if transfer_span is not None else ""
+            shown_span = float(span_text) if span_text else 0.0
+            if shown_span > 0:
+                # 速度用「输出里显示的字节数和秒数」反算，读者照着除一遍就能对上。
+                rate = _transfer_rate_text(done / shown_span)
+                body = f"传输段平均 {rate}（{done} 字节 ÷ {span_text} 秒）"
+            else:
+                body = "采样不足，无法计算传输段平均速度"
+        return (f"速度：{stopped}{body}；作业总耗时 {elapsed:.1f} 秒"
+                "（从创建作业算起，含建连与校验）")
+    if done >= total:
+        return "速度：已传完，等待校验"
+    fresh = bool(job.transfer_samples) and (
+        now - job.transfer_samples[-1][0] <= TRANSFER_SAMPLE_STALE)
+    if not fresh:
+        if average is not None:
+            return f"速度：采样暂不可用，平均 {_transfer_rate_text(average)}"
+        return "速度：采样暂不可用（本次拿不到速度）"
+    if current is None:
+        if average is not None:
+            return f"速度：采样中，平均 {_transfer_rate_text(average)}"
+        return "速度：采样中"
+    if current == 0:
+        if span < 2.0:
+            avg_text = f"，平均 {_transfer_rate_text(average)}" if average is not None else ""
+            return f"速度：采样中，当前 0 B/s{avg_text}"
+        tail = f"，平均 {_transfer_rate_text(average)}" if average is not None else ""
+        return f"速度：当前 0 B/s（停滞）{tail}；剩余时间无法估算"
+    avg_text = f"，平均 {_transfer_rate_text(average)}" if average is not None else ""
+    remaining = max(0, total - done)
+    return (f"速度：当前 {_transfer_rate_text(current)}{avg_text}；"
+            f"{_transfer_eta_text(remaining / current)}")
 
 
 def _job_progress_line(done: int, total: int, direction: str | None = None) -> str:
@@ -3764,8 +3996,8 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
 
     Long transfer: the foreground block lasts TERMIUS_TOOL_WAIT_SECONDS (default 45 s,
     capped at 100 s). An upload still running then returns `status=running job=<id>`;
-    `job_output(job=<id>)` reports bytes sent / total / percentage and the final
-    result. `timeout` still bounds the transfer itself."""
+    `job_output(job=<id>)` reports bytes sent / total / percentage, current and average
+    speed, time left, and the final result. `timeout` still bounds the transfer itself."""
     if _JOB_CURRENT.get() is None:
         return await _dispatch_job(
             "put_file", _sanitize_session_tag(session_tag),
@@ -3808,9 +4040,11 @@ async def put_file(remote_path: str, content: str | None = None, local_path: str
         async with _target(host, session, timeout, keep, tag=tag,
                            temp=not tag) as (p, s):
             _job_transfer("put", s["id"], size, remote_path, label=s.get("name"))
+            transfer_key = _JOB_CURRENT.get().source.get("transfer_key")
             remote = await _sftp_call(
                 p, s, "sftpPut",
-                (str((stage or src).resolve()), remote_path, mode_int, size, timeout),
+                (str((stage or src).resolve()), remote_path, mode_int, size, timeout,
+                 transfer_key),
                 timeout, f"SFTP upload to {remote_path}")
             if remote.get("size") != size:
                 raise RuntimeError(f"the upload is {remote.get('size')} bytes on the host, "
@@ -3848,8 +4082,9 @@ async def get_file(remote_path: str, host: str | None = None, session: str | Non
 
     Long transfer: the foreground block lasts TERMIUS_TOOL_WAIT_SECONDS (default 45 s,
     capped at 100 s). A download still running then returns `status=running job=<id>`;
-    `job_output(job=<id>)` reports bytes received / total / percentage and the final
-    local path. `timeout` still bounds the transfer itself."""
+    `job_output(job=<id>)` reports bytes received / total / percentage, current and
+    average speed, time left, and the final local path. `timeout` still bounds the
+    transfer itself."""
     if _JOB_CURRENT.get() is None:
         return await _dispatch_job(
             "get_file", _sanitize_session_tag(session_tag),
@@ -13029,8 +13264,9 @@ async def job_output(job: str, session_tag: str | None = None) -> str:
     Returns only the output that appeared since the previous poll, whether the job has
     finished, and -- once it has -- its exit code (for run_on_host: 0 only when every
     host succeeded). For put_file/get_file it also reports bytes transferred / total /
-    percentage. A job is kept for two hours. `session_tag` must match the tag that
-    created the job; an untagged job can be polled without one."""
+    percentage, current and average speed, and the estimated time left. A job is kept
+    for two hours. `session_tag` must match the tag that created the job; an untagged
+    job can be polled without one."""
     tag = _sanitize_session_tag(session_tag)
     _prune_jobs()
     entry = _job_get(job, tag)
@@ -13054,6 +13290,7 @@ async def job_output(job: str, session_tag: str | None = None) -> str:
     if entry.direction:
         done, total = await _job_transfer_progress(entry)
         lines.append(_job_progress_line(done, total, entry.direction))
+        lines.append(_transfer_status_line(entry, done, total))
     if delta:
         lines.append(_cap(delta, MAX_LINES))
     elif entry.finished:

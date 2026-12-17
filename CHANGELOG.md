@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.26 - 2026-12-17
+
+### Added
+- **`job_output` answers "how fast and how long" for `put_file` / `get_file` jobs on
+  the first poll.** A background sampler records (time, bytes) points from the moment
+  the transfer starts, so the caller does not have to poll twice and keep the previous
+  number itself. The progress line is followed by
+  `速度：当前 2.21 MB/s，平均 2.19 MB/s；剩余约 19 秒`; a finished job keeps its
+  transfer-segment average speed and the job's total time, so the throughput of a past
+  transfer is still visible.
+- A stalled transfer reads as stalled: when the counter stops growing the line says
+  `当前 0 B/s（停滞）` and that the remaining time cannot be estimated, instead of
+  leaving a frozen percentage with no explanation.
+
+### Changed
+- **Upload progress no longer stats the remote file while the write stream is live.**
+  `bridge.js` counts the bytes `pipeLocalToSftp` has read from the local stream
+  (`transferStat`, a plain variable read), and the sampler polls that counter over one
+  long-lived CDP connection. No extra SFTP request is added to the connection that is
+  carrying the file, so sampling cannot disturb the transfer. Downloads read the local
+  part file and never touch CDP.
+- `job_output` reads that sample cache instead of opening a CDP connection per poll, so
+  polling a transfer got cheaper rather than slower. If sampling is unavailable
+  (Termius closed or reconnecting), it degrades to the old one-shot stat and says that
+  this poll has no speed, instead of failing.
+- The sampler task is cancelled when its job finishes, fails, or is evicted; none is
+  left running behind a finished job.
+- **Upload progress counters are keyed per transfer, not per tab.** A tmux-hosted tab
+  does not hold the tab lock for the whole call, so two `put_file` calls can run on the
+  same connection; each job's id now selects its own counter, so concurrent transfers
+  on one tab report their own bytes instead of overwriting each other. Callers that do
+  not pass a key keep the old tab-id keying.
+- **The finished-transfer line now separates its two time scales.** It reads
+  `传输段平均 … MB/s（N 字节 ÷ T 秒）；作业总耗时 … 秒（从创建作业算起，含建连与校验）`.
+  The rate divides out exactly from the byte count and seconds printed beside it, and
+  the longer job lifetime is labelled as a different span instead of sitting next to the
+  rate as if it were the denominator. The in-progress speed and ETA are unchanged.
+
 ## 0.5.25 - 2026-12-17
 
 ### Fixed

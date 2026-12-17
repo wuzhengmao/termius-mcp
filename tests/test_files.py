@@ -103,8 +103,8 @@ def test_a_corrupted_arrival_is_reported_not_called_verified(sh, tmp_path):
 def test_a_remote_size_mismatch_is_reported(sh, tmp_path, monkeypatch):
     real = sh._sftpPut
 
-    def short(tid, local, remote, mode, expected, timeout):
-        got = real(tid, local, remote, mode, expected, timeout)
+    def short(tid, local, remote, mode, expected, timeout, key=None):
+        got = real(tid, local, remote, mode, expected, timeout, key)
         return {**got, "size": got["size"] - 1}
     monkeypatch.setattr(sh, "_sftpPut", short)
     with pytest.raises(RuntimeError, match="bytes on the host"):

@@ -375,7 +375,7 @@ class LivePage:
             self.closed.append(args[0])
             return {"id": args[0]}
         if fn == "sftpPut":
-            _tid, local, remote, _mode, _size, _timeout = args
+            local, remote = args[1], args[2]
             shutil.copyfile(local, remote)
             os.chmod(remote, 0o700)
             return {"size": os.path.getsize(remote)}

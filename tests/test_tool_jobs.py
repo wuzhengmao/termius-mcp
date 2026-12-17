@@ -199,7 +199,8 @@ def test_a_slow_upload_returns_a_job_with_progress(tab, monkeypatch, tmp_path):
     body = "x" * 1000
     dst = tmp_path / "upload.bin"
 
-    async def slow_put(tid, local_path, remote_path, mode, expected_size, timeout):
+    async def slow_put(tid, local_path, remote_path, mode, expected_size, timeout,
+                       key=None):
         data = Path(local_path).read_bytes()
         Path(remote_path).write_bytes(data[:500])
         await asyncio.sleep(1.0)

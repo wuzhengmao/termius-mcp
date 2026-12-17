@@ -392,7 +392,7 @@ class FakeBridge:
         st = p.stat()
         return {"size": st.st_size, "mode": st.st_mode & 0o777}
 
-    def _sftpPut(self, tid, local_path, remote_path, mode, expected_size, timeout):
+    def _sftpPut(self, tid, local_path, remote_path, mode, expected_size, timeout, key=None):
         self._sftp_check(tid)
         self.sftp_calls.append(("put", remote_path))
         data = Path(local_path).read_bytes()

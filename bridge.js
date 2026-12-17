@@ -272,7 +272,15 @@
     return Promise.race([p, timeout]).finally(() => { if (timer) clearTimeout(timer); });
   };
 
-  const pipeLocalToSftp = (c, localPath, remotePath, mode) => new Promise((resolve, reject) => {
+  // Per-transfer upload counters. pipeLocalToSftp bumps `bytes` as the local read stream
+  // is consumed, so progress can be polled by reading a JS variable -- no SFTP request is
+  // added while the write stream is still running on the tab's connection. The slot is
+  // the transfer key when the caller supplies one (concurrent uploads on the same tab
+  // must not overwrite each other), and the tab id otherwise (old callers).
+  const xferStats = new Map();
+  const xferSlot = (id, key) => (key == null ? id : key);
+
+  const pipeLocalToSftp = (c, localPath, remotePath, mode, stats) => new Promise((resolve, reject) => {
     const fs = nodeRequire('fs');
     const rs = fs.createReadStream(localPath);
     let ws;
@@ -286,10 +294,15 @@
     const finish = err => {
       if (done) return;
       done = true;
+      if (stats) {
+        stats.done = !err;
+        stats.error = err ? String(err.message || err) : null;
+      }
       try { rs.destroy(); } catch (e) {}
       try { ws.destroy(); } catch (e) {}
       if (err) reject(err); else resolve();
     };
+    if (stats) rs.on('data', chunk => { stats.bytes += chunk.length; });
     rs.on('error', finish);
     ws.on('error', finish);
     ws.on('finish', () => finish());
@@ -673,6 +686,22 @@
     // These return metadata only (size / md5), never file bytes: the model must not pay
     // for the payload. The local staging path is read/written by Termius' own Node fs on
     // the same machine, so no large string crosses the CDP wire either.
+
+    // Upload progress as a plain variable read: { bytes, done } or null. `key` selects one
+    // concurrent transfer; without it the tab id is used, which is what single-transfer
+    // callers and older servers expect. Never touches SFTP, so polling it while the
+    // write stream is live cannot disturb the transfer.
+    transferStat(id, key) {
+      const now = Date.now();
+      for (const [slot, s] of xferStats) {
+        if (now - (s.at || 0) > 10 * 60 * 1000) xferStats.delete(slot);
+      }
+      const s = xferStats.get(xferSlot(id, key));
+      if (!s) return null;
+      s.at = now;
+      return { bytes: s.bytes, done: s.done };
+    },
+
     async sftpStat(id, remotePath, timeout) {
       const ms = Math.max(1000, (timeout || 60) * 1000);
       const c = await openSftp(id, ms);
@@ -683,7 +712,7 @@
       } finally { sftpClose(c); }
     },
 
-    async sftpPut(id, localPath, remotePath, mode, expectedSize, timeout) {
+    async sftpPut(id, localPath, remotePath, mode, expectedSize, timeout, transferKey) {
       const fs = nodeRequire('fs');
       const st = fs.statSync(localPath);
       if (!st.isFile()) throw new Error('local path is not a file: ' + localPath);
@@ -691,9 +720,11 @@
         throw new Error('local file is ' + st.size + ' bytes, expected ' + expectedSize);
       }
       const ms = Math.max(1000, (timeout || 60) * 1000);
+      const stats = { bytes: 0, done: false, error: null, at: Date.now() };
+      xferStats.set(xferSlot(id, transferKey), stats);
       const c = await openSftp(id, ms);
       try {
-        await runWithTimeout(pipeLocalToSftp(c, localPath, remotePath, mode), ms,
+        await runWithTimeout(pipeLocalToSftp(c, localPath, remotePath, mode, stats), ms,
           () => sftpClose(c));
         if (mode != null) {
           await runWithTimeout(c.chmod(remotePath, mode), ms, () => sftpClose(c));
