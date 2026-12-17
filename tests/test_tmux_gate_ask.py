@@ -168,7 +168,7 @@ def test_old_tmux_with_no_history_asks_and_shows_the_countdown(bridge, monkeypat
     assert "tmux 1.8" in cmd and "3.0" in cmd       # 版本与最低要求
     assert "按 y" in cmd and "取消" in cmd          # y 的含义、超时即取消
     assert decision()["decision"] == "no"
-    assert decision()["result"] == "cancelled"
+    assert decision()["result"] == "declined"
 
 
 def test_y_within_the_window_installs_enters_tmux_and_runs_the_command(
@@ -202,22 +202,32 @@ def test_no_input_times_out_and_the_command_still_runs(bridge, monkeypatch):
     AskTerm.answer = "timeout"
     out = run(server.run_on_host("web-1", "uptime", timeout=5, session_tag=TAG))
     assert "up 7 days" in out and "exit=0" in out
-    assert "已询问，用户选择暂不升级，24 小时内不再询问" in out
+    assert "无人应答" in out
+    assert "用户选择暂不升级" not in out
     rec = decision()
-    assert rec["decision"] == "no" and rec["result"] == "cancelled"
+    assert rec["decision"] == "none" and rec["result"] == "timeout"
 
 
-def test_a_decision_within_24h_is_not_asked_again_on_a_new_tab(bridge, monkeypatch):
+def test_a_refusal_within_24h_is_not_asked_again_on_a_new_tab(bridge, monkeypatch):
     probe(monkeypatch, "tmux_1.8")
     AskTerm.answer = "n"
     first = run(server.run_on_host("web-1", "uptime", timeout=5, session_tag=TAG))
-    assert "已询问" in first
-    # 新 tab / 新的 tab id：决策按主机记，不再询问，直接文本提示。
+    assert "已询问" in first and "已拒绝" in first
+    # 新 tab / 新的 tab id：明确拒绝按主机记 24 小时，不再询问，直接文本提示。
     b2 = new_bridge(monkeypatch)
     second = run(server.run_on_host("web-1", "uptime", timeout=5, session_tag=TAG))
     term2 = host_term(b2)
     assert term2.ask_command == ""
     assert "up 7 days" in second and PHRASE in second and "⚠" in second
+    assert "未询问" in second and "删除" in second
+
+
+def test_a_timeout_is_asked_again_after_the_retry_window(bridge, monkeypatch):
+    probe(monkeypatch, "tmux_1.8")
+    write_decision(ADDRESS, time.time() - 31 * 60, result="timeout", choice="none")
+    out = run(server.run_on_host("web-1", "uptime", timeout=5, session_tag=TAG))
+    assert host_term(bridge).ask_command != ""
+    assert "up 7 days" in out
 
 
 def test_a_decision_older_than_24h_is_asked_again(bridge, monkeypatch):

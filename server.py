@@ -49,7 +49,7 @@ from mcp.types import ToolAnnotations
 # The MCP project version. The release tag (v<version>) and the top CHANGELOG
 # heading are checked against this value by .github/workflows/publish.yml; the
 # plugin packages keep their own independent versions.
-__version__ = "0.5.26"
+__version__ = "0.5.27"
 
 
 # ---------- 工具调用时间预算 -------------------------------------------------
@@ -7229,11 +7229,13 @@ def _tmux_plain_write(tab_id: str, gate: dict, note: str) -> None:
 
 
 def _tmux_gate_broadcast(tab_id: str, info: dict | None) -> str:
-    """把一次探测得到的版本门控升级提示交给调用方；同一 tab 同一判定只给一次。
+    """把一次探测得到的版本门控提示交给调用方；同一 tab 同一判定只给一次。
 
     只有 `_tmux_enter_mode` 在门控失败时写下的 `gate` 才算判定：复用 tab 的
     “不重复探测” 之类提示没有探测过版本，不能拿去和门控文案混为一谈。判定按
     tab 记录，不按 session_tag 记录——共享 tab 上的多个身份看到的是同一份版本。
+    去重记录带 stage：纯版本判定与“因记忆未询问”的抑制说明是两件事，先播过前者
+    不能把后者吞掉。
     写入失败只放弃去重，绝不吞掉这次提示。"""
     gate = info.get("gate") if isinstance(info, dict) else None
     if not isinstance(gate, dict):
@@ -7243,16 +7245,19 @@ def _tmux_gate_broadcast(tab_id: str, info: dict | None) -> str:
         gate = (_tmux_host_gate(version)
                 if version is not None and not info.get("state")
                 and not info.get("error") else None)
-    if not isinstance(gate, dict) or gate.get("kind") not in ("old", "unknown"):
+    if not isinstance(gate, dict) or gate.get("kind") not in ("old", "unknown", "missing"):
         return ""
-    record = {"kind": gate["kind"], "version": gate.get("version"), "at": time.time()}
+    stage = "suppress" if isinstance(gate.get("suppress"), dict) else "verdict"
+    record = {"kind": gate["kind"], "version": gate.get("version"),
+              "stage": stage, "at": time.time()}
     path = _tmux_gate_path(tab_id)
     try:
         last = json.loads(path.read_text())
     except (FileNotFoundError, ValueError):
         last = None
     if isinstance(last, dict) and last.get("kind") == record["kind"] \
-            and last.get("version") == record["version"]:
+            and last.get("version") == record["version"] \
+            and (last.get("stage") or "verdict") == record["stage"]:
         return ""
     try:
         LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -7263,12 +7268,61 @@ def _tmux_gate_broadcast(tab_id: str, info: dict | None) -> str:
 
 
 # ---------- tmux version gate: ask in the tab, remember per host -----------------
-# 旧版/未安装 tmux 时在 tab 里问一次：60 秒倒计时，只有按 y 才安装。选择按主机记
-# 24 小时（`.tmuxdecision`），换 tab、换 session_tag、临时连接都不会重复询问。
+# 旧版/未安装 tmux 时在 tab 里问一次：60 秒倒计时，只有按 y 才安装。决策按主机记
+# 在 `.tmuxdecision`，换 tab、换 session_tag、临时连接都不会重复询问。
+# 抑制窗口按结局分档：明确拒绝（以及装好）记 24 小时；无人应答、安装失败只记
+# 30 分钟——用户没看到询问或升级没成功，不该和明确拒绝享受同样的静默。
 # 询问只发生在 POSIX bash/zsh、plain、干净提示符上；其余情形保持原来的文本提示。
 TMUX_GATE_ASK_TTL = 24 * 3600
+TMUX_GATE_RETRY_TTL = 30 * 60
 # 测试把它改成 1 秒；环境变量给真机留一个不用改代码的出口。必须 >= 1。
 TMUX_GATE_ASK_SECONDS = float(os.environ.get("TERMIUS_TMUX_ASK_SECONDS", "60"))
+
+
+def _tmux_env_seconds(name: str, default: int) -> int:
+    """TTL 环境变量：0、负数、非数字一律回落默认值，既不崩溃也不变成 0。"""
+    try:
+        value = int(float(os.environ.get(name, str(default))))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if value >= 1 else default
+
+
+def _tmux_gate_ask_ttl() -> int:
+    return _tmux_env_seconds("TERMIUS_TMUX_ASK_TTL", TMUX_GATE_ASK_TTL)
+
+
+def _tmux_gate_retry_ttl() -> int:
+    return _tmux_env_seconds("TERMIUS_TMUX_RETRY_TTL", TMUX_GATE_RETRY_TTL)
+
+
+def _tmux_ask_window(rec: dict) -> int:
+    """按记录内容选抑制窗口：无人应答/安装失败重试快，其余（含旧记录）按 24h。
+
+    旧版本把「拒绝」和「超时」都写成 result=cancelled，无法再区分；表外未知值
+    也一律按 24h 处理——宁可少问，不可变成刷屏。"""
+    return (_tmux_gate_retry_ttl()
+            if rec.get("result") in ("timeout", "failed")
+            else _tmux_gate_ask_ttl())
+
+
+def _tmux_ttl_text(seconds: int) -> str:
+    """窗口文案：整小时写「24 小时」，整分写「30 分钟」，其余写秒。"""
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} 小时"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} 分钟"
+    return f"{seconds} 秒"
+
+
+def _tmux_remaining_text(seconds: float) -> str:
+    """剩余抑制时间：分钟/小时粒度，向上取整到分钟。"""
+    left = max(60, math.ceil(seconds))
+    if left >= 3600:
+        hours, rest = divmod(left, 3600)
+        minutes = rest // 60
+        return f"{hours} 小时" + (f" {minutes} 分钟" if minutes else "")
+    return f"{left // 60} 分钟"
 
 
 def _tmux_gate_ask_mode() -> str:
@@ -7335,7 +7389,20 @@ def _tmux_ask_recent(host_key: str) -> dict | None:
     if not isinstance(at, (int, float)):
         return None
     age = time.time() - at
-    return rec if 0 <= age < TMUX_GATE_ASK_TTL else None
+    return rec if 0 <= age < _tmux_ask_window(rec) else None
+
+
+def _tmux_ask_suppress_note(host_key: str, rec: dict) -> str:
+    """因记忆跳过询问时必须说清四件事：为什么没问、记了什么、还剩多久、怎么解除。"""
+    ttl = _tmux_ask_window(rec)
+    at = rec.get("at")
+    age = (time.time() - at) if isinstance(at, (int, float)) else 0.0
+    left = _tmux_remaining_text(max(0.0, ttl - age))
+    path = _tmux_ask_path(host_key).resolve()
+    return (f"该主机已有一次决策记录（decision={rec.get('decision') or '?'}, "
+            f"result={rec.get('result') or '?'}），本次未询问；剩余抑制时间约 "
+            f"{left}，删除 {path} 可立即解除抑制"
+            "（修改环境变量需要重启 server）。")
 
 
 def _tmux_ask_result(info: dict | None) -> dict | None:
@@ -7360,7 +7427,13 @@ def _tmux_ask_status_line(s: dict) -> str:
     at = rec.get("at")
     when = (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at))
             if isinstance(at, (int, float)) else "?")
-    window = "24h 内不再询问" if _tmux_ask_recent(key) else "已过期，下次会重新询问"
+    ttl = _tmux_ask_window(rec)
+    if _tmux_ask_recent(key):
+        # 拒绝类沿用「24h」口径；未应答/失败类按重试窗口显示成分钟。
+        window = (f"{ttl // 3600}h 内不再询问" if ttl % 3600 == 0
+                  else f"{max(1, ttl // 60)} 分钟内不再询问")
+    else:
+        window = "已过期，下次会重新询问"
     return (f"  gate-decision: {when} decision={rec.get('decision') or '?'} "
             f"result={rec.get('result') or '?'} "
             f"version={rec.get('version') or '?'} (host={key}; {window})")
@@ -7374,8 +7447,9 @@ def _tmux_gate_ask_lines(label: str, gate: dict, seconds: int) -> list[str]:
         f"{TMUX_HOST_MIN_VERSION_TEXT}。",
         "[termius-mcp] 按 y（可带回车）立即升级/安装 tmux；输入其他内容或直接回车"
         "视为取消。",
-        f"[termius-mcp] {seconds} 秒内没有确认将自动取消；本次选择会记住 24 小时"
-        "（TERMIUS_TMUX_ASK=always 可立即重问）。",
+        f"[termius-mcp] {seconds} 秒内没有确认将自动取消；"
+        f"明确拒绝记 {_tmux_ttl_text(_tmux_gate_ask_ttl())}，"
+        f"无人应答或失败只记 {_tmux_ttl_text(_tmux_gate_retry_ttl())}",
     ]
 
 
@@ -7448,7 +7522,10 @@ async def _tmux_gate_ask(p: Page, s: dict, shell: dict, info: dict | None,
 
     返回 None 表示“没有询问”（条件不满足或交互失败），调用方走原有文本提示。
     返回 dict：decision=yes 表示用户确认（安装由调用方执行）；decision=no 表示
-    用户取消/超时，本函数已经写好 24h 决策记录。"""
+    用户明确拒绝；decision=none 表示无人应答。后两种本函数已经写好决策记录，
+    抑制窗口按结局分档（拒绝 24h，未应答 30 分钟）。另有一种 `{"decision": None,
+    "suppressed": <记录>}`：环境本来允许询问，只是被未过期的决策记录挡住；调用方
+    据此才能准确地说“因为记录而没有询问”。"""
     if _tmux_gate_ask_mode() == "off" or gate.get("kind") not in ("old", "missing"):
         return None
     if shell.get("kind") != "posix" or shell.get("family") not in ("bash", "zsh"):
@@ -7459,14 +7536,20 @@ async def _tmux_gate_ask(p: Page, s: dict, shell: dict, info: dict | None,
     if _read_tmux_any(s["id"]) is not None or _read_tmux(s["id"], None) is not None:
         return None
     key = _tmux_gate_host_key(scope, s)
-    if _tmux_gate_ask_mode() != "always" and _tmux_ask_recent(key) is not None:
-        return None
+    rec = (_tmux_ask_recent(key)
+           if _tmux_gate_ask_mode() != "always" else None)
+    if rec is not None and p is None:
+        # 没有 Page（单测桩）就无法验证提示符；记忆仍是已知的唯一阻塞原因。
+        return {"decision": None, "suppressed": rec}
     try:
         data = await p.call("read", s["id"])
     except Exception:
         return None
     if not _at_prompt(data) or _tmux_status_line(data):
         return None
+    if rec is not None:
+        # 走到这里说明环境本来允许询问：这次跳过确实是未过期的记录造成的。
+        return {"decision": None, "suppressed": rec}
     # 询问只发一次，因此切 tab 也只抢一次；用户中途切走是他自己的选择。
     focus_note = await _tmux_focus_tab(p, s)
     seconds = int(max(1, round(TMUX_GATE_ASK_SECONDS)))
@@ -7496,11 +7579,20 @@ async def _tmux_gate_ask(p: Page, s: dict, shell: dict, info: dict | None,
             break
     if answer == "yes":
         return {"decision": "yes", "result": "confirmed", "focus_note": focus_note}
-    _tmux_ask_write(key, "no", "cancelled", gate.get("version"))
-    text = "已询问，用户选择暂不升级，24 小时内不再询问"
+    if answer == "timeout":
+        _tmux_ask_write(key, "none", "timeout", gate.get("version"))
+        text = (f"无人应答：{seconds} 秒倒计时结束仍未确认，本次按 plain 模式继续；"
+                f"{_tmux_ttl_text(_tmux_gate_retry_ttl())}后才会再次询问")
+        if focus_note:
+            text = f"{text}；{focus_note}"
+        return {"decision": "none", "result": "timeout",
+                "version": gate.get("version"), "prefix": "⚠", "text": text}
+    _tmux_ask_write(key, "no", "declined", gate.get("version"))
+    text = ("已询问，用户选择暂不升级，"
+            f"{_tmux_ttl_text(_tmux_gate_ask_ttl())}内不再询问（已拒绝）")
     if focus_note:
         text = f"{text}；{focus_note}"
-    return {"decision": "no", "result": "cancelled",
+    return {"decision": "no", "result": "declined",
             "version": gate.get("version"), "prefix": "⚠",
             "text": text}
 
@@ -10341,6 +10433,18 @@ async def _tmux_enter_mode(p: Page, s: dict, tag: str | None,
         # 无法询问时原样回退到 0.5.13/0.5.14 的文本提示路径。
         decision = (await _tmux_gate_ask(p, s, shell, info, gate, scope)
                     if ask else None)
+        suppressed = (decision.get("suppressed")
+                      if isinstance(decision, dict) else None)
+        if isinstance(suppressed, dict):
+            # 只有 _tmux_gate_ask 确认“环境允许、纯被记录挡住”时才带回记录；
+            # shell/提示符/已有承载等环境原因不会走到这里。
+            key = _tmux_gate_host_key(scope, s)
+            note = gate["note"]
+            note = (f"{note}（{_tmux_ask_suppress_note(key, suppressed)}）"
+                    if note else _tmux_ask_suppress_note(key, suppressed))
+            gate = dict(gate, note=note, suppress=suppressed)
+            return {"version": gate["version"], "state": None, "note": note,
+                    "gate": gate}
         if decision is None:
             return {"version": gate["version"], "state": None, "note": gate["note"],
                     "gate": gate}

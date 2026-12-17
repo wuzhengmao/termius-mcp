@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.27 - 2026-12-17
+
+### Fixed
+- **The tmux gate memory now distinguishes "the user said no" from "nobody answered"
+  and from "the upgrade failed".** A declined upgrade is still remembered for 24 hours
+  (new records write `result=declined` instead of `cancelled`), but a countdown that ran
+  out, or an install that raised or still probed below the minimum, is remembered for
+  30 minutes only -- the first ask the user never saw no longer silences the gate for a
+  full day. Older records (`cancelled`, or any `result` outside the contract) keep the
+  24-hour window: the old format cannot tell a refusal from a timeout, and an unknown
+  value must not turn into repeated asks. `TERMIUS_TMUX_ASK_TTL` (default 86400) and
+  `TERMIUS_TMUX_RETRY_TTL` (default 1800) override the two windows; values below 1 and
+  non-numeric values fall back to the defaults.
+- **A suppressed ask is now visible.** When `auto` mode skips the ask because a
+  decision is on disk, the fallback text says the host was not asked (`未询问`), prints
+  the recorded `decision` / `result`, gives the remaining suppression time in minutes
+  or hours, and names the absolute `.tmuxdecision` path -- deleting that file is the one
+  way to lift the suppression without restarting the server. A host without tmux
+  (`missing`) now has its note delivered through the same per-tab broadcast as an old
+  version, and the tab dedupe records whether it announced a version verdict or a
+  suppression, so a suppression note is not swallowed by an earlier plain note on the
+  same tab.
+- `tmux_status`'s `gate-decision:` line reports the window actually in force:
+  `24h 内不再询问` for refusals and successful installs, `30 分钟内不再询问` for
+  timeouts and failed installs.
+- **The suppression explanation is only printed when the record is really why the ask
+  was skipped.** A host that cannot be asked for an environmental reason -- a shell
+  that is not bash/zsh, a tab that is not at a prompt, a tab already carried by another
+  tmux client, or a failed screen read -- keeps the plain gate note and is no longer
+  told to delete a decision file that would change nothing. `_tmux_gate_ask` now
+  returns a distinct `{"decision": None, "suppressed": <record>}` marker after the
+  environment checks pass, and `_tmux_enter_mode` builds the explanation only from that
+  marker. `off` still never explains a suppression and `always` still asks at once.
+- **The ask prompt no longer promises a blanket 24-hour memory.** Its last line now
+  reads `明确拒绝记 24 小时，无人应答或失败只记 30 分钟` (both numbers rendered from
+  `TERMIUS_TMUX_ASK_TTL` / `TERMIUS_TMUX_RETRY_TTL`), so the countdown no longer
+  misstates how long a timeout or a failed install stays quiet.
+
 ## 0.5.26 - 2026-12-17
 
 ### Added
