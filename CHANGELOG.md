@@ -38,6 +38,18 @@
   `TERMIUS_TMUX_ASK_TTL` / `TERMIUS_TMUX_RETRY_TTL`), so the countdown no longer
   misstates how long a timeout or a failed install stays quiet.
 
+### Changed
+- Both plugin packages now list `tests/transfer-progress.test.mjs` in their `npm test`
+  manifest. The file existed and passed locally, but the release gate never ran it, so
+  `npm run verify` in CI was checking one fewer suite than the tests directory holds --
+  the same class of gap `tool-timeout.test.mjs` had before 0.5.23.
+- Install docs no longer pin `dsh-termius-mcp@0.3.9`. All eight places across
+  `README.md`, `README.zh-CN.md`, `docs/INSTALL.zh-CN.md` and
+  `plugins/deepseek-harness/README.md` now run `dsh plugin add dsh-termius-mcp`, which
+  installs the latest published release, and each note says how to append `@<version>`
+  to pin one instead. That hard-coded pin predated more than a dozen releases, so every
+  reader who copied it was sent to an obsolete version.
+
 ## 0.5.26 - 2026-12-17
 
 ### Added

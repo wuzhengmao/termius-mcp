@@ -16,18 +16,18 @@
 ## 安装
 
 ```bash
-# 从 npm 安装（推荐；固定版本，升级时改版本号）
-dsh plugin add dsh-termius-mcp@0.3.9
+# 从 npm 安装（推荐；不写版本号即装最新发布版，要固定版本就在包名后加 @<版本>）
+dsh plugin add dsh-termius-mcp
 
 # 本地开发
 dsh plugin add "file:D:/git/termius-mcp/plugins/deepseek-harness"
 ```
 
 > 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像），新版本同步可能有延迟；
-> 装不到对应版本时，对这一次安装临时指定官方源：
+> 装不到最新版时，对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.3.9 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp --registry=https://registry.npmjs.org
 > ```
 
 装完**重启 DSH**（或重载 profile），工具才会出现在会话里。

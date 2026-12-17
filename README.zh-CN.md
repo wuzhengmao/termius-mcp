@@ -449,14 +449,15 @@ MCP 服务器、注册 `termius-remote-ops` 技能、首次启动时自动准备
 `mcp` + `websockets`）——不用手写 `mcpServers` 条目，不用复制 `SKILL.md`，也不用自己建 venv。
 
 ```bash
-dsh plugin add dsh-termius-mcp@0.3.9
+dsh plugin add dsh-termius-mcp
 ```
 
-> 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像）且尚未同步到该版本，
+> 不写版本号即安装最新发布版；要固定某个版本就在包名后加 `@<版本>`。
+> 包发布在公网 npmjs。若本机 npm 指向国内镜像（例如腾讯镜像）且尚未同步到最新版，
 > 可对这一次安装临时指定官方源：
 >
 > ```bash
-> dsh plugin add dsh-termius-mcp@0.3.9 --registry=https://registry.npmjs.org
+> dsh plugin add dsh-termius-mcp --registry=https://registry.npmjs.org
 > ```
 
 发布包里已包含 `runtime/server.py` 与 `runtime/bridge.js`（打包时从仓库根生成）；
