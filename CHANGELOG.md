@@ -49,6 +49,13 @@
   installs the latest published release, and each note says how to append `@<version>`
   to pin one instead. That hard-coded pin predated more than a dozen releases, so every
   reader who copied it was sent to an obsolete version.
+- Plugin package versions bumped to `dsh-termius-mcp@0.3.29` and `cc-termius-mcp@0.2.30`
+  with no change to the MCP server itself (`__version__` stays `0.5.27`). The reason is
+  narrow: npm releases are immutable, so the corrected install command can only reach
+  people through a new package, and the DSH plugin detail page renders the README shipped
+  inside the installed package. This leaves two package releases mapped to one MCP release
+  -- to tell which MCP build you are actually running, read the `[server <version>]` line
+  at the top of any tool result rather than the package version.
 
 ## 0.5.26 - 2026-12-17
 
