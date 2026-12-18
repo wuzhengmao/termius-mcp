@@ -1024,7 +1024,8 @@ def test_the_third_task_splits_the_left_pane_down():
 
 
 def test_the_four_pane_limit_opens_a_new_work_window_for_the_next_task():
-    """# 新契约 D1/D2: 每窗 3 个任务 pane（第 1 格是 dashboard）；满窗后开 dsh-<tag>-2。"""
+    """# 新契约 D1/D2: 每窗 3 个任务 pane；唯一 dashboard 在最前面的工作窗口；
+    满窗后开 dsh-<tag>-2。"""
     panes = [pane("@0", "%0", state=server.TMUX_CONTROL_STATE)] + [
         pane("@0", f"%{i}", left=(i - 1) % 2 * 41, top=(i - 1) // 2 * 21)
         for i in range(1, 4)]
@@ -1840,6 +1841,20 @@ def test_configure_probes_an_existing_window_for_the_early_dashboard(
     assert sh_syntax_ok(script)[0]
 
 
+def test_configure_still_creates_the_dashboard_for_a_new_session(monkeypatch):
+    """新会话照旧建 dashboard；脚本里必须先查“是否已有 dashboard”再决定。"""
+    scripts = _configure_script(monkeypatch)
+    run(server._tmux_configure(None, {"id": TAB}, {"kind": "posix"}, "agent",
+                               OWNER, False, TAG, False))
+    script = scripts[0]
+    assert "new-session -d -s agent" in script
+    assert "fresh=1" in script
+    assert "kc_hasdash" in script
+    assert "@agent_state dashboard" in script
+    assert "KCDASHPANE" in script
+    assert sh_syntax_ok(script)[0]
+
+
 def test_configure_skips_the_early_dashboard_probe_when_disabled(monkeypatch):
     scripts = _configure_script(monkeypatch)
     monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", "off")
@@ -1890,8 +1905,8 @@ def test_configure_adopts_an_existing_dedicated_control_window(monkeypatch):
     assert tm["control_rect"] == [0, 0, 80, 40]
 
 
-def test_a_batch_new_window_creates_the_dashboard_and_splits_the_task_beside_it():
-    """新窗口第 0 格是 dashboard；任务 pane 从它右边 split 出来。"""
+def test_a_batch_new_window_creates_the_first_dashboard_and_splits_the_task_beside_it():
+    """本身份还没有 dashboard：第一个新窗口第 0 格建成 dashboard，任务从右边 split。"""
     class Req:
         def __init__(self, send):
             self.send = send
@@ -1904,6 +1919,7 @@ def test_a_batch_new_window_creates_the_dashboard_and_splits_the_task_beside_it(
     assert plans[0]["new_name"] == "dsh-unit-2"
     assert plans[0]["new_window"] == "@batch0"
     assert plans[0]["pane"] == "%batch0"
+    assert plans[0]["new_dash"] == "%batchd0"
     # 新窗口在快照里是 dashboard + 一个 busy 任务：第二个请求拆右侧任务 pane。
     assert plans[1]["plan"] == {"action": "split", "window": "@batch0",
                                 "target": "%batch0", "dir": "-v"}
@@ -1925,6 +1941,49 @@ def test_a_batch_new_window_creates_the_dashboard_and_splits_the_task_beside_it(
     # tmux 创建失败时 target 为空；空 target 会落到当前窗口/pane 上，必须先判空。
     assert 'if [ -n "$w0" ] && [ -n "$p0" ]' in script
     assert 'if [ -n "$p1" ]' in script
+
+
+def test_a_batch_new_window_has_no_dashboard_when_one_already_exists():
+    """新契约 D1: 已有唯一 dashboard 时，新工作窗口全部是任务格——第一格直接当
+    任务 pane 用，脚本里不为它起渲染循环。"""
+    class Req:
+        def __init__(self, send):
+            self.send = send
+
+    panes = [pane("@0", "%d", state=server.TMUX_DASHBOARD_STATE, cmd="sh"),
+             pane("@0", "%1", left=41, top=0),
+             pane("@0", "%2", left=41, top=21),
+             pane("@0", "%3", left=0, top=21)]
+    reqs = [Req("echo one"), Req("echo two")]
+    plans = server._tmux_batch_plans([WORK], panes, reqs, 100, "dsh-unit", OWNER)
+    assert plans[0]["plan"] == {"action": "new-window"}
+    assert plans[0]["new_window"] == "@batch0"
+    assert plans[0]["new_dash"] == ""
+    assert plans[0]["pane"] == "%batch0"
+    # 新窗口的快照里只有第一格任务 pane：第二个请求往右拆它，而不是拆 dashboard。
+    assert plans[1]["plan"] == {"action": "split", "window": "@batch0",
+                                "target": "%batch0", "dir": "-h"}
+    script = server._tmux_batch_script(plans, "agent", 100, OWNER)
+    assert 'split-window -h -d -t "$d0"' not in script
+    assert "@agent_state dashboard" not in script
+    assert 'tmux set-option -p -t "$p0" @agent_state busy' in script
+    assert 'tmux set-option -p -t "$p1" @agent_state busy' in script
+
+
+def test_a_batch_new_window_with_no_work_window_still_creates_the_dashboard():
+    """新会话 / 首个工作窗口照旧建 dashboard：第一个窗口没有可复用的 pane 时也建。"""
+    class Req:
+        def __init__(self, send):
+            self.send = send
+
+    plans = server._tmux_batch_plans([], [], [Req("echo one")], 100,
+                                     "dsh-unit", OWNER)
+    assert plans[0]["plan"] == {"action": "new-window"}
+    assert plans[0]["new_name"] == "dsh-unit"
+    assert plans[0]["new_dash"] == "%batchd0"
+    script = server._tmux_batch_script(plans, "agent", 100, OWNER)
+    assert 'split-window -h -d -t "$d0"' in script
+    assert "@agent_state dashboard" in script
 
 
 def test_batch_placeholders_map_to_the_new_shell_variables():

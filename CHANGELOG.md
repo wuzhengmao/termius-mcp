@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.28 - 2026-12-18
+
+### Fixed
+- **A second work window no longer gets its own dashboard, and `progress` always
+  updates the one dashboard the client has.** Opening another `session_tag` in the
+  same tmux session used to leave two panels showing two different pictures of the
+  same job, and a progress update could land in the window the user was not looking
+  at. The work windows are now ordered canonically -- the window named exactly
+  `<prefix>-<tag>` first, then by window index -- and `_tmux_dash_repairs` keeps at
+  most one live dashboard per identity: a dashboard sitting in a later window is
+  moved back when the first window can host it, otherwise it is left in place but
+  never duplicated, and every extra live dashboard is reset to an ordinary shell
+  (state cleared, `@agent_dash` and its version unset). The reset deliberately skips
+  `select-pane`, so clearing a leftover panel never moves the user's focus inside a
+  window.
+- **A new work window starts with tasks, not with a panel.** `_tmux_configure` asks
+  the session whether a dashboard already exists (`kc_hasdash`) and skips both the
+  new-window dashboard and the early single-pane promotion when one is found; the
+  allocation, split and batch paths consult `_tmux_has_dashboard()` and give the
+  first pane to a task instead. A borrowed dashboard is never duplicated either.
+- `progress`, `_dash_action_for_tab`, `_tmux_record_dashboard`, `tmux_status` and
+  `_stop_one_dashboard` resolve the panel through `_tmux_find_dashboard()`, which
+  returns only the canonical one, so a stale panel in a secondary window can no
+  longer receive updates or be mistaken for the live one.
+- `tmux_status` now reports `dashboard-window` / `dashboard-pane` in its header,
+  marks every work window `[dashboard]` or `[no dashboard]`, and says how many
+  windows belong to other clients and are therefore not in this view.
+
 ## 0.5.27 - 2026-12-17
 
 ### Fixed

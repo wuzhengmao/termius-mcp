@@ -1075,6 +1075,47 @@ def test_live_keeps_a_borrowed_dashboard_as_control(monkeypatch, lockdir):
     assert all("split-window" not in x for x in scripts)
 
 
+def test_live_converges_a_legacy_double_dashboard_to_the_foremost(
+        monkeypatch, lockdir):
+    """旧状态两个 dashboard：保留最前面窗口的那个，另一个复位成空闲任务格；
+    busy 任务、用户 pane、别的 owner 一律不动。"""
+    scripts = []
+
+    async def fake(p, s, tm, script, timeout=server.TMUX_SHELL_TIMEOUT,
+                   readonly=False, retire=True):
+        scripts.append(script)
+        if "list-windows" in script:
+            return {"status": "done", "rc": 0, "body": [
+                f"@0|1|dsh-dash-unit|work|{OWNER}",
+                f"@2|2|dsh-dash-unit-2|work|{OWNER}",
+                "@4|4|cc-other|work|cc/other",
+                "KCLIST",
+                f"@0|%0|0|sleep|0|dashboard|1||0|0|40|40||{OWNER}"
+                f"|/tmp/w0|{server.TMUX_DASH_VER}||",
+                f"@2|%2|0|sleep|0|dashboard|1||41|0|40|40||{OWNER}"
+                f"|/tmp/w2|{server.TMUX_DASH_VER}||",
+                f"@2|%3|1|bash|0|busy|1||41|21|40|20||{OWNER}|||",
+                f"@4|%40|0|sleep|0|dashboard|1||0|0|40|40||cc/other|||"]}
+        return {"status": "done", "rc": 0, "body": []}
+
+    monkeypatch.setattr(server, "_tmux_control_locked", fake)
+    tm = {"session": "agent", "owner": OWNER, "work_name": "dsh-dash-unit",
+          "work_base": "dsh-dash-unit", "tag": TAG, "temp": False,
+          "prefix": "C-b", "version": "tmux test"}
+    _windows, panes = run(server._tmux_live_locked(None, {"id": TAB}, tm))
+    by_id = {p["id"]: p for p in panes}
+    assert by_id["%0"]["state"] == DASH
+    assert by_id["%2"]["state"] == "idle"        # 多余的 dashboard 复位
+    assert by_id["%3"]["state"] == "busy"        # busy 任务不动
+    assert by_id["%40"]["state"] == DASH         # 别的 owner 不动
+    assert tm["dashboard_pane"] == "%0"
+    assert tm["dashboard_window"] == "@0"
+    ops = [x for x in scripts if "@agent_state idle" in x]
+    assert len(ops) == 1
+    assert "%2" in ops[0] and "%3" not in ops[0] and "%40" not in ops[0]
+    assert all("split-window" not in x for x in scripts)
+
+
 def test_reclaim_never_kills_a_borrowed_dashboard():
     borrowed = pane("@0", "%1", state=server.TMUX_CONTROL_STATE, cmd="sh",
                     dash="/tmp/dash", borrowed="1", owner=OWNER)
@@ -1319,6 +1360,29 @@ def test_configure_creates_a_dashboard_on_an_existing_idle_work_window(
     assert tm["dashboard_pane"] == pid
     option = real_tmux("show-options", "-p", "-t", pid, "@agent_dash").stdout
     assert "@agent_dash" in option
+
+
+def test_configure_does_not_add_a_second_dashboard_when_one_exists_elsewhere(
+        real_tmux, monkeypatch, lockdir):
+    """旧状态里 dashboard 在后面的窗口：接到已有工作窗时不得再建第二个。"""
+    _wid, pid = _early_dash_fixture(real_tmux)
+    second = real_tmux("new-window", "-d", "-t", "dash:", "-n",
+                       "dsh-dash-unit-2", "-P", "-F", "#{window_id}",
+                       "--", "sh").stdout.strip()
+    second_pid = real_tmux("list-panes", "-t", second, "-F",
+                           "#{pane_id}").stdout.split()[0]
+    real_tmux("set-option", "-w", "-t", second, "@agent_window", "work")
+    real_tmux("set-option", "-w", "-t", second, "@agent_owner", OWNER)
+    real_tmux("set-option", "-p", "-t", second_pid, "@agent_state", "dashboard")
+    real_tmux("set-option", "-p", "-t", second_pid, "@agent_owner", OWNER)
+    monkeypatch.setattr(server, "_tmux_plain_run", _fake_plain_configure)
+    monkeypatch.setenv("TERMIUS_TMUX_EARLY_DASH", "1")
+    tm = run(server._tmux_configure(
+        None, {"id": TAB, "protocol": "local"}, {"kind": "posix"},
+        "dash", OWNER, True, TAG, False))
+    option = real_tmux("show-options", "-p", "-t", pid, "@agent_dash").stdout
+    assert "@agent_dash" not in option          # 前窗没有补第二个
+    assert "dashboard_pane" not in tm
 
 
 def test_the_early_dashboard_switch_restores_the_old_behaviour(
@@ -1788,18 +1852,104 @@ def test_each_work_window_gets_its_own_dashboard_file():
     assert first.startswith("/tmp/termius-mcp-dash-v2-")
 
 
-def test_repairs_compare_each_window_against_its_own_dashboard_file():
+def test_the_canonical_dashboard_file_is_compared_in_its_own_window():
+    panes = [pane("@0", "%0", state=DASH, cmd="sleep", dash="/tmp/w0",
+                  dash_ver=server.TMUX_DASH_VER)]
+    assert server._tmux_dash_repairs(
+        [WORK], panes, OWNER, lambda name: "/tmp/w0") == []
+    stale = [pane("@0", "%0", state=DASH, cmd="sleep", dash="/tmp/old",
+                  dash_ver=server.TMUX_DASH_VER)]
+    assert server._tmux_dash_repairs(
+        [WORK], stale, OWNER, lambda name: "/tmp/w0") == [
+        {"window": "@0", "pane": "%0", "split": None, "restart": True}]
+
+
+def test_a_second_window_gets_no_dashboard_and_its_extra_one_is_reset():
+    """新契约: 同一身份最多一个 dashboard；第二个窗口的 dashboard 复位成空闲格。"""
     second = win("@2", 2, "dsh-dash-unit-2")
     panes = [pane("@0", "%0", state=DASH, cmd="sleep", dash="/tmp/w0",
                   dash_ver=server.TMUX_DASH_VER),
              pane("@2", "%2", state=DASH, cmd="sleep", dash="/tmp/w2",
                   dash_ver=server.TMUX_DASH_VER)]
+    assert server._tmux_dash_repairs(
+        [WORK, second], panes, OWNER,
+        lambda name: "/tmp/w0" if name == "dsh-dash-unit" else "/tmp/w2") == [
+        {"window": "@2", "pane": "%2", "split": None, "restart": False,
+         "reset": True}]
 
-    def expr_for(name):
-        return "/tmp/w0" if name == "dsh-dash-unit" else "/tmp/w2"
 
+def test_a_second_window_without_a_dashboard_is_left_alone():
+    """第二个窗口没有 dashboard 是正常状态：不补建、不改它的任务格。"""
+    second = win("@2", 2, "dsh-dash-unit-2")
+    panes = [pane("@0", "%0", state=DASH, cmd="sleep", dash="/tmp/w0",
+                  dash_ver=server.TMUX_DASH_VER),
+             pane("@2", "%2", left=0),
+             pane("@2", "%3", left=41)]
     assert server._tmux_dash_repairs([WORK, second], panes, OWNER,
-                                     expr_for) == []
+                                     "/tmp/w0") == []
+
+
+def test_a_dashboard_left_in_a_later_window_moves_back_to_the_foremost():
+    second = win("@2", 2, "dsh-dash-unit-2")
+    panes = [pane("@0", "%0", left=0),
+             pane("@0", "%1", left=41),
+             pane("@2", "%2", state=DASH, cmd="sleep", dash="/tmp/w2",
+                  dash_ver=server.TMUX_DASH_VER)]
+    assert server._tmux_dash_repairs(
+        [WORK, second], panes, OWNER,
+        lambda name: "/tmp/w0" if name == "dsh-dash-unit" else "/tmp/w2") == [
+        {"window": "@0", "pane": None, "split": "%0", "restart": False},
+        {"window": "@2", "pane": "%2", "split": None, "restart": False,
+         "reset": True}]
+
+
+def test_resetting_an_extra_dashboard_never_touches_busy_user_or_foreign_panes():
+    """旧状态收敛的硬约束：busy 任务、用户手开的 pane、别的 owner 都不动。"""
+    second = win("@2", 2, "dsh-dash-unit-2")
+    other = win("@4", 4, "cc-other", owner="cc/other")
+    panes = [pane("@0", "%0", state=DASH, cmd="sleep", dash="/tmp/w0",
+                  dash_ver=server.TMUX_DASH_VER),
+             pane("@2", "%2", state=DASH, cmd="sleep", dash="/tmp/w2",
+                  dash_ver=server.TMUX_DASH_VER),
+             pane("@2", "%3", left=41),                  # busy 任务
+             pane("@2", "%4", left=41, top=21, state=""),  # 用户手开
+             pane("@4", "%40", state=DASH, cmd="sleep", owner="cc/other")]
+    assert server._tmux_dash_repairs([WORK, second, other], panes, OWNER,
+                                     "/tmp/w0") == [
+        {"window": "@2", "pane": "%2", "split": None, "restart": False,
+         "reset": True}]
+
+
+def test_the_dashboard_follows_the_base_named_window_not_the_lowest_index():
+    """需求：名字恰为 <prefix>-<tag> 的工作窗口优先于编号更小的窗口。"""
+    early = win("@0", 1, "dsh-dash-unit-2")
+    named = win("@5", 5, "dsh-dash-unit")
+    panes = [pane("@0", "%0", state=DASH, cmd="sleep", dash="/tmp/old",
+                  dash_ver=server.TMUX_DASH_VER),
+             pane("@5", "%5", state=DASH, cmd="sleep", dash="/tmp/new",
+                  dash_ver=server.TMUX_DASH_VER)]
+    assert server._tmux_find_dashboard([early, named], panes, OWNER,
+                                       "dsh-dash-unit")[0]["id"] == "@5"
+    assert server._tmux_dash_repairs(
+        [early, named], panes, OWNER, "/tmp/new", base="dsh-dash-unit") == [
+        {"window": "@0", "pane": "%0", "split": None, "restart": False,
+         "reset": True}]
+
+
+def test_a_missing_dashboard_is_created_in_the_base_named_window_first():
+    early = win("@0", 1, "dsh-dash-unit-2")
+    named = win("@5", 5, "dsh-dash-unit")
+    panes = [pane("@0", "%0"), pane("@5", "%5")]
+    assert server._tmux_dash_repairs(
+        [early, named], panes, OWNER, "/tmp/dash", base="dsh-dash-unit") == [
+        {"window": "@5", "pane": None, "split": "%5", "restart": False}]
+
+
+def test_a_borrowed_dashboard_is_not_duplicated():
+    """降级路径借走唯一 dashboard 时，明知道它不在 dashboard 态也不再建一个。"""
+    borrowed = pane("@0", "%1", state=server.TMUX_CONTROL_STATE, cmd="sh",
+                    dash="/tmp/dash", borrowed="1", owner=OWNER)
+    assert server._tmux_dash_repairs([WORK], [borrowed], OWNER, "/tmp/dash") == []
 
 
 # ---- progress 的目标选择：不猜 active ---------------------------------------
